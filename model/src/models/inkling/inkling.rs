@@ -612,14 +612,17 @@ impl Ink {
                 "TORC_GPU_ATTN: this Inkling file's attention shape isn't one the GPU tier runs; the CPU does it"
             );
         }
-        let ring = (!crate::switches::is("TORC_INK_RING", "0"))
-            .then_some((h.window + BLOCK_MAX + RING_SLACK).next_multiple_of(256))
-            .filter(|&c| c < n_ctx as usize);
         // the cache's format: TORC_KV, else int8 with a scale a row (a quarter of f32's bytes to read for each token
         // written, which is most of writing at depth, for about the drift f32 shows). With TORC_GPU_ATTN the card
-        // reads the passes that keep every position from this cache (int8 or 16-bit rows; the tier leaves an f32
-        // cache and a ring to the CPU), and the shared engine runs the CPU's share of each block
+        // reads every pass's prompt blocks from this cache (int8 or 16-bit rows), and the shared engine runs the
+        // CPU's share of each block; the tier reads rows by position, so with it the sliding-window passes keep every
+        // position too (no ring: at 32k about 2.7 GB more at int8), and an f32 cache, which it leaves to the CPU,
+        // keeps its rings
         let kvf = crate::attn::kv_switch()?.unwrap_or(crate::attn::KvFmt::I8);
+        let card = card && kvf != crate::attn::KvFmt::F32;
+        let ring = (!crate::switches::is("TORC_INK_RING", "0") && !card)
+            .then_some((h.window + BLOCK_MAX + RING_SLACK).next_multiple_of(256))
+            .filter(|&c| c < n_ctx as usize);
         let span = h.loop_end - h.loop_start;
         let pass = (0..h.n_pass)
             .map(|s| {
@@ -630,11 +633,7 @@ impl Ink {
                 };
                 let mut kc = crate::attn::KvCache::with_fmt(h.n_head_kv, h.head_dim, cap, kvf);
                 kc.ring = cap < n_ctx as usize;
-                Pass {
-                    hist: vec![0.0; 3 * (2 * kvd + 2 * dm)],
-                    card: card && !kc.ring && kvf != crate::attn::KvFmt::F32,
-                    kc,
-                }
+                Pass { hist: vec![0.0; 3 * (2 * kvd + 2 * dm)], card: card && !kc.ring, kc }
             })
             .collect();
         let tok_norm = w.need("token_embd_norm.weight")?.f32s()?;
