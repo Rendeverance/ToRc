@@ -26,7 +26,8 @@
 //!
 //! A shape the generic kernel is slower on has a kernel file of its own, and Kern::of is the table that says which
 //! shape runs on which: head dim 256 with 8 query heads per KV head at int8 (the Qwen 35B's full-attention layers) on
-//! gpu_attn_gqa8.wgsl, MLA's absorbed head (one KV head of 576: GLM-4.7-Flash, Moonlight) on gpu_attn_mla.wgsl. Work
+//! gpu_attn_gqa8.wgsl, MLA's absorbed head (one KV head of 576: GLM-4.7-Flash, Moonlight) on gpu_attn_mla.wgsl, and
+//! Inkling's shapes (a bias by distance and a sink per query on every score) on gpu_attn_ink.wgsl. Work
 //! for one model goes in that model's kernel file, not in the generic one, which every other shape runs through. The
 //! host code here (run_block) is the same for every kernel, and each share is kept per adapter, kernel and shape, so
 //! nothing one shape learns reaches another.
@@ -98,6 +99,8 @@ enum Kern {
     Gqa8,
     /// gpu_attn_mla.wgsl: one KV head of 576 (MLA's absorbed head: GLM-4.7-Flash, Moonlight)
     Mla,
+    /// gpu_attn_ink.wgsl: Inkling's shapes (a bias by distance and a sink per query on every score)
+    Ink,
 }
 
 impl Kern {
@@ -109,7 +112,9 @@ impl Kern {
             std::sync::LazyLock::new(|| crate::switches::is("TORC_GPU_KERNEL", "generic"));
         let (hd, g, k16, sink, qsa, ink) = s;
         let plain = window == 0 && !sink && !qsa && !ink;
-        if *GENERIC {
+        if ink {
+            Kern::Ink
+        } else if *GENERIC {
             Kern::Generic
         } else if plain && hd == 256 && g == 8 && !k16 {
             Kern::Gqa8
@@ -125,15 +130,17 @@ impl Kern {
             Kern::Generic => "generic",
             Kern::Gqa8 => "gqa8",
             Kern::Mla => "mla",
+            Kern::Ink => "inkling",
         }
     }
 
     /// An older tune key for this kernel's share (one for all adapters and shapes): read once, so
-    /// a machine starts from what it had learned.
-    fn old_key(self) -> &'static str {
+    /// a machine starts from what it had learned. None for a kernel that never had one.
+    fn old_key(self) -> Option<&'static str> {
         match self {
-            Kern::Generic => "gpu_share_permille_v2",
-            Kern::Gqa8 | Kern::Mla => "gpu_share_permille",
+            Kern::Generic => Some("gpu_share_permille_v2"),
+            Kern::Gqa8 | Kern::Mla => Some("gpu_share_permille"),
+            Kern::Ink => None,
         }
     }
 }
@@ -347,8 +354,9 @@ impl Gpu {
         })
     }
 
-    /// Kernel `k` for shape `s`, compiled on first use. The generic and MLA kernels get the shape's constants in front
-    /// (the generic one lays its rows out by the power of two at or above g, the MLA one by g itself) and keep their
+    /// Kernel `k` for shape `s`, compiled on first use. The generic, Inkling and MLA kernels get the shape's constants
+    /// in front (the generic and Inkling ones lay their rows out by the power of two at or above g, the MLA one by g
+    /// itself) and keep their
     /// sink and pick lines only when the shape has them (an unused binding must not appear in the layout); the gqa8
     /// kernel is its file as it is.
     fn kernel(&mut self, k: Kern, s: Shape) -> &Pipes {
@@ -367,8 +375,12 @@ impl Gpu {
                     );
                     ("gpu_attn_mla", src, 64 / g)
                 }
-                Kern::Generic => {
-                    let body = include_str!("gpu_attn.wgsl")
+                Kern::Generic | Kern::Ink => {
+                    let (label, file) = match k {
+                        Kern::Ink => ("gpu_attn_ink", include_str!("gpu_attn_ink.wgsl")),
+                        _ => ("gpu_attn", include_str!("gpu_attn.wgsl")),
+                    };
+                    let body = file
                         .replace("/*SINK*/", if sink { "" } else { "//" })
                         .replace("/*QSA*/", if qsa { "" } else { "//" })
                         .replace("/*INK*/", if ink { "" } else { "//" });
@@ -378,7 +390,7 @@ impl Gpu {
                         "const HD: u32 = {hd}u;\nconst G: u32 = {g}u;\nconst GP: u32 = {gp}u;\nconst K16: bool = {k16};\nconst KW: u32 = {kw}u;\n\
                         const VC: u32 = {vc}u;\n{body}"
                     );
-                    ("gpu_attn", src, 64 / gp)
+                    (label, src, 64 / gp)
                 }
             };
             let dev = &self.dev;
@@ -407,19 +419,19 @@ impl Gpu {
     /// 0 means adapt switched the GPU off for it (too slow): it stays off.
     fn state(&mut self, at: Use) -> &mut Share {
         if !self.shares.contains_key(&at) {
-            let (k, (hd, g, k16, sink, qsa, ink), windowed) = at;
+            // (an Inkling shape always runs on its own kernel, whose name says so)
+            let (k, (hd, g, k16, sink, qsa, _), windowed) = at;
             let what = format!(
-                "{} {hd}x{g}{}{}{}{}{}",
+                "{} {hd}x{g}{}{}{}{}",
                 k.name(),
                 if k16 { " 16-bit" } else { "" },
                 if sink { " sinks" } else { "" },
                 if qsa { " picks" } else { "" },
-                if ink { " inkling" } else { "" },
                 if windowed { " window" } else { "" }
             );
             let key = format!("gpu_share_permille {} {what}", self.name);
             let learned = crate::tune::get(&key)
-                .or_else(|| crate::tune::get(k.old_key()))
+                .or_else(|| k.old_key().and_then(crate::tune::get))
                 .map(|v| if v == 0 { 0.0 } else { (v as f64 / 1000.0).clamp(SHARE_MIN, 0.95) });
             let share = self.fixed.or(learned).unwrap_or(0.3);
             let how = match (self.fixed, learned) {
