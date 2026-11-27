@@ -608,19 +608,21 @@ pub fn run_block(
         });
         f.run_block(kv, &q[t0 * qd..], qd, t1 - t0, (pos0 + t0) as u32, o, sel.as_ref());
     };
-    run_with(kv, f.shape(), f.sinks(), None, q, qd, n, pos0, out, &mut cpu)
+    run_with(kv, f.shape(), f.sinks(), None, None, q, qd, n, pos0, out, &mut cpu)
 }
 
 /// Inkling's attention for the GPU (its own CPU attention, inkling.rs): each score also gets the query's distance bias
 /// (rel . relb[d] for d < 1024: rel the block's [n][nh][16], relb the layer's [1024][16]) less the query's sink (snq,
-/// [n][nh]), and the softmax a zero logit beside the keys. kv holds the pass's keys and values at 16 bits, as
-/// KvCache; `cpu(t0, t1, out)` runs tokens t0..t1 of the block on the CPU (the GPU's share is the first tokens).
+/// [n][nh]), and the softmax a zero logit beside the keys. kv is the pass's cache (int8 or 16-bit rows); `cpu(t0, t1,
+/// out)` runs tokens t0..t1 of the block on the CPU (the GPU's share is the first tokens). `from`: the fewest keys a
+/// block must see before the card takes part, in place of the shared default (TORC_GPU_FROM, when given, wins).
 /// None, with nothing done, when the tier is off or does not take the block. Not bit-identical (fast mode).
 #[allow(clippy::too_many_arguments)]
 pub fn run_block_ink(
     kv: &KvCache,
     shape: (usize, usize, usize, f32, usize),
     ink: &InkExtras,
+    from: usize,
     q: &[f32],
     qd: usize,
     n: usize,
@@ -629,7 +631,7 @@ pub fn run_block_ink(
     cpu: &mut dyn FnMut(usize, usize, &mut [f32]),
 ) -> Option<usize> {
     let zeros = vec![0f32; shape.0];
-    run_with(kv, shape, Some(&zeros), Some(ink), q, qd, n, pos0, out, cpu)
+    run_with(kv, shape, Some(&zeros), Some(ink), Some(from), q, qd, n, pos0, out, cpu)
 }
 
 /// Inkling's extras for run_block_ink.
@@ -645,6 +647,7 @@ fn run_with(
     fshape: (usize, usize, usize, f32, usize),
     sinks: Option<&[f32]>,
     ink: Option<&InkExtras>,
+    from_model: Option<usize>,
     q: &[f32],
     qd: usize,
     n: usize,
@@ -653,9 +656,11 @@ fn run_with(
     cpu: &mut dyn FnMut(usize, usize, &mut [f32]),
 ) -> Option<usize> {
     let (min, from) = *LIMITS;
-    // Inkling's blocks go to the card from the first one unless TORC_GPU_FROM says otherwise (its short prompts gain
-    // from the card too, unlike the shared default of 4096 keys)
-    let from = if ink.is_some() && !crate::switches::given("TORC_GPU_FROM") { 0 } else { from };
+    // a model may start the card sooner or later than the shared default; TORC_GPU_FROM, when given, wins
+    let from = match from_model {
+        Some(f) if !crate::switches::given("TORC_GPU_FROM") => f,
+        _ => from,
+    };
     if n < min || pos0 + n < from || OFF.load(Ordering::Relaxed) {
         return None;
     }

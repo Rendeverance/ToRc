@@ -1119,7 +1119,8 @@ impl Ink {
                 ext: h.extent,
                 sink: &sink[a * nh..b * nh],
             };
-            // TORC_GPU_ATTN=1: the card takes the block's first tokens, reading this cache, the shared engine the rest
+            // TORC_GPU_ATTN=1: the card takes the block's first tokens, reading this cache, the shared engine the rest;
+            // from the first block on (Inkling's short prompts gain from the card too, unlike the shared default)
             #[cfg(feature = "gpu")]
             let on_gpu = match st.card {
                 true => {
@@ -1128,6 +1129,7 @@ impl Ink {
                         kc,
                         (nh, nkv, hd, scale, win),
                         &ink,
+                        0,
                         &q,
                         qd,
                         n,
