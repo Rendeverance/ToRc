@@ -347,13 +347,8 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         if e.pipe.is_some() && !crate::switches::given("TORC_BLOCK") {
             e.block = 256;
         }
-        // saved chats on disk: on one machine (a pipeline worker's half of the state is not saved with them) and
-        // without the GPU tier (whose 16-bit copy of the keys and values a load would not refill)
-        e.saved = crate::chat::saved::Saved::new(
-            e.pipe.is_none() && e.m.saves_whole_state(),
-            &e.m.w.file.header.model_id,
-            "inkling2",
-        );
+        // saved chats on disk: on one machine (a pipeline worker's half of the state is not saved with them)
+        e.saved = crate::chat::saved::Saved::new(e.pipe.is_none(), &e.m.w.file.header.model_id, "inkling2");
         let mut last = vec![0.0f32; nv];
         let _ = e.fwd(&[0u32; 16], 0, Some(&mut last));
         let _ = e.fwd(&[0], 16, Some(&mut last));
