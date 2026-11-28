@@ -54,12 +54,24 @@ pub struct Hparams {
     /// deepseek2: multi-head latent attention (mla.rs). head_dim is then the cache row (kv_lora + n_rot) and n_head_kv
     /// 1
     pub mla: Option<crate::mla::MlaDims>,
+    /// bailingmoe3: which of the attention layers are MLA (its `attention.head_count_kv` array: 0: a KDA layer).
+    /// None: every attention layer is MLA (deepseek2)
+    pub mla_layers: Option<Vec<bool>>,
+    /// bailingmoe3 (KDA): the decay gate's floor (`kda.gate_lower_bound`, negative; 0: not a KDA model). The gate is a
+    /// per-channel `ssm_dt_b + ssm_f_a x` times `-A` sigmoid, not a per-head decay (rec.rs)
+    pub kda_gate_lb: f32,
+    /// bailingmoe3: KDA recurrent layers (rec.rs's kda path): separate q, k and v matrices and convolutions
+    pub kda: bool,
     /// the attention scores' scale when it is not 1 / sqrt(head_dim) (deepseek2: 1 / sqrt(key_length_mla))
     pub attn_scale: Option<f32>,
     /// deepseek2's expert gating: sigmoid (else softmax), renormalised when norm_w, times w_scale (moe.rs pick_sigmoid)
     pub gate_sigmoid: bool,
     pub norm_w: bool,
     pub w_scale: f32,
+    /// bailingmoe3 grouped routing: experts split into n_expert_groups contiguous groups, only the n_group_used
+    /// groups with the highest top-2 biased-prob sums stay eligible before the expert top-k (0: no grouping)
+    pub n_expert_groups: u32,
+    pub n_group_used: u32,
     /// lfm2moe: which layers are attention (a layer with 0 KV heads is a short convolution, rec.rs); None: every
     /// full_attention_interval-th layer
     pub attn_layers: Option<Vec<bool>>,
@@ -85,7 +97,11 @@ impl Hparams {
         // lfm2moe (LFM2 / LFM2.5-8B-A1B): attention layers and short-convolution layers, as its per-layer KV head count
         // says (0: a convolution), no DeltaNet
         let lfm2 = arch == "lfm2moe";
-        let plain = arch == "qwen3moe" || ernie || ds || lfm2;
+        // bailingmoe3 (Ling 3.0 Tiny): KDA recurrent layers with MLA on every 4th layer (the head_count_kv array names
+        // them), sigmoid MoE like deepseek2's. llama.cpp's graph is the reference; it reads no expert_group_* keys,
+        // so the routing is plain sigmoid top-k
+        let ling = arch == "bailingmoe3";
+        let plain = arch == "qwen3moe" || ernie || ds || lfm2 || arch == "dflash";
         let hc_arch = arch == "qwen4exp";
         let need = |k: &str| m.arch_u32(k).ok_or_else(|| format::Error(format!("missing {arch}.{k}")));
         let needf = |k: &str| m.arch_f32(k).ok_or_else(|| format::Error(format!("missing {arch}.{k}")));
@@ -94,9 +110,9 @@ impl Hparams {
         let n_layer = blocks - n_mtp;
         let d_model = need("embedding_length")?;
         let n_head = need("attention.head_count")?;
-        let kv_per_layer = if lfm2 { m.ints(&m.arch_key("attention.head_count_kv")) } else { None };
+        let kv_per_layer = if lfm2 || ling { m.ints(&m.arch_key("attention.head_count_kv")) } else { None };
         let attn_layers = kv_per_layer.as_ref().map(|v| v.iter().map(|&k| k > 0).collect::<Vec<bool>>());
-        let mut n_head_kv = if ds {
+        let mut n_head_kv = if ds || ling {
             1
         } else if let Some(v) = &kv_per_layer {
             v.iter().copied().max().unwrap_or(0) as u32
@@ -113,7 +129,10 @@ impl Hparams {
         // deepseek2: the cache row is the latent and the rotary key (kv_lora + n_rot), one KV head; the scores are
         // scaled by the full key width of a head (key_length_mla: its no-rope part and its rope part)
         let (mut mla, mut attn_scale) = (None, None);
+        let (mut mla_layers, mut kda_gate_lb) = (None::<Vec<bool>>, 0.0f32);
         let (mut gate_sigmoid, mut norm_w, mut w_scale) = (false, true, 1.0f32);
+        // bailingmoe3's grouped routing (0: off); llama.cpp applies it whenever the keys carry nonzero counts
+        let (mut n_groups, mut n_group_used) = (0u32, 0u32);
         if ds {
             if m.arch_f32("rope.scaling.factor").is_some_and(|f| f > 1.0) {
                 return err("deepseek2 with YaRN rope scaling: not supported yet");
@@ -142,6 +161,35 @@ impl Hparams {
             norm_w = m.arch_u32("expert_weights_norm").is_some_and(|v| v != 0);
             w_scale = m.arch_f32("expert_weights_scale").filter(|&v| v != 0.0).unwrap_or(1.0);
         }
+        if ling {
+            // bailingmoe3: the same MLA as deepseek2 on the layers its KV-head array names (1: MLA, 0: a KDA layer).
+            // The rope is llama.cpp's NORM (adjacent pairs), which mla.rs already does
+            n_groups = m.arch_u32("expert_group_count").unwrap_or(0);
+            n_group_used = m.arch_u32("expert_group_used_count").unwrap_or(0);
+            if n_group_used > 0 && (n_groups == 0 || m.arch_u32("expert_count").unwrap_or(0) % n_groups != 0) {
+                return err("bailingmoe3: expert_group_used_count is set but the groups do not split the experts");
+            }
+            let kv_lora = need("attention.kv_lora_rank")?;
+            let key_mla = m.arch_u32("attention.key_length_mla").unwrap_or(head_dim);
+            let v_mla = m.arch_u32("attention.value_length_mla").unwrap_or(head_dim);
+            if key_mla <= n_rot {
+                return err("bailingmoe3: the MLA key is no wider than its rotary part");
+            }
+            mla = Some(crate::mla::MlaDims {
+                q_lora: need("attention.q_lora_rank")? as usize,
+                kv_lora: kv_lora as usize,
+                nope: (key_mla - n_rot) as usize,
+                vd: v_mla as usize,
+            });
+            attn_scale = Some(1.0 / (key_mla as f32).sqrt());
+            head_dim = kv_lora + n_rot;
+            gate_sigmoid = m.arch_u32("expert_gating_func") == Some(2);
+            norm_w = m.arch_u32("expert_weights_norm").is_some_and(|v| v != 0);
+            w_scale = m.arch_f32("expert_weights_scale").filter(|&v| v != 0.0).unwrap_or(1.0);
+            mla_layers = Some((0..blocks).map(|l| kv_per_layer.as_ref().is_some_and(|v| v[l as usize] > 0)).collect());
+            // the recurrence kernel takes the safe gate's form (llama.cpp asserts it too)
+            kda_gate_lb = -m.arch_f32("kda.gate_lower_bound").unwrap_or(5.0).abs();
+        }
         if lfm2 {
             // llama.cpp's lfm2moe: the gating its metadata names (2: sigmoid), the weights always renormalised
             gate_sigmoid = m.arch_u32("expert_gating_func") == Some(2);
@@ -151,6 +199,17 @@ impl Hparams {
         let full_attention_interval = if plain { 1 } else { m.arch_u32("full_attention_interval").unwrap_or(4) };
         let ssm = if plain {
             None
+        } else if ling {
+            // KDA (Ling): key and value heads are the model's attention heads, the head dim is kda.head_dim; the gate
+            // and decay are per channel (rec.rs), not the per-head ssm_alpha / ssm_beta of the other DeltaNet models
+            let hd = need("kda.head_dim")?;
+            Some(Ssm {
+                d_conv: need("ssm.conv_kernel")?,
+                ds: hd,
+                n_key_heads: n_head,
+                n_value_heads: n_head,
+                d_inner: n_head * hd,
+            })
         } else {
             Some(Ssm {
                 d_conv: need("ssm.conv_kernel")?,
@@ -205,10 +264,15 @@ impl Hparams {
             rope_pairs: ernie || ds,
             kv16: ernie || ds || lfm2,
             mla,
+            mla_layers,
+            kda_gate_lb,
+            kda: ling,
             attn_scale,
             gate_sigmoid,
             norm_w,
             w_scale,
+            n_expert_groups: n_groups,
+            n_group_used,
             attn_layers,
             short_conv: if lfm2 { need("shortconv.l_cache")? } else { 0 },
         };
@@ -255,6 +319,15 @@ impl Hparams {
         match &self.attn_layers {
             Some(v) => v.get(layer as usize).copied().unwrap_or(false),
             None => (layer + 1).is_multiple_of(self.full_attention_interval),
+        }
+    }
+
+    /// Whether an attention layer is the MLA one (bailingmoe3 alternates KDA and MLA; every other MLA model is all
+    /// MLA)
+    pub fn is_mla(&self, layer: u32) -> bool {
+        match &self.mla_layers {
+            Some(v) => v.get(layer as usize).copied().unwrap_or(false),
+            None => true,
         }
     }
 }

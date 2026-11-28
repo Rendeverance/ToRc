@@ -429,6 +429,7 @@ impl Bpe {
             | ("gpt2", "glm4")
             | ("gpt2", "lfm2")
             | ("gpt2", "kimi-k2")
+            | ("gpt2", "bailingmoe2")
             | ("gpt2", "gpt-4o")
             | ("gpt2", "inkling2") => (true, false),
             ("gemma4", _) | ("llama", _) => (false, false),

@@ -129,6 +129,11 @@ fn fast_on() -> bool {
     *ON
 }
 
+pub(crate) use fast::{drafter_dots, drafter_quantize};
+
+/// The widest head `fast_dots` allows (fast::HD_MAX).
+pub(crate) const FAST_HD_MAX: usize = fast::HD_MAX;
+
 /// Whether fast::scores takes this cache and head width: int8 keys, and a head of at most 256 numbers in whole
 /// sixteens (so a score's integer sum stays inside 32 bits: 256 x 127 x 32767 is under 2^31).
 fn fast_fits(kv: &KvCache, hd: usize) -> bool {
@@ -192,6 +197,76 @@ mod fast {
     #[cfg_attr(any(target_arch = "aarch64", target_arch = "x86_64"), allow(dead_code))]
     pub(super) fn dots_portable<const NS: usize>(k: &[i8], q: &[[i16; HD_MAX]; NS], hd: usize) -> [i32; NS] {
         std::array::from_fn(|s| k[..hd].iter().zip(&q[s][..hd]).map(|(&a, &b)| a as i32 * b as i32).sum())
+    }
+
+    /// fast::quantize for the drafter (dflash.rs): a query row to sixteen bits, returning its step.
+    pub(crate) fn drafter_quantize(q: &[f32], out: &mut [i16]) -> f32 {
+        quantize(q, out)
+    }
+
+    /// The per-row integer sums of `scores` over a caller-owned block of int8 key rows: the DFlash drafter keeps
+    /// its own cache in this same int8-plus-per-head-scale shape (dflash.rs), and its scores must be `scores`' bits
+    /// on the same numbers, so this is the same dispatch without the KvCache around it. Row t of the cache starts
+    /// at k[t * hd..]; sums[t] gets its NS integer sums.
+    pub(crate) fn drafter_dots<const NS: usize>(
+        k: &[i8],
+        n: usize,
+        q16: &[[i16; HD_MAX]; NS],
+        hd: usize,
+        sums: &mut [[i32; NS]],
+    ) {
+        assert!(hd <= HD_MAX && hd.is_multiple_of(16) && k.len() >= n * hd && sums.len() >= n);
+        #[cfg(target_arch = "x86_64")]
+        {
+            static KIND: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+                if std::arch::is_x86_feature_detected!("avxvnni") {
+                    1
+                } else if std::arch::is_x86_feature_detected!("avx512vnni")
+                    && std::arch::is_x86_feature_detected!("avx512vl")
+                {
+                    2
+                } else if std::arch::is_x86_feature_detected!("avx2") {
+                    0
+                } else {
+                    3
+                }
+            });
+            if *KIND < 3 {
+                for t in 0..n {
+                    // SAFETY: hd is whole sixteens at most HD_MAX and the row and every query hold hd of them
+                    // (checked), as in scores
+                    sums[t] = unsafe {
+                        match *KIND {
+                            1 => x86::dots_vnni::<NS>(k[t * hd..].as_ptr(), q16, hd),
+                            2 => x86::dots_vnni512::<NS>(k[t * hd..].as_ptr(), q16, hd),
+                            _ => x86::dots_avx2::<NS>(k[t * hd..].as_ptr(), q16, hd),
+                        }
+                    };
+                }
+                return;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            static OK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                std::arch::is_aarch64_feature_detected!("dotprod") && std::arch::is_aarch64_feature_detected!("i8mm")
+            });
+            if *OK {
+                let (mut hi, mut lo) = ([[0i8; HD_MAX]; NS], [[0u8; HD_MAX]; NS]);
+                for s in 0..NS {
+                    arm::split(&q16[s], &mut hi[s], &mut lo[s]);
+                }
+                for t in 0..n {
+                    // SAFETY: as in scores' ARM branch, hd checked above
+                    sums[t] = unsafe { arm::dots::<NS>(k[t * hd..].as_ptr(), &hi, &lo, hd) };
+                }
+                return;
+            }
+        }
+        #[allow(unreachable_code)]
+        for t in 0..n {
+            sums[t] = dots_portable::<NS>(&k[t * hd..], q16, hd);
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -719,12 +794,12 @@ fn row_f32(kv: &KvCache, v: bool, at: usize, hd: usize, out: &mut [f32]) {
     if !kv.k32.is_empty() {
         out[..hd].copy_from_slice(if v { &kv.v32[at..at + hd] } else { &kv.k32[at..at + hd] });
     } else if kv.k16.is_empty() {
-        let b = if v { &kv.v } else { &kv.k };
+        let b = if v { kv.v_bytes() } else { &kv.k };
         for (o, &x) in out.iter_mut().zip(&b[at..at + hd]) {
             *o = x as f32;
         }
     } else {
-        let b = if v { &kv.v16 } else { &kv.k16 };
+        let b = if v { kv.v_h16() } else { &kv.k16 };
         for (o, &x) in out.iter_mut().zip(&b[at..at + hd]) {
             *o = x as f32;
         }
@@ -798,7 +873,7 @@ impl Fattn {
                             let ot = &mut o[t * hd..(t + 1) * hd];
                             for (k, j) in (lo(p)..=p).enumerate() {
                                 row_f32(kv, true, (kh * kv.cap + kv.slot(j)) * hd, hd, &mut row);
-                                let c = w[k] / z * kv.v_scale[kh * kv.cap + kv.slot(j)] as f64;
+                                let c = w[k] / z * kv.v_scales()[kh * kv.cap + kv.slot(j)] as f64;
                                 for d in 0..hd {
                                     ot[d] += c * row[d] as f64;
                                 }
@@ -1087,7 +1162,7 @@ impl Fattn {
                     return;
                 }
             }
-            let (m, l) = weights(row, len, to, &kv.v_scale[base..base + len]);
+            let (m, l) = weights(row, len, to, &kv.v_scales()[base..base + len]);
             p[0] = m;
             p[1] = l;
         };
@@ -1511,10 +1586,10 @@ mod portable {
             let b = if v { &kv.v32 } else { &kv.k32 };
             std::array::from_fn(|l| b[at + l])
         } else if kv.k16.is_empty() {
-            let b = if v { &kv.v } else { &kv.k };
+            let b = if v { kv.v_bytes() } else { &kv.k };
             std::array::from_fn(|l| b[at + l] as f32)
         } else {
-            let b = if v { &kv.v16 } else { &kv.k16 };
+            let b = if v { kv.v_h16() } else { &kv.k16 };
             std::array::from_fn(|l| b[at + l] as f32)
         }
     }
@@ -1650,12 +1725,12 @@ mod neon {
                 if !kf.is_empty() {
                     conv(&kv.k[at..at + n], kf);
                 }
-                conv(&kv.v[at..at + n], vf);
+                conv(kv.v_bytes()[at..at + n].as_ref(), vf);
             } else {
                 if !kf.is_empty() {
                     conv(&kv.k16[at..at + n], kf);
                 }
-                conv(&kv.v16[at..at + n], vf);
+                conv(&kv.v_h16()[at..at + n], vf);
             }
         }
     }
@@ -1680,9 +1755,9 @@ mod neon {
             match (kv.k16.is_empty(), v) {
                 _ if !kv.k32.is_empty() => conv(if v { &kv.v32[at..at + n] } else { &kv.k32[at..at + n] }, out),
                 (true, false) => conv(&kv.k[at..at + n], out),
-                (true, true) => conv(&kv.v[at..at + n], out),
+                (true, true) => conv(kv.v_bytes()[at..at + n].as_ref(), out),
                 (false, false) => conv(&kv.k16[at..at + n], out),
-                (false, true) => conv(&kv.v16[at..at + n], out),
+                (false, true) => conv(&kv.v_h16()[at..at + n], out),
             }
         }
     }
@@ -2047,12 +2122,12 @@ mod neon {
             if !kv.v32.is_empty() {
                 assert!(kv.v32.len() >= at + nt * hd);
                 values_rows_from::<NS, f32, true>(kv.v32.as_ptr().add(at), nt, hd, w.as_ptr(), op);
-            } else if kv.v16.is_empty() {
-                assert!(kv.v.len() >= at + nt * hd);
-                values_rows_from::<NS, i8, true>(kv.v.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+            } else if kv.v_h16().is_empty() {
+                assert!(kv.v_bytes().len() >= at + nt * hd);
+                values_rows_from::<NS, i8, true>(kv.v_bytes().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             } else {
-                assert!(kv.v16.len() >= at + nt * hd);
-                values_rows_from::<NS, i16, true>(kv.v16.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+                assert!(kv.v_h16().len() >= at + nt * hd);
+                values_rows_from::<NS, i16, true>(kv.v_h16().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             }
         }
     }
@@ -2075,12 +2150,12 @@ mod neon {
             if !kv.v32.is_empty() {
                 assert!(kv.v32.len() >= at + nt * hd);
                 values_rows::<NS, f32>(kv.v32.as_ptr().add(at), nt, hd, w.as_ptr(), op);
-            } else if kv.v16.is_empty() {
-                assert!(kv.v.len() >= at + nt * hd);
-                values_rows::<NS, i8>(kv.v.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+            } else if kv.v_h16().is_empty() {
+                assert!(kv.v_bytes().len() >= at + nt * hd);
+                values_rows::<NS, i8>(kv.v_bytes().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             } else {
-                assert!(kv.v16.len() >= at + nt * hd);
-                values_rows::<NS, i16>(kv.v16.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+                assert!(kv.v_h16().len() >= at + nt * hd);
+                values_rows::<NS, i16>(kv.v_h16().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             }
         }
     }
@@ -2224,12 +2299,12 @@ mod x86 {
                 if !kf.is_empty() {
                     conv(&kv.k[at..at + n], kf);
                 }
-                conv(&kv.v[at..at + n], vf);
+                conv(kv.v_bytes()[at..at + n].as_ref(), vf);
             } else {
                 if !kf.is_empty() {
                     conv(&kv.k16[at..at + n], kf);
                 }
-                conv(&kv.v16[at..at + n], vf);
+                conv(&kv.v_h16()[at..at + n], vf);
             }
         }
     }
@@ -2471,12 +2546,12 @@ mod x86 {
             if !kv.v32.is_empty() {
                 assert!(kv.v32.len() >= at + nt * hd);
                 values_rows_from::<NS, f32, true>(kv.v32.as_ptr().add(at), nt, hd, w.as_ptr(), op);
-            } else if kv.v16.is_empty() {
-                assert!(kv.v.len() >= at + nt * hd);
-                values_rows_from::<NS, i8, true>(kv.v.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+            } else if kv.v_h16().is_empty() {
+                assert!(kv.v_bytes().len() >= at + nt * hd);
+                values_rows_from::<NS, i8, true>(kv.v_bytes().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             } else {
-                assert!(kv.v16.len() >= at + nt * hd);
-                values_rows_from::<NS, i16, true>(kv.v16.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+                assert!(kv.v_h16().len() >= at + nt * hd);
+                values_rows_from::<NS, i16, true>(kv.v_h16().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             }
         }
     }
@@ -2499,12 +2574,12 @@ mod x86 {
             if !kv.v32.is_empty() {
                 assert!(kv.v32.len() >= at + nt * hd);
                 values_rows::<NS, f32>(kv.v32.as_ptr().add(at), nt, hd, w.as_ptr(), op);
-            } else if kv.v16.is_empty() {
-                assert!(kv.v.len() >= at + nt * hd);
-                values_rows::<NS, i8>(kv.v.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+            } else if kv.v_h16().is_empty() {
+                assert!(kv.v_bytes().len() >= at + nt * hd);
+                values_rows::<NS, i8>(kv.v_bytes().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             } else {
-                assert!(kv.v16.len() >= at + nt * hd);
-                values_rows::<NS, i16>(kv.v16.as_ptr().add(at), nt, hd, w.as_ptr(), op);
+                assert!(kv.v_h16().len() >= at + nt * hd);
+                values_rows::<NS, i16>(kv.v_h16().as_ptr().add(at), nt, hd, w.as_ptr(), op);
             }
         }
     }
@@ -2630,7 +2705,7 @@ mod tests {
                 let o = &mut out[t * qd + h * hd..t * qd + (h + 1) * hd];
                 for (k, &j) in js.iter().enumerate() {
                     row_f32(kv, true, (kh * kv.cap + j) * hd, hd, &mut row);
-                    let vs = kv.v_scale[kh * kv.cap + j] as f64;
+                    let vs = kv.v_scales()[kh * kv.cap + j] as f64;
                     for d in 0..hd {
                         o[d] += (w[k] / z * row[d] as f64 * vs) as f32;
                     }

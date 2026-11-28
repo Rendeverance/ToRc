@@ -110,6 +110,9 @@ pub struct KvCache {
     pub ix_sc: Vec<f32>,
     /// the first position whose copy on the GPU (gpu.rs) may be stale: every write of keys and values lowers it
     pub gpu_lo: usize,
+    /// MLA layers (set by share_v_with_k): the cache's V rows are byte-identical to its K rows (the absorbed
+    /// latent + rope row is stored once per position), so V lives in the K buffers and reads go through them.
+    pub v_eq_k: bool,
 }
 
 impl KvCache {
@@ -232,6 +235,7 @@ impl KvCache {
     /// head (the two machines' caches may hold different contexts), their scales, then the whole indexer.
     pub fn put_bytes(&self, hd: usize, npos: usize, b: &mut Vec<u8>) {
         let (nh, cap) = (self.k_scale.len() / self.cap.max(1), self.cap);
+        let (v8, vh, vs) = (self.v_bytes(), self.v_h16(), self.v_scales());
         if self.fmt() == KvFmt::F32 {
             for x in [&self.k32, &self.v32] {
                 for h in 0..nh {
@@ -241,14 +245,14 @@ impl KvCache {
                 }
             }
         } else if self.k16.is_empty() {
-            for x in [&self.k, &self.v] {
+            for x in [&self.k, v8] {
                 for h in 0..nh {
                     b.extend(x[h * cap * hd..(h * cap + npos) * hd].iter().map(|&v| v as u8));
                 }
             }
         } else {
             // qwen4exp keeps K and V at 16 bits
-            for x in [&self.k16, &self.v16] {
+            for x in [&self.k16, vh] {
                 for h in 0..nh {
                     for v in &x[h * cap * hd..(h * cap + npos) * hd] {
                         b.extend(v.to_le_bytes());
@@ -256,7 +260,7 @@ impl KvCache {
                 }
             }
         }
-        for x in [&self.k_scale, &self.v_scale] {
+        for x in [&self.k_scale, vs] {
             for h in 0..nh {
                 for f in &x[h * cap..h * cap + npos] {
                     b.extend(f.to_le_bytes());
@@ -308,6 +312,13 @@ impl KvCache {
             }
         } else if self.k16.is_empty() {
             for x in [&mut self.k, &mut self.v] {
+                // an aliased MLA cache: the V section repeats the K section, consume it and write nothing
+                if x.is_empty() {
+                    for _ in 0..nh {
+                        need(npos * hd)?;
+                    }
+                    continue;
+                }
                 for h in 0..nh {
                     let r = need(npos * hd)?;
                     for (d, &v) in x[h * cap * hd..(h * cap + npos) * hd].iter_mut().zip(&r) {
@@ -317,6 +328,12 @@ impl KvCache {
             }
         } else {
             for x in [&mut self.k16, &mut self.v16] {
+                if x.is_empty() {
+                    for _ in 0..nh {
+                        need(npos * hd * 2)?;
+                    }
+                    continue;
+                }
                 for h in 0..nh {
                     let r = need(npos * hd * 2)?;
                     for (d, c) in x[h * cap * hd..(h * cap + npos) * hd].iter_mut().zip(r.chunks_exact(2)) {
@@ -326,6 +343,12 @@ impl KvCache {
             }
         }
         for x in [&mut self.k_scale, &mut self.v_scale] {
+            if x.is_empty() {
+                for _ in 0..nh {
+                    need(npos * 4)?;
+                }
+                continue;
+            }
             for h in 0..nh {
                 let r = need(npos * 4)?;
                 for (d, c) in x[h * cap..h * cap + npos].iter_mut().zip(r.chunks_exact(4)) {
@@ -400,7 +423,27 @@ impl KvCache {
             qsa: false,
             ix_sc: Vec::new(),
             gpu_lo: 0,
+            v_eq_k: false,
         }
+    }
+
+    /// MLA: free the duplicate V rows and route V reads to K. Writer sides must guard their V writes on v_eq_k.
+    pub fn share_v_with_k(&mut self) {
+        self.v_eq_k = true;
+        self.v = Vec::new();
+        self.v16 = Vec::new();
+        self.v_scale = Vec::new();
+    }
+
+    /// the value-side readers: the shared K buffers when V is aliased
+    pub fn v_bytes(&self) -> &[i8] {
+        if self.v_eq_k { &self.k } else { &self.v }
+    }
+    pub fn v_h16(&self) -> &[i16] {
+        if self.v_eq_k { &self.k16 } else { &self.v16 }
+    }
+    pub fn v_scales(&self) -> &[f32] {
+        if self.v_eq_k { &self.k_scale } else { &self.v_scale }
     }
 }
 
@@ -1205,6 +1248,7 @@ mod kv_bytes_tests {
             qsa: false,
             ix_sc: Vec::new(),
             gpu_lo: 0,
+            v_eq_k: false,
         }
     }
 
@@ -1234,6 +1278,24 @@ mod kv_bytes_tests {
             },
             at,
         )
+    }
+
+    /// MLA aliasing: once the V rows were written identically to K (mla.rs store writes the same row twice),
+    /// share_v_with_k keeps reads and the layer_states wire format unchanged.
+    #[test]
+    fn mla_shared_rows_keep_reads_and_wire() {
+        let mut c = cache(false, 1, 8, 4, 0);
+        c.v.copy_from_slice(&c.k);
+        c.v_scale.copy_from_slice(&c.k_scale);
+        let mut before = Vec::new();
+        c.put_bytes(4, 8, &mut before);
+        c.share_v_with_k();
+        assert!(c.v.is_empty() && c.v16.is_empty() && c.v_scale.is_empty());
+        assert!(c.v_bytes().iter().eq(c.k.iter()));
+        assert!(c.v_scales().iter().eq(c.k_scale.iter()));
+        let mut after = Vec::new();
+        c.put_bytes(4, 8, &mut after);
+        assert_eq!(before, after);
     }
 
     /// Saved from a cache of `cap` positions and loaded into one of `cap2` (a different context size).
