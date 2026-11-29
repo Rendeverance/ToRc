@@ -344,15 +344,15 @@ async function openJob(kind, args) {
 
   const leads = {
     tune: !twoMachines()
-      ? 'Measures this machine with this model and keeps the fastest settings. It takes from about ten minutes to most of an hour. ' +
-        'Leave the machine alone while it runs.'
+      ? 'Measures this machine with this model and keeps the fastest settings. It takes from about ten minutes to ' +
+        'most of an hour. Leave the machine alone while it runs.'
       : pairTuned()
         ? 'Measures both machines together with this model and keeps the fastest settings for the pair: the ' +
-          'second machine runs every candidate too. The second machine must be waiting. It takes from about ten minutes to most of an hour. ' +
-          'Leave both machines alone while it runs.'
+          'second machine runs every candidate too. The second machine must be waiting. It takes from about ten ' +
+          'minutes to most of an hour. Leave both machines alone while it runs.'
         : 'Measures this machine with the second machine running its half on its own settings, and keeps the ' +
-          'fastest settings for this machine. TORC_PIPE_TUNED in Advanced tunes both together. The second ' +
-          'machine must be waiting. It takes from about ten minutes to most of an hour. Leave both machines alone while it runs.',
+          'fastest settings for this machine. The second machine must be waiting. It takes from about ten minutes ' +
+          'to most of an hour. Leave both machines alone while it runs.',
     bench:
       'Sends the standard prompts to the loaded model and writes the speeds to a CSV. ' +
       'Leave the machine alone while it runs.',
