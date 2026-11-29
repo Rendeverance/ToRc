@@ -50,7 +50,11 @@ system's WebKitGTK, which most desktops already have (if yours hasn't, on Ubuntu
 2. Open ToRc.
 3. Pick a model. A GGUF is converted once, in the app, to ToRc's format. GGUFs are on Hugging Face: search for the
    model's name with "GGUF". Most of the speeds here are Q4_0, so that's a good place to start.
-4. Press Auto-tune once: it measures your machine and keeps the fastest settings.
+4. Run Auto-tune (optional, but well worth it). A model runs straight away on good defaults, so if you only want to
+   see it working, skip this step and load it. Auto-tune measures your machine with that model and keeps the best your
+   machine can do without manual tweaking. It takes a while, from about ten minutes to most of an hour depending on the
+   model, so run it when you have the time. You only need to run it once per model on each machine, and again if you
+   turn the NPU on or off or add a second machine.
 5. Load it and talk.
 
 The folder holds everything the app keeps (settings, chats, primers, the MCP servers you add), so moving ToRc is
