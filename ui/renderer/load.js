@@ -322,11 +322,16 @@ function syncTuneLabel() {
   if (b) b.textContent = tuneLabel();
 }
 
-// The tuner's words when it could not reach the second machine (pipe.rs), and what to do about it.
-const NO_WORKER = /cannot reach|no answer from the worker|refused this model/;
+// The tuner's words when it could not reach the second machine (pipe.rs), and what to do about it. A refusal is not
+// a machine that isn't waiting: it runs another model file or another ToRc version (the two must match).
+const NO_WORKER = /cannot reach|no answer from the worker/;
 const NO_WORKER_HELP =
   'The second machine is not waiting. On it, tick "This is the second machine", load the same model, then run ' +
   'Auto-tune again here.';
+const REFUSED = /refused this model/;
+const REFUSED_HELP =
+  'The second machine is waiting with another model file or another version of ToRc. Give both machines the same ' +
+  'version and the same model, then run Auto-tune again here.';
 
 // The tuner, the benchmark or a conversion, with what it prints shown as it runs.
 async function openJob(kind, args) {
@@ -385,7 +390,10 @@ async function openJob(kind, args) {
   S.onJobLine = null;
   stop.remove();
   log.textContent += r.ok ? `${NL}Done.` : `${NL}${r.error || `Stopped (exit ${r.code}).`}`;
-  if (tuning && !r.ok && twoMachines() && NO_WORKER.test(log.textContent)) log.textContent += `${NL}${NO_WORKER_HELP}`;
+  if (tuning && !r.ok && twoMachines()) {
+    if (REFUSED.test(log.textContent)) log.textContent += `${NL}${REFUSED_HELP}`;
+    else if (NO_WORKER.test(log.textContent)) log.textContent += `${NL}${NO_WORKER_HELP}`;
+  }
   log.scrollTop = log.scrollHeight;
   setStatus('Idle', false);
   if (tuning && r.ok) for (const k of toAsk()) body.insertBefore(consent(k), acts);
