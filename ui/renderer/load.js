@@ -114,7 +114,9 @@ function openLoader() {
     custom,
   );
 
-  const worker = field('text', s.worker, (v) => setSettings({ worker: v.trim() }), { placeholder: 'none' });
+  const worker = field('text', s.worker, (v) => setSettings({ worker: v.trim() }).then(syncTuneLabel), {
+    placeholder: 'none',
+  });
   const waitOn = row(
     'Wait for the first machine on',
     'The network the first machine reaches this one on',
@@ -154,7 +156,12 @@ function openLoader() {
       row(
         'This is the second machine',
         'Load waits here for the first machine to connect',
-        toggle(s.asWorker, (v) => setSettings({ asWorker: v }).then(() => showWaitOn(v))),
+        toggle(s.asWorker, (v) =>
+          setSettings({ asWorker: v }).then(() => {
+            showWaitOn(v);
+            syncTuneLabel();
+          }),
+        ),
         'Tick this on the machine that helps, not the one you chat on. Load then holds the later layers of the ' +
           'model and waits; the status line shows the address to type into the first machine’s Second machine ' +
           'box. Both machines need the same model file, and the same context or more here. Chat on the first one.',
@@ -170,7 +177,8 @@ function openLoader() {
   showWaitOn(!!s.asWorker);
 
   const acts = el('div', 'row-actions');
-  const tune = el('button', 'btn', 'Auto-tune');
+  const tune = el('button', 'btn', tuneLabel());
+  tune.id = 'autotune';
   tune.onclick = () => openJob('tune');
   const advanced = el('button', 'btn', 'Advanced…');
   advanced.onclick = () => openAdvanced();
@@ -296,6 +304,30 @@ async function openConvert(src) {
   body.append(acts);
 }
 
+// Whether Auto-tune runs on two machines (this one, with a second machine named, and not the second machine itself),
+// and whether it tunes the second machine's half too (TORC_PIPE_TUNED, TWO-BOX.md "Tuning the pair").
+function twoMachines() {
+  return !!(S.settings.worker || '').trim() && !S.settings.asWorker;
+}
+function pairTuned() {
+  return (S.settings.env || {}).TORC_PIPE_TUNED === '1';
+}
+
+// Auto-tune's button says when it will run with the second machine, so that is clear before it starts.
+function tuneLabel() {
+  return twoMachines() ? 'Auto-tune two machines' : 'Auto-tune';
+}
+function syncTuneLabel() {
+  const b = document.getElementById('autotune');
+  if (b) b.textContent = tuneLabel();
+}
+
+// The tuner's words when it could not reach the second machine (pipe.rs), and what to do about it.
+const NO_WORKER = /cannot reach|no answer from the worker|refused this model/;
+const NO_WORKER_HELP =
+  'The second machine is not waiting. On it, tick "This is the second machine", load the same model, then run ' +
+  'Auto-tune again here.';
+
 // The tuner, the benchmark or a conversion, with what it prints shown as it runs.
 async function openJob(kind, args) {
   const tuning = kind === 'tune';
@@ -306,9 +338,16 @@ async function openJob(kind, args) {
   if (kind === 'bench' && !S.loaded) return toast('Load a model first');
 
   const leads = {
-    tune:
-      'Measures this machine with this model and keeps the fastest settings. It takes a few minutes. ' +
-      'Leave the machine alone while it runs.',
+    tune: !twoMachines()
+      ? 'Measures this machine with this model and keeps the fastest settings. It takes a few minutes. ' +
+        'Leave the machine alone while it runs.'
+      : pairTuned()
+        ? 'Measures both machines together with this model and keeps the fastest settings for the pair: the ' +
+          'second machine runs every candidate too. The second machine must be waiting. It takes a few minutes. ' +
+          'Leave both machines alone while it runs.'
+        : 'Measures this machine with the second machine running its half on its own settings, and keeps the ' +
+          'fastest settings for this machine. TORC_PIPE_TUNED in Advanced tunes both together. The second ' +
+          'machine must be waiting. It takes a few minutes. Leave both machines alone while it runs.',
     bench:
       'Sends the standard prompts to the loaded model and writes the speeds to a CSV. ' +
       'Leave the machine alone while it runs.',
@@ -346,6 +385,7 @@ async function openJob(kind, args) {
   S.onJobLine = null;
   stop.remove();
   log.textContent += r.ok ? `${NL}Done.` : `${NL}${r.error || `Stopped (exit ${r.code}).`}`;
+  if (tuning && !r.ok && twoMachines() && NO_WORKER.test(log.textContent)) log.textContent += `${NL}${NO_WORKER_HELP}`;
   log.scrollTop = log.scrollHeight;
   setStatus('Idle', false);
   if (tuning && r.ok) for (const k of toAsk()) body.insertBefore(consent(k), acts);
