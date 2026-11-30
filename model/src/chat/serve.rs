@@ -158,6 +158,12 @@ pub trait Serve {
 
     /// Called once when no reply has been asked for in a while (TORC_IDLE_SAVE).
     fn idle(&mut self) {}
+
+    /// Whether a request may carry pictures: a vision tower is loaded (TORC_MMPROJ). /v1/models says so, so a client
+    /// can tell a tower that failed to load from one that is there.
+    fn sees(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

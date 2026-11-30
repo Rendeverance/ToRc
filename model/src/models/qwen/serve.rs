@@ -1166,6 +1166,10 @@ impl Serve for Engine {
         self.replies
     }
 
+    fn sees(&self) -> bool {
+        self.tower.is_some()
+    }
+
     fn idle(&mut self) {
         self.save_idle();
     }

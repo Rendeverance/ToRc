@@ -258,7 +258,9 @@ fn status_key_refused(has_key: bool) -> String {
 
 /// The loaded model as /v1/models lists it.
 fn model_entry(name: &str) -> Value {
-    json!({"id": name, "object": "model", "created": CREATED.get().copied().unwrap_or(0), "owned_by": "torc"})
+    let created = CREATED.get().copied().unwrap_or(0);
+    let vision = VISION.get().copied().unwrap_or(false);
+    json!({"id": name, "object": "model", "created": created, "owned_by": "torc", "vision": vision})
 }
 
 /// A path segment with its %XX escapes undone ("Llama%203" is "Llama 3"); a bad escape is kept as written.
@@ -406,6 +408,8 @@ struct Job {
 
 /// The loaded model's name and context, for the routes answered off the model's thread.
 static SERVED: std::sync::OnceLock<(String, usize)> = std::sync::OnceLock::new();
+/// Whether the served model reads pictures (Serve::sees): /v1/models carries it as `vision`
+static VISION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// What the server is doing and has done, for /slots and /metrics: the model's thread writes it, the connections'
 /// threads read it.
@@ -1224,6 +1228,7 @@ fn listen(e: &mut dyn Serve, port: u16, ctx: usize) {
     let keyed = key.is_some();
     let _ = KEY.set(key);
     let _ = SERVED.set((e.name().to_string(), ctx));
+    let _ = VISION.set(e.sees());
     let l = TcpListener::bind((host.as_str(), port)).unwrap_or_else(|err| {
         eprintln!("torc-server: cannot listen on {host}:{port}: {err}");
         std::process::exit(1)
