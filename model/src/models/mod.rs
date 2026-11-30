@@ -9,12 +9,9 @@
 //! so each folder holds only the model's chat format (chat.rs); a new chat format is a new folder here and one line
 //! in qwen/serve.rs.
 
-/// The architectures (GGUF general.architecture) the qwen engine runs
-pub const QWEN_ENGINE: [&str; 8] =
-    ["qwen35moe", "qwen3next", "qwen35", "qwen4exp", "qwen3moe", "ernie4_5-moe", "deepseek2", "lfm2moe"];
-
-/// Every architecture ToRc runs: the qwen engine's, Gemma 4, gpt-oss and Inkling 2 (`torc-server --archs` prints them)
-pub const ARCHS: [&str; 11] = [
+/// The architectures (GGUF general.architecture) the qwen engine runs. `dflash` is a drafter: it converts and loads
+/// (under `Model::dflash`) but is never run on its own — it has no token_embd or output of its own.
+pub const QWEN_ENGINE: [&str; 10] = [
     "qwen35moe",
     "qwen3next",
     "qwen35",
@@ -23,11 +20,30 @@ pub const ARCHS: [&str; 11] = [
     "ernie4_5-moe",
     "deepseek2",
     "lfm2moe",
+    "bailingmoe3",
+    "dflash",
+];
+
+/// Every architecture ToRc runs as a model of its own: the qwen engine's, Gemma 4, gpt-oss and Inkling 2
+/// (`torc-server --archs` prints them). `dflash` is deliberately not here: it is a drafter, so the app must not offer
+/// one of its files as a model — a drafter loads with `dflash=<file>`. `QWEN_ENGINE` carries it, since the file still
+/// converts and loads.
+pub const ARCHS: [&str; 12] = [
+    "qwen35moe",
+    "qwen3next",
+    "qwen35",
+    "qwen4exp",
+    "qwen3moe",
+    "ernie4_5-moe",
+    "deepseek2",
+    "lfm2moe",
+    "bailingmoe3",
     "gemma4",
     "gpt-oss",
     "inkling2_loop",
 ];
 
+pub mod bailing;
 pub mod ernie;
 pub mod gemma;
 pub mod glm;
@@ -41,7 +57,10 @@ pub mod qwen;
 mod tests {
     #[test]
     fn every_architecture_is_listed() {
-        assert!(super::QWEN_ENGINE.iter().all(|a| super::ARCHS.contains(a)));
+        // every arch the engine runs as a model is in ARCHS; a drafter is in the engine list only, so that a file of
+        // its own is never offered as a model
+        assert!(super::QWEN_ENGINE.iter().filter(|&&a| a != "dflash").all(|a| super::ARCHS.contains(a)));
+        assert!(super::QWEN_ENGINE.contains(&"dflash") && !super::ARCHS.contains(&"dflash"));
         assert!(super::ARCHS.contains(&"gemma4") && super::ARCHS.contains(&"gpt-oss"));
     }
 }

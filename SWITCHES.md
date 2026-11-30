@@ -59,6 +59,7 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_Q6_MIN` | development | from how many vectors Q6_K uses the matrix kernel |
 | `TORC_VNNI`, `TORC_X86_WIDE`, `TORC_X86_PF_BLOCKS` | setting: `TORC_X86_PF_BLOCKS`; the rest development | x86 kernel choices (`TORC_VNNI=0`: no VNNI, in either its AVX or its AVX-512 form); software prefetch distance in blocks (default 16, `0` off) |
 | `TORC_GDN`, `TORC_REC_ROWS` | development | `0` uses the portable DeltaNet step; state rows per recurrence item |
+| `TORC_GDN_CHUNK` | development | KDA chunked-recurrence chunk in tokens (`0`, off: the sequential step, which is what a run reads by default; 32 the measured chunk; not bit-identical) |
 | `TORC_MOE_DRC`, `TORC_MOE_GRC`, `TORC_MOE_JG` | development | row chunking of the expert products |
 | `TORC_HC_TILE`, `TORC_HC_FUSEQ`, `TORC_MIX`, `TORC_MIX_KB`, `TORC_MIX_SPLIT`, `TORC_MIX_MM` | setting: `TORC_MIX_MM`; the rest development | hyper-connection (Flash Next) mixer kernels and tiling; `TORC_MIX_MM=1`: a prompt's mixer products with SMMLA (ARM with i8mm) |
 | `TORC_QSA_GATHER` | development | `0` turns the decode gather of the attention off |

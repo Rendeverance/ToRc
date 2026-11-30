@@ -121,6 +121,9 @@ pub struct Model {
     half_rows: usize,
     /// a pipeline worker's marks (OP_SAVE / OP_LOAD), by slot (pipe::MARK_SLOTS)
     wmark: [Option<Vec<(Vec<f32>, Vec<u16>)>>; crate::pipe::MARK_SLOTS],
+    /// dflash: capture each pass's layer-input rows at these layers (ascending), one n x d_model block per layer per
+    /// pass, for the drafter's cache (dflash.rs); at most `cap` rows per layer are kept (0 = all)
+    dcap: Option<(Vec<u32>, Vec<Vec<f32>>, usize)>,
 }
 
 /// A sequence's state at one point, to resume from there (save_mark / load_mark): the split, this machine's DeltaNet
@@ -208,12 +211,23 @@ impl Model {
                 .and_then(|b| b.experts)
                 .ok_or_else(|| format::Error(format!("layer {l}: no routed experts")))?;
             let mixer = if h.is_attention(l) {
-                // deepseek2: multi-head latent attention (mla.rs)
-                let mut a = if h.mla.is_some() { AttnLayer::load_mla(&w, &h, l)? } else { AttnLayer::load(&w, l)? };
+                // deepseek2 (and bailingmoe3's every 4th layer): multi-head latent attention (mla.rs)
+                let mut a = if h.mla.is_some() && h.is_mla(l) {
+                    AttnLayer::load_mla(&w, &h, l)?
+                } else {
+                    AttnLayer::load(&w, l)?
+                };
                 if h.hc > 0 {
                     a.load_indexer(&w, &h)?;
                 }
-                Mixer::Attn(a, KvCache::new(&h, n_ctx as usize))
+                let shared_rows = a.mla.is_some();
+                Mixer::Attn(a, {
+                    let mut kv = KvCache::new(&h, n_ctx as usize);
+                    if shared_rows {
+                        kv.share_v_with_k();
+                    }
+                    kv
+                })
             } else {
                 Mixer::Rec(RecLayer::load(&w, &h, l)?, RecState::new(&h))
             };
@@ -224,6 +238,9 @@ impl Model {
             // has no router and keeps its weight of 1
             if w.layer_experts(group).n_expert > 1 {
                 (moe.sigmoid, moe.norm_w, moe.w_scale) = (h.gate_sigmoid, h.norm_w, h.w_scale);
+                // bailingmoe3: llama.cpp keeps only the n_group_used groups with the highest sum of their two best
+                // biased probs (llama-graph.cpp:2416-2437) before taking the top-k experts
+                (moe.n_groups, moe.group_used) = (h.n_expert_groups as usize, h.n_group_used as usize);
             }
             layers.push(Layer {
                 attn_norm: if hc { Vec::new() } else { w.layer(l, "attn_norm.weight")?.f32s()? },
@@ -295,6 +312,7 @@ impl Model {
                 .map_or(0, |f| ((f * 64.0).round() as u32).clamp(1, 63)),
             half_rows: 0,
             wmark: Default::default(),
+            dcap: None,
             hcm,
         })
     }
@@ -837,6 +855,17 @@ impl Model {
             }
         });
         for (l, ly) in self.layers.iter_mut().enumerate().take(l1).skip(l0) {
+            // dflash: this residual is layer l's input; keep the rows for the drafter when it reads this layer
+            if let Some((ls, bufs, cap)) = self.dcap.as_mut()
+                && let Ok(i) = ls.binary_search(&(l as u32))
+            {
+                let b = &mut bufs[i];
+                b.extend_from_slice(&x[..n * dm]);
+                // a windowed drafter never needs the old rows: drop them at once, before they cost memory or fc time
+                if *cap > 0 && b.len() > *cap * dm {
+                    b.drain(..b.len() - *cap * dm);
+                }
+            }
             norm_all(&mut xn, xq.view_mut(), &x, &ly.attn_norm);
             lap(&mut p.norm, &mut tm);
             let rec = matches!(ly.mixer, Mixer::Rec(..));
@@ -1266,6 +1295,33 @@ impl Model {
             }
         }
         Ok(())
+    }
+
+    /// dflash: capture each pass's layer-input rows at these layers (a drafter reads the concatenation of them). The
+    /// capture holds one n x d_model block per layer per pass, in ascending layer order; turn it off with an empty
+    /// list.
+    pub fn dflash_capture(&mut self, layers: &[u32], cap: usize) {
+        if layers.is_empty() {
+            self.dcap = None;
+            return;
+        }
+        let mut ls = layers.to_vec();
+        ls.sort_unstable();
+        ls.dedup();
+        let n = ls.len();
+        self.dcap = Some((ls, vec![Vec::new(); n], cap));
+    }
+
+    /// dflash: take the rows captured by the passes since the last call, one block per layer (empty when capture is
+    /// off). Every layer's block has the same number of rows: the capture keeps the newest rows when capped.
+    pub fn dflash_features(&mut self) -> Vec<f32> {
+        self.dcap.as_mut().map_or_else(Vec::new, |(_, b, _)| {
+            let mut out = Vec::with_capacity(b.iter().map(|v| v.len()).sum());
+            for v in b.iter_mut() {
+                out.append(v);
+            }
+            out
+        })
     }
 
     /// A new sequence (a pipeline worker's next connection): every DeltaNet layer goes back to a zero state, with no

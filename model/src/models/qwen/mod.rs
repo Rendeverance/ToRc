@@ -5,6 +5,7 @@
 //! format (chat.rs). sample.rs picks each token, greedy or sampled.
 
 pub mod chat;
+pub mod dflash;
 pub mod forward;
 pub mod hc;
 pub mod hparams;
