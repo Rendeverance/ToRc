@@ -19,9 +19,10 @@
 
 use super::sample::Sampling;
 use crate::api;
+use crate::chat::format::{b64, images_of};
 use crate::chat::json_calls;
 use crate::plan::{Plans, conf};
-use crate::serve::{Reply, Serve, defused, defused_tools};
+use crate::serve::{Reply, Serve, bad_request, defused, defused_tools};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::Write;
@@ -58,6 +59,13 @@ struct Engine {
     sysmark: Option<(Vec<u32>, crate::Mark)>,
     /// how many of the last prompt's tokens were not read again (usage: prompt_tokens_details.cached_tokens)
     kept: usize,
+    /// the vision tower, when TORC_MMPROJ names a projector file: it turns a request's picture into the rows that
+    /// stand where the prompt's `<|image_pad|>` tokens would otherwise be read
+    tower: Option<crate::vision::mmproj::Tower>,
+    /// `<|vision_start|>`, `<|image_pad|>`, `<|vision_end|>` as token ids, when this vocabulary has all three
+    marks: Option<[u32; 3]>,
+    /// the pictures of the request being served, decoded, in the order the prompt's markers appear in
+    pictures: Vec<Vec<u8>>,
     /// the tokens of the states saved on disk (markfile::index): system prompts, and chats that were left for another
     saved: Vec<Vec<u32>>,
     /// how many requests the current sequence has had (1 for a one-shot request; 2 or more for a chat past its first
@@ -524,7 +532,10 @@ impl Engine {
         emit: &mut dyn FnMut(bool, &str) -> bool,
     ) -> format::Result<(usize, usize, usize, &'static str, Vec<String>)> {
         // a SentencePiece model's BOS first (llama.cpp adds it the same way)
-        let bt: Vec<u32> = self.tok.bos().into_iter().chain(self.tok.encode(base, true)?).collect();
+        let mut bt: Vec<u32> = self.tok.bos().into_iter().chain(self.tok.encode(base, true)?).collect();
+        // the base is what carries the prompt's picture markers, and expanding it keeps the prompt-cache marks and the
+        // segment lengths below pointing at the same tokens they always did
+        self.apply_images(&mut bt)?;
         let mut ids = bt.clone();
         ids.extend(self.tok.encode(opener, true)?);
         let nd = self.tok.take_dropped();
@@ -977,6 +988,86 @@ const MARKERS: &[&str] = &[
 
 impl Engine {
     /// The request's prompt, with what the user, the tools and the tool servers wrote made safe to put in it.
+    /// The prompt's picture markers to the picture's own tokens, and the picture's rows and rope planes to the model.
+    /// Each marker (start, one pad, end) becomes start, one pad per merged grid cell, end. The pads take the reference
+    /// implementation's four planes: `t` stays at the position the image starts, `h` and `w` are the cell's grid
+    /// coordinates from there, the fourth plane stays 0 (this model's rope sections give it no pairs). The position
+    /// after the picture is where the grid's longer side ends, `pos_0 + max(nx, ny)`, not one past the last pad, which
+    /// is what the reference implementation advances by, and what the text after a picture is trained to expect.
+    fn apply_images(&mut self, ids: &mut Vec<u32>) -> format::Result<()> {
+        // every prompt starts from no picture at all: the rows and planes of the last request's picture must not still
+        // be there for a text-only one, whose positions would otherwise pick them up again
+        self.m.set_vision(Vec::new(), Vec::new()).map_err(|e| bad_request(e.0))?;
+        // and the status page starts from no picture: a tower pass that ended in an error would otherwise leave its
+        // block counts standing next to the next request's prompt
+        crate::status::vision_end();
+        let (Some([vs, pad, ve]), Some(tower)) = (self.marks, self.tower.as_ref()) else {
+            // a picture in a request this server cannot read, or markers from a vocabulary without them
+            return if self.pictures.is_empty() {
+                Ok(())
+            } else {
+                Err(bad_request(format!(
+                    "this request carries {} picture(s); this server has no vision tower \
+                     (start it with TORC_MMPROJ=<the projector file>)",
+                    self.pictures.len()
+                )))
+            };
+        };
+        let marked = ids.windows(3).filter(|w| *w == [vs, pad, ve]).count();
+        if marked == 0 {
+            return Ok(());
+        }
+        if marked != self.pictures.len() {
+            return Err(bad_request(format!(
+                "the prompt marks {marked} picture(s) and the request carries {}",
+                self.pictures.len()
+            )));
+        }
+        let (mut rows, mut planes, mut out, mut pos, mut at, mut k) =
+            (Vec::new(), Vec::with_capacity(ids.len()), Vec::with_capacity(ids.len() + 256), 0u32, 0usize, 0usize);
+        while k < ids.len() {
+            if ids[k] == vs && ids.get(k + 1) == Some(&pad) && ids.get(k + 2) == Some(&ve) {
+                let pic = &self.pictures[at];
+                at += 1;
+                out.push(vs);
+                planes.push([pos; 4]);
+                pos += 1;
+                // the bytes are decoded and resized before the tower's own counters start, and that costs a
+                // noticeable second on a large picture: the page is told a picture is being read from here
+                crate::status::vision_picture(at, self.pictures.len());
+                let (nx, ny, emb) = match tower.picture(pic) {
+                    Ok(e) => (e.nx, e.ny, e.emb),
+                    // the tower's pass over this picture failed and the request with it: the page goes back to no
+                    // picture now, rather than holding a stalled tower next to a request that already got its 400
+                    Err(e) => {
+                        crate::status::vision_end();
+                        return Err(bad_request(e));
+                    }
+                };
+                let start = pos;
+                for i in 0..(nx * ny) {
+                    out.push(pad);
+                    planes.push([start, start + (i / nx) as u32, start + (i % nx) as u32, 0]);
+                }
+                rows.push((start, emb));
+                pos = start + nx.max(ny) as u32;
+                out.push(ve);
+                planes.push([pos; 4]);
+                pos += 1;
+                k += 3;
+            } else {
+                out.push(ids[k]);
+                planes.push([pos; 4]);
+                pos += 1;
+                k += 1;
+            }
+        }
+        crate::status::vision_end();
+        *ids = out;
+        self.m.set_vision(rows, planes).map_err(|e| bad_request(e.0))?;
+        Ok(())
+    }
+
     fn prompt_of(&self, c: &api::Chat) -> String {
         let d: &dyn Fn(&str) -> std::borrow::Cow<str> = &|t| self.tok.defuse(t, MARKERS);
         Engine::prompt(
@@ -992,11 +1083,39 @@ impl Serve for Engine {
         &self.name
     }
 
+    /// The prompt's length in tokens: what a request's usage reports, and what `/v1/messages/count_tokens`
+    /// answers. A picture counts as the grid the tower would give it (its own three marker tokens, plus one token
+    /// per merged block) rather than as the three markers alone, so the number a client is told matches the prompt
+    /// the request would cost. Decoding and resizing decide that grid, and both are cheap next to the tower pass
+    /// they stand in for.
     fn count(&self, c: &api::Chat) -> usize {
-        self.tok.encode(&self.prompt_of(c), true).map_or(0, |v| v.len())
+        let marks = self.prompt_of(c).matches(crate::chat::format::VISION_MARK).count();
+        let base = self.tok.encode(&self.prompt_of(c), true).map_or(0, |v| v.len());
+        if marks == 0 {
+            return base;
+        }
+        // a picture this server cannot read counts as its markers alone: the request would be refused, and a number is
+        // being asked for, not an error
+        let Some(tower) = self.tower.as_ref() else { return base };
+        let extra = match take_pictures(&c.msgs) {
+            Ok(pics) => pics
+                .iter()
+                .filter_map(|b| crate::vision::pixel::decode(b).ok())
+                .map(|img| {
+                    let (tw, th) = crate::vision::fit(&tower.hp, img.w, img.h);
+                    crate::vision::tokens_for(tower, tw, th)
+                })
+                .sum(),
+            // the pictures cannot be read: they would fail the request, and their markers are already in `base`
+            Err(_) => 0,
+        };
+        base + extra
     }
 
     fn reply(&mut self, c: &api::Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
+        // the request's pictures, in the order their markers appear in the prompt: content_text wrote one marker per
+        // picture part, and both walk the messages in the same order
+        self.pictures = take_pictures(&c.msgs).map_err(bad_request)?;
         let seed = c.seed.unwrap_or_else(|| {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
         });
@@ -1054,6 +1173,50 @@ impl Serve for Engine {
 
 /// Loads a Qwen-family file for torc-server: the worker pool is up already, `ctx` is the context length and `name`
 /// the name it is served under (the file's own when None).
+/// The tower TORC_MMPROJ names, and the three vision markers as single token ids. A named file that cannot be read is
+/// a line in the log and no tower: the server still answers text, and a picture comes back as the refusal below
+/// rather than a failed start.
+fn vision_and_marks(tok: &crate::tok::Tokenizer) -> (Option<crate::vision::mmproj::Tower>, Option<[u32; 3]>) {
+    let marks = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
+        .iter()
+        .map(|s| tok.find(s))
+        .collect::<Option<Vec<u32>>>()
+        .filter(|v| v.len() == 3)
+        .map(|v| [v[0], v[1], v[2]]);
+    let Some(p) = crate::switches::get("TORC_MMPROJ").filter(|p| !p.is_empty()) else {
+        return (None, marks);
+    };
+    match crate::vision::mmproj::Mmproj::load(&p) {
+        Ok(mp) => {
+            let hp = &mp.tower.hp;
+            eprintln!(
+                "torc-server: vision tower {} ({} layers, {} features, patch {}, merge {})",
+                mp.info.path, hp.n_layer, hp.n_embd, hp.patch, hp.merge
+            );
+            (Some(mp.tower), marks)
+        }
+        Err(e) => {
+            eprintln!("torc-server: TORC_MMPROJ={p} could not be read: {e}");
+            (None, marks)
+        }
+    }
+}
+
+/// The bytes of a request's pictures, in the order of its markers. Only a `data:` URL is read: a picture at an http
+/// address would mean the server fetching it, and it does not.
+fn take_pictures(msgs: &[Value]) -> Result<Vec<Vec<u8>>, String> {
+    images_of(msgs)
+        .iter()
+        .map(|u| {
+            if u.starts_with("http://") || u.starts_with("https://") {
+                return Err("a picture has to arrive as a data: URL: the server does not fetch addresses".to_string());
+            }
+            b64(u.split_once(',').map_or(u.as_str(), |(_, b)| b).trim())
+                .ok_or_else(|| "a picture's base64 could not be read".to_string())
+        })
+        .collect()
+}
+
 pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     // TORC_TOKENIZER=<original model> with TORC_VOCAB_MAP=<a u32 per model id: the original's id> runs a
     // vocabulary-sliced model (an English-only Flash Next, for example) through the original model's tokenizer
@@ -1134,6 +1297,10 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     let name = name.unwrap_or_else(|| {
         std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
     });
+    // TORC_MMPROJ=<a vision projector file> gives the server a vision tower. A request that carries a picture then
+    // runs through it, and the rows replace the embeddings of the prompt's image placeholders (Engine::apply_images);
+    // a request with a picture without the switch is refused rather than answered from the text alone.
+    let (tower, marks) = vision_and_marks(&tok);
     let metrics = crate::switches::get("TORC_METRICS")
         .filter(|p| !p.is_empty())
         .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
@@ -1156,6 +1323,9 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         mark: None,
         sysmark: None,
         kept: 0,
+        tower,
+        marks,
+        pictures: Vec::new(),
         saved: Vec::new(),
         turns: 0,
         touched: false,

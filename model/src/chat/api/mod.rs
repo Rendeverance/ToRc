@@ -177,6 +177,33 @@ mod tests {
     }
 
     #[test]
+    fn messages_request_carries_a_picture() {
+        // an image block of either source shape has to reach the vision path, which reads content parts and the
+        // order of pictures from them: a dropped block would answer about the words alone and never say so
+        let c = from_messages(&json!({"max_tokens": 8, "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "before"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "aGk="}},
+                {"type": "text", "text": "after"},
+                {"type": "image", "source": {"type": "url", "url": "https://x/y.png"}}]},
+            {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "data": "aGk="}}]}]}));
+        assert_eq!(
+            c.msgs[0]["content"],
+            json!([
+                {"type": "text", "text": "before"},
+                {"image_url": {"url": "data:image/jpeg;base64,aGk="}},
+                {"type": "text", "text": "after"},
+                {"image_url": {"url": "https://x/y.png"}}])
+        );
+        assert_eq!(c.msgs[1]["content"], json!([{"image_url": {"url": "data:image/png;base64,aGk="}}]));
+        assert_eq!(
+            crate::chat::format::images_of(&c.msgs),
+            ["data:image/jpeg;base64,aGk=", "https://x/y.png", "data:image/png;base64,aGk="],
+            "the pictures arrive in the order their blocks did"
+        );
+    }
+
+    #[test]
     fn responses_request() {
         let req = json!({
             "model": "x", "instructions": "You are a coder.", "stream": true, "reasoning": {"effort": "low"},

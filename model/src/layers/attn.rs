@@ -619,6 +619,9 @@ const INDEXER: usize = 6;
 const CORE1: usize = 7;
 const MTP_INDEXER: usize = 8;
 
+/// `pos4` gives the block's four position planes per token (m-rope, the vision input): one `[t, h, w, spare]` per row,
+/// as long as the block. `None` is one position per token, which is every text run and every rope without sections.
+#[allow(clippy::too_many_arguments)]
 pub fn attn_block(
     w: &Weights,
     h: &Hparams,
@@ -626,6 +629,7 @@ pub fn attn_block(
     eng: &AttnEngine,
     kv: &mut KvCache,
     pos0: u32,
+    pos4: Option<&[[u32; 4]]>,
     xn: &[f32],
     xq: Q8s,
     x: &mut [f32],
@@ -652,7 +656,7 @@ pub fn attn_block(
     }
     ATTN_NS[PROJ_IN].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let mut att = crate::scratch::buf::<f32>("attn.att", n * qd);
-    attn_block_core(h, ly, eng, kv, pos0, &big, &mut kk, &vv, &mut att, n);
+    attn_block_core(h, ly, eng, kv, pos0, pos4, &big, &mut kk, &vv, &mut att, n);
     let nbq = qd / QK;
     let mut out = crate::scratch::buf::<f32>("attn.out", n * dm);
     let two = w.layer(ly.l, "attn_output.weight")?;
@@ -751,6 +755,7 @@ fn attn_block_core(
     eng: &AttnEngine,
     kv: &mut KvCache,
     pos0: u32,
+    pos4: Option<&[[u32; 4]]>,
     big: &[f32],
     kk: &mut [f32],
     vv: &[f32],
@@ -776,7 +781,12 @@ fn attn_block_core(
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
         for t in c * 8..(c * 8 + 8).min(n) {
             let pos = pos0 + t as u32;
-            crate::ops::rope_row(&mut cs, &mut sn, pos, h.n_rot, h.rope_base);
+            match pos4 {
+                None => crate::ops::rope_row(&mut cs, &mut sn, pos, h.n_rot, h.rope_base),
+                Some(p) => {
+                    crate::ops::rope_row_sections(&mut cs, &mut sn, p[t], h.n_rot, h.rope_base, &h.rope_sections)
+                }
+            }
             // SAFETY: token t's rows of q, gate and kk, and its cache rows (position pos, every KV head), are touched
             // by this task alone
             unsafe {

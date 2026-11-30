@@ -23,9 +23,46 @@ pub fn from_messages(req: &Value) -> Chat {
         };
         let mut text = String::new();
         let mut calls = Vec::new();
+        // set once an image block lands: the message keeps its parts (a picture part is a marker plus a url for the
+        // vision path) instead of the flat text every other Messages request gets
+        let mut parts: Option<Vec<Value>> = None;
         for b in blocks {
             match b["type"].as_str().unwrap_or("") {
-                "text" => text += b["text"].as_str().unwrap_or(""),
+                "text" => {
+                    let t = b["text"].as_str().unwrap_or("");
+                    match &mut parts {
+                        Some(p) => p.push(json!({"type": "text", "text": t})),
+                        None => text += t,
+                    }
+                }
+                // a picture block becomes the content part the vision path already reads; its source is either
+                // base64 inline (the usual) or a plain url, which the server refuses by name further down
+                "image" => {
+                    let src = &b["source"];
+                    let url = match src["type"].as_str() {
+                        // base64 (the usual): the media type names the bytes, the data is the bytes
+                        Some("base64") => match src["data"].as_str() {
+                            Some(d) => {
+                                format!("data:{};base64,{d}", src["media_type"].as_str().unwrap_or("image/png"))
+                            }
+                            None => continue,
+                        },
+                        // a plain url: kept as one, which the vision path then refuses by name
+                        Some("url") => match src["url"].as_str() {
+                            Some(u) => u.to_string(),
+                            None => continue,
+                        },
+                        _ => continue,
+                    };
+                    let p = parts.get_or_insert_with(|| {
+                        let mut v = Vec::new();
+                        if !text.is_empty() {
+                            v.push(json!({"type": "text", "text": std::mem::take(&mut text)}));
+                        }
+                        v
+                    });
+                    p.push(json!({"image_url": {"url": url}}));
+                }
                 // a tool's answer becomes its own message, before the user's words that came with it
                 "tool_result" => {
                     let mut out = content_text(&b["content"]);
@@ -36,7 +73,7 @@ pub fn from_messages(req: &Value) -> Chat {
                 }
                 "tool_use" => calls.push(json!({"id": b["id"], "type": "function",
                     "function": {"name": b["name"], "arguments": b["input"]}})),
-                // thinking, redacted thinking, images and documents are not read
+                // thinking, redacted thinking and documents are not read
                 _ => {}
             }
         }
@@ -46,6 +83,8 @@ pub fn from_messages(req: &Value) -> Chat {
                 a["tool_calls"] = Value::Array(calls);
             }
             msgs.push(a);
+        } else if let Some(p) = parts {
+            msgs.push(json!({"role": role, "content": p}));
         } else if !text.is_empty() {
             msgs.push(json!({"role": role, "content": text}));
         }
