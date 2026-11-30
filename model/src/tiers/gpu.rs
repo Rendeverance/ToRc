@@ -726,13 +726,13 @@ fn run_with(
             let at = (g0 * hd * eb) as u64;
             if k16 {
                 g.queue.write_buffer(&ly.k, at, bytemuck::cast_slice(&kv.k16[r0 * hd..r1 * hd]));
-                g.queue.write_buffer(&ly.v, at, bytemuck::cast_slice(&kv.v16[r0 * hd..r1 * hd]));
+                g.queue.write_buffer(&ly.v, at, bytemuck::cast_slice(kv.v_h16()[r0 * hd..r1 * hd].as_ref()));
             } else {
                 g.queue.write_buffer(&ly.k, at, bytemuck::cast_slice(&kv.k[r0 * hd..r1 * hd]));
-                g.queue.write_buffer(&ly.v, at, bytemuck::cast_slice(&kv.v[r0 * hd..r1 * hd]));
+                g.queue.write_buffer(&ly.v, at, bytemuck::cast_slice(kv.v_bytes()[r0 * hd..r1 * hd].as_ref()));
             }
             g.queue.write_buffer(&ly.ks, (g0 * 4) as u64, bytemuck::cast_slice(&kv.k_scale[r0..r1]));
-            g.queue.write_buffer(&ly.vs, (g0 * 4) as u64, bytemuck::cast_slice(&kv.v_scale[r0..r1]));
+            g.queue.write_buffer(&ly.vs, (g0 * 4) as u64, bytemuck::cast_slice(&kv.v_scales()[r0..r1]));
         }
     }
     let bytes = (m * qd * 4) as u64;

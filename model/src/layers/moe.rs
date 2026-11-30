@@ -1035,6 +1035,10 @@ pub struct MoeLayer {
     /// ernie4_5-moe: a per-expert bias (exp_probs_b) added to the probabilities to choose the experts only; the
     /// weights stay the unbiased probabilities, renormalised (llama.cpp build_moe_ffn's selection_probs)
     pub sel_bias: Option<Vec<f32>>,
+    /// bailingmoe3 grouped routing: contiguous groups of n_expert/n_groups experts; only the `group_used` groups
+    /// whose top-2 biased probs sum highest stay eligible for the expert top-k (n_groups: 0 disables this)
+    pub n_groups: usize,
+    pub group_used: usize,
     /// deepseek2 (GLM-4.7-Flash): sigmoid gating instead of the softmax. Each expert's probability is the sigmoid of
     /// its logit; the k largest (with sel_bias) are taken, their probabilities renormalised when `norm_w`, then
     /// multiplied by `w_scale` (llama.cpp build_moe_ffn, LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID)
@@ -1068,8 +1072,12 @@ impl MoeLayer {
     pub fn load(w: &Weights, l: u32, group: u32) -> Result<MoeLayer> {
         if w.tensor(&format!("blk.{l}.ffn_gate_inp.weight")).is_none() && w.layer_experts(group).n_expert == 1 {
             // qwen35's dense FFN layers have no router: the FFN runs as a single expert behind an all-zero router, and
-            // a softmax over one logit is exactly 1, so the expert's output passes through unscaled
-            let dm = w.need("token_embd.weight")?.shape().0;
+            // a softmax over one logit is exactly 1, so the expert's output passes through unscaled. A file without a
+            // token_embd (a dflash draft) takes the width from the pack's gate piece, which is d_model wide.
+            let dm = match w.tensor("token_embd.weight") {
+                Some(e) => e.shape().0,
+                None => w.layer_experts(group).pack.gate.cols as usize,
+            };
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let router = vec![0 as RouterW; dm];
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1084,6 +1092,8 @@ impl MoeLayer {
                 gelu: false,
                 expert_scale: None,
                 sel_bias: None,
+                n_groups: 0,
+                group_used: 0,
                 sigmoid: false,
                 norm_w: true,
                 w_scale: 1.0,
@@ -1124,6 +1134,8 @@ impl MoeLayer {
             gelu: false,
             expert_scale: None,
             sel_bias,
+            n_groups: 0,
+            group_used: 0,
             sigmoid: false,
             norm_w: true,
             w_scale: 1.0,
@@ -1406,10 +1418,43 @@ fn pick_sigmoid(r: &mut [f32], k: usize, ly: &MoeLayer) -> Vec<(usize, f32)> {
     for v in r.iter_mut() {
         *v = crate::ops::sigmoid(*v);
     }
-    let sel: Vec<f32> = match &ly.sel_bias {
+    let mut sel: Vec<f32> = match &ly.sel_bias {
         Some(b) => r.iter().zip(b).map(|(&p, &bb)| p + bb).collect(),
         None => r.to_vec(),
     };
+    if ly.group_used > 0 && ly.n_groups > 1 && sel.len().is_multiple_of(ly.n_groups) {
+        // llama.cpp build_moe_ffn (llama-graph.cpp:2416-2437): a group's score is the sum of its two best biased
+        // probs; all experts outside the group_used best groups (ties: lower group id kept) are masked out
+        let gs = sel.len() / ly.n_groups;
+        let mut score = vec![0.0f32; ly.n_groups];
+        for (g, w) in sel.chunks(gs).enumerate() {
+            let mut best = [f32::NEG_INFINITY; 2];
+            for &v in w {
+                if v > best[0] {
+                    best[1] = best[0];
+                    best[0] = v;
+                } else if v > best[1] {
+                    best[1] = v;
+                }
+            }
+            score[g] = best[0] + best[1];
+        }
+        let mut keep = vec![true; ly.n_groups];
+        if ly.group_used < ly.n_groups {
+            let mut order: Vec<usize> = (0..ly.n_groups).collect();
+            order.select_nth_unstable_by(ly.group_used - 1, |a, b| score[*b].total_cmp(&score[*a]).then(a.cmp(b)));
+            for g in &order[ly.group_used..] {
+                keep[*g] = false;
+            }
+        }
+        for (g, w) in sel.chunks_mut(gs).enumerate() {
+            if !keep[g] {
+                for v in w {
+                    *v = f32::NEG_INFINITY;
+                }
+            }
+        }
+    }
     let rank = |a: &usize, b: &usize| sel[*b].total_cmp(&sel[*a]).then(a.cmp(b));
     if !logits.is_empty() {
         // TORC_TRACE_ROUTES=1: the best six by selection score, with their logits
