@@ -383,18 +383,16 @@ impl Engine {
         }
     }
 
-    /// The prompt, in the chat format of the model loaded (Chat): each format is in its model's folder. Ling writes
-    /// the thinking request into its system turn, so it gets `c.think` too (prompt_of).
-    fn prompt(msgs: &[Value], tools: &[Value], _think: bool) -> String {
+    /// The prompt, in the chat format of the model loaded (Chat): each format is in its model's folder. `think` is
+    /// whether the reply reasons: only Ling's prompt says so itself, in its system turn.
+    fn prompt(msgs: &[Value], tools: &[Value], think: bool) -> String {
         match chat() {
             Chat::Qwen => super::chat::prompt(msgs, tools),
             Chat::Glm => crate::models::glm::chat::prompt(msgs, tools),
             Chat::Ernie => crate::models::ernie::chat::prompt(msgs, tools),
             Chat::Kimi => crate::models::moonlight::chat::prompt(msgs, tools),
             Chat::Lfm2 => crate::models::lfm2::chat::prompt(msgs, tools),
-            // Ling's format names the thinking in its system turn; a request that says otherwise is applied in
-            // reply_of, which builds the prompt with the thinking it settled on.
-            Chat::Ling => crate::models::bailing::chat::prompt(msgs, tools, true),
+            Chat::Ling => crate::models::bailing::chat::prompt(msgs, tools, think),
         }
     }
 
@@ -1014,9 +1012,9 @@ impl Serve for Engine {
         let opener = if chat() == Chat::Glm {
             if think { "<think>" } else { "</think>" }
         } else if chat() == Chat::Ling {
-            // Ling's template opens the reply with a newline, and asks for the thinking in the system turn: with it
-            // off, that block is written empty
-            if think { "\n" } else { "\n<think>\n\n</think>\n\n" }
+            // Ling's template opens the reply with "\n<think>", or with "\n<think></think>" when thinking is off
+            // (the system turn then says "detailed thinking off")
+            if think { "\n<think>" } else { "\n<think></think>" }
         } else if !self.reasons || chat() == Chat::Lfm2 {
             ""
         } else if think {

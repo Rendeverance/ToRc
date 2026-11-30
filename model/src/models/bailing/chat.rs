@@ -1,36 +1,36 @@
-//! chat.rs - Ling 3.0's chat format, written from the Bailing V3 chat template its GGUF ships with: each turn is
-//! `<role>SYSTEM</role>`, `<role>HUMAN</role>`, `<role>ASSISTANT</role>` or `<role>OBSERVATION</role>`, its text, and
-//! the turn end `<|role_end|>`. The system turn carries the tools and one more line, `detailed thinking on|off`, which
-//! is how the template asks for reasoning; an assistant turn then opens with its reasoning between `<think>` tags, and
-//! its calls are `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>` blocks.
+//! chat.rs - Ling 3.0's chat format, from the chat template the model ships with (Bailing V3): "<role>SYSTEM</role>",
+//! "<role>HUMAN</role>", "<role>ASSISTANT</role>" and "<role>OBSERVATION</role>" turns, each closed by
+//! "<|role_end|>", thinking switched on or off by a line in the system turn, and GLM's tool-call syntax with newlines.
 
-use crate::chat::format::{calls_of, props, text_of, tojson, value};
+use crate::chat::format::{calls_of, text_of, tojson};
 use crate::serve::Call;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// The tags a call is written between: tokens in Ling's vocabulary.
 pub const CALL_TAGS: (&str, &str) = ("<tool_call>", "</tool_call>");
+
+/// What ends Ling's turn.
+pub const TURN_END: &str = "<|role_end|>";
+
 /// What ends a turn, and the end of sequence the file names: both stop a reply.
-pub const STOP_TAGS: [&str; 2] = ["<|role_end|>", "<|endoftext|>"];
-/// The turn end, written after every turn.
-const END: &str = "<|role_end|>";
+pub const STOP_TAGS: [&str; 2] = [TURN_END, "<|endoftext|>"];
 
-/// The system block's `detailed thinking` line: on when the reply is to reason. The template only writes it when the
-/// system message itself does not already name one.
-fn thinking(think: bool) -> &'static str {
-    if think { "detailed thinking on" } else { "detailed thinking off" }
-}
-
-/// The prompt, as the template renders it. `think` is what the request asks for (its `thinking` flag, or the model's
-/// default): the system turn gets its `detailed thinking` line, and the reply's opener (`<think>` or an empty
-/// `<think></think>`) comes from the caller, so the prompt ends at `<role>ASSISTANT</role>`.
+/// The prompt, as the model's template renders it (transformers' apply_chat_template, add_generation_prompt). The
+/// system turn always comes first: the system message, the template's tool section when there are tools, then
+/// "detailed thinking on" or "off" (left out when the system message says it itself). Every assistant turn keeps its
+/// reasoning (the template's preserved_thinking), written as "\n<think>...</think>" or as an empty "\n<think></think>".
+/// The prompt ends with "<role>ASSISTANT</role>": the opener ("\n<think>", or "\n<think></think>" with thinking off)
+/// comes from the caller.
 pub fn prompt(msgs: &[Value], tools: &[Value], think: bool) -> String {
-    let named = |t: &str| t.contains("detailed thinking on") || t.contains("detailed thinking off");
-    let first = msgs.first().filter(|m| m["role"].as_str() == Some("system"));
+    let thinking = if think { "detailed thinking on" } else { "detailed thinking off" };
+    let first_system = msgs.first().filter(|m| m["role"].as_str() == Some("system")).map(text_of);
+    let says_it = first_system
+        .as_deref()
+        .is_some_and(|t| t.contains("detailed thinking on") || t.contains("detailed thinking off"));
     let mut s = String::from("<role>SYSTEM</role>");
     if !tools.is_empty() {
-        if let Some(m) = first {
-            s += &text_of(m);
+        if let Some(t) = &first_system {
+            s += t;
             s += "\n";
         }
         s += "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with \
@@ -41,45 +41,52 @@ pub fn prompt(msgs: &[Value], tools: &[Value], think: bool) -> String {
         }
         s += "\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the \
               parameters required by the function, also point it out.\nIf you need to use a function, for each \
-              function call, output the function name and arguments within the following XML format:\n<tool_call>\
-              {function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n\
+              function call, output the function name and arguments within the following XML format:\n\
+              <tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n\
               <arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\n";
-        let sys = first.map(text_of);
-        if !named(sys.as_deref().unwrap_or("")) {
-            s += thinking(think);
-        }
-    } else if let Some(m) = first {
-        let body = text_of(m);
-        s += &body;
-        if !named(&body) {
-            s += "\n";
-            s += thinking(think);
+        if !says_it {
+            s += thinking;
         }
     } else {
-        s += thinking(think);
+        match &first_system {
+            Some(t) if says_it => s += t,
+            Some(t) => s += &format!("{t}\n{thinking}"),
+            None => s += thinking,
+        }
     }
-    s += END;
-    // the calls of a turn come after its text, and the tools' answers share one OBSERVATION turn
+    s += TURN_END;
     for (i, m) in msgs.iter().enumerate() {
         let body = text_of(m);
         match m["role"].as_str().unwrap_or("user") {
-            "system" if i > 0 => s += &format!("<role>SYSTEM</role>{body}{END}"),
-            "system" => {}
+            "user" => s += &format!("<role>HUMAN</role>{body}{TURN_END}"),
+            "system" if i > 0 => s += &format!("<role>SYSTEM</role>{body}{TURN_END}"),
             "assistant" => {
-                s += "<role>ASSISTANT</role>";
-                // the template writes `m.content` as it stands, and puts the reasoning in only when the turn has it
-                match body.split_once("</think>") {
-                    Some((r, c)) => {
-                        let r = r.rsplit("<think>").next().unwrap_or("").trim_matches('\n');
-                        s += &format!("\n<think>{r}</think>{}", c.trim_matches('\n'));
+                // the reasoning: the message's own reasoning_content, else what its content holds before </think>
+                let (reasoning, content) = match m["reasoning_content"].as_str().filter(|r| !r.is_empty()) {
+                    Some(r) => (r.to_string(), body.clone()),
+                    None if body.contains("</think>") => {
+                        let before = body.split("</think>").next().unwrap_or("").trim_end_matches('\n');
+                        let r = before.rsplit("<think>").next().unwrap_or("").trim_start_matches('\n');
+                        let c = body.rsplit("</think>").next().unwrap_or("").trim_start_matches('\n');
+                        (r.to_string(), c.to_string())
                     }
-                    None => s += &format!("\n{body}"),
+                    None => (String::new(), body.clone()),
+                };
+                s += "<role>ASSISTANT</role>";
+                if reasoning.is_empty() {
+                    s += &format!("\n<think></think>{content}");
+                } else {
+                    s += &format!(
+                        "\n<think>{}</think>{}",
+                        reasoning.trim_matches('\n'),
+                        content.trim_start_matches('\n')
+                    );
                 }
-                for (n, (name, args)) in calls_of(m).into_iter().enumerate() {
-                    if n > 0 || !body.is_empty() {
+                for (j, (name, args)) in calls_of(m).into_iter().enumerate() {
+                    if j > 0 || !content.is_empty() {
                         s += "\n";
                     }
-                    s += &format!("<tool_call>{name}");
+                    s += &format!("<tool_call>{name}\n");
                     for (k, v) in args {
                         let v = match v {
                             Value::String(x) => x,
@@ -89,127 +96,98 @@ pub fn prompt(msgs: &[Value], tools: &[Value], think: bool) -> String {
                     }
                     s += "\n</tool_call>";
                 }
-                s += END;
+                s += TURN_END;
             }
             "tool" => {
-                let group = |j: usize| msgs.get(j).is_some_and(|m| m["role"].as_str() == Some("tool"));
-                if i == 0 || !group(i - 1) {
+                let prev_tool = i > 0 && msgs[i - 1]["role"].as_str() == Some("tool");
+                if !prev_tool {
                     s += "<role>OBSERVATION</role>";
                 }
                 s += &format!("\n<tool_response>\n{body}\n</tool_response>");
-                if i + 1 == msgs.len() || !group(i + 1) {
-                    s += END;
+                if msgs.get(i + 1).is_none_or(|n| n["role"].as_str() != Some("tool")) {
+                    s += TURN_END;
                 }
             }
-            _ => s += &format!("<role>HUMAN</role>{body}{END}"),
+            _ => {}
         }
     }
-    // the generation prompt: the assistant turn's role tag, with the opener for the caller to follow
     s + "<role>ASSISTANT</role>"
 }
 
-/// The calls in a reply: the name straight after `<tool_call>`, then `<arg_key>`/`<arg_value>` pairs. The template
-/// writes a string value as it is and anything else as JSON, so a value is read back by its schema. A body that is not
-/// a call is left out.
+/// The calls in a reply: the same syntax as GLM-4.7's (the name, then <arg_key>/<arg_value> pairs), with newlines
+/// between them, which GLM's reader passes over.
 pub fn read(bodies: &[String], tools: &[Value]) -> Vec<Call> {
-    bodies
-        .iter()
-        .filter_map(|b| {
-            let (name, mut rest) = match b.find("<arg_key>") {
-                Some(i) => (b[..i].trim(), &b[i..]),
-                None => (b.trim(), ""),
-            };
-            if name.is_empty() || name.contains(char::is_whitespace) {
-                return None;
-            }
-            let props = props(tools, name);
-            let mut args = Map::new();
-            while let Some(k0) = rest.find("<arg_key>").map(|i| i + 9) {
-                let Some(k1) = rest[k0..].find("</arg_key>").map(|i| k0 + i) else { break };
-                let Some(v0) = rest[k1..].find("<arg_value>").map(|i| k1 + i + 11) else { break };
-                let v1 = rest[v0..].find("</arg_value>").map_or(rest.len(), |i| v0 + i);
-                let key = rest[k0..k1].trim();
-                args.insert(key.to_string(), value(props, key, &rest[v0..v1]));
-                rest = &rest[(v1 + 12).min(rest.len())..];
-            }
-            Some(Call { name: name.to_string(), args })
-        })
-        .collect()
+    crate::models::glm::chat::read(bodies, tools)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::format::fixtures::{chat, named, plain, tools, typed_tools};
+    use crate::chat::format::fixtures::{chat, named, plain, tools, typed_tools, want};
     use serde_json::json;
 
-    // The prompt, pinned byte for byte, as the chat template the model ships with renders it: the system turn carries
-    // the tools and the `detailed thinking` line, an assistant turn keeps its own calls, the tools' answers share one
-    // OBSERVATION turn, and the prompt ends at the assistant's role tag — the opener comes from the caller. The four
-    // strings below were written out from the template separately, not from this module.
-    const PLAIN_ON: &str = concat!(
-        "<role>SYSTEM</role>Be brief.\ndetailed thinking on<|role_end|><role>HUMAN</role>What is the ",
-        "weather in Paris?<|role_end|><role>ASSISTANT</role>\nIt is 17C with light rain.<|role_end|><",
-        "role>HUMAN</role>Thanks<|role_end|><role>ASSISTANT</role>"
-    );
-
-    const PLAIN_OFF: &str = concat!(
-        "<role>SYSTEM</role>Be brief.\ndetailed thinking off<|role_end|><role>HUMAN</role>What is the",
-        " weather in Paris?<|role_end|><role>ASSISTANT</role>\nIt is 17C with light rain.<|role_end|>",
-        "<role>HUMAN</role>Thanks<|role_end|><role>ASSISTANT</role>"
-    );
-
-    const WITH_TOOLS: &str = concat!(
-        "<role>SYSTEM</role>Be brief.\n# Tools\n\nYou may call one or more functions to assist with t",
-        "he user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:",
-        "\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description",
-        "\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {",
-        "\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf none of the functions ca",
-        "n be used, point it out. If the given question lacks the parameters required by the function",
-        ", also point it out.\nIf you need to use a function, for each function call, output the func",
-        "tion name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_k",
-        "ey>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_ke",
-        "y>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|",
-        "><role>HUMAN</role>What is the weather in Paris?<|role_end|><role>ASSISTANT</role>\n<tool_ca",
-        "ll>get_weather<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call><|role_end|",
-        "><role>OBSERVATION</role>\n<tool_response>\n17C, light rain\n</tool_response><|role_end|><ro",
-        "le>ASSISTANT</role>\nIt is 17C with light rain.<|role_end|><role>HUMAN</role>Thanks<|role_en",
-        "d|><role>ASSISTANT</role>"
-    );
-
-    const SYS_THINKING: &str = "<role>SYSTEM</role>Be brief.\ndetailed thinking off<|role_end|><role>ASSISTANT</role>";
-
+    // The prompt text, pinned byte for byte: what the model's own template gives for these chats (rendered with
+    // jinja2 as transformers renders it: trim_blocks, lstrip_blocks, tojson as json.dumps), with the generation
+    // prompt and the opener ("\n<think>" or "\n<think></think>") taken off the end.
     #[test]
     fn the_prompt_text() {
-        assert_eq!(prompt(&plain(), &[], true), PLAIN_ON);
-        // thinking off asks for it in the system turn; the rest of the prompt is the same
-        assert_eq!(prompt(&plain(), &[], false), PLAIN_OFF);
-        // a system message that names the thinking itself is left as it was written
-        let sys = vec![json!({"role": "system", "content": "Be brief.\ndetailed thinking off"})];
-        assert_eq!(prompt(&sys, &[], true), SYS_THINKING);
-    }
-
-    #[test]
-    fn the_prompt_text_with_tools() {
-        assert_eq!(prompt(&chat(), &tools(), true), WITH_TOOLS);
-    }
-
-    // the calls, read back by the schema: a string value as it stands, an integer as a number
-    #[test]
-    fn the_calls() {
-        let one = vec!["get_weather<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n".to_string()];
-        assert_eq!(named(&read(&one, &tools())), vec![("get_weather".into(), json!({"city": "Paris"}))]);
-        let two = vec![
-            "Read<arg_key>path</arg_key>\n<arg_value>/tmp/a</arg_value>\n".to_string(),
-            "calc<arg_key>n</arg_key>\n<arg_value>3</arg_value>\n<arg_key>note</arg_key>\n\
-             <arg_value>three</arg_value>\n"
-                .to_string(),
+        assert_eq!(
+            prompt(&plain(), &[], true),
+            want(
+                r##""<role>SYSTEM</role>Be brief.\ndetailed thinking on<|role_end|><role>HUMAN</role>What is the weather in Paris?<|role_end|><role>ASSISTANT</role>\n<think></think>It is 17C with light rain.<|role_end|><role>HUMAN</role>Thanks<|role_end|><role>ASSISTANT</role>""##
+            ),
+            "plain, thinking on"
+        );
+        assert_eq!(
+            prompt(&plain(), &[], false),
+            want(
+                r##""<role>SYSTEM</role>Be brief.\ndetailed thinking off<|role_end|><role>HUMAN</role>What is the weather in Paris?<|role_end|><role>ASSISTANT</role>\n<think></think>It is 17C with light rain.<|role_end|><role>HUMAN</role>Thanks<|role_end|><role>ASSISTANT</role>""##
+            ),
+            "plain, thinking off"
+        );
+        assert_eq!(
+            prompt(&chat(), &tools(), true),
+            want(
+                r##""<role>SYSTEM</role>Be brief.\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>What is the weather in Paris?<|role_end|><role>ASSISTANT</role>\n<think></think><tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n17C, light rain\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think></think>It is 17C with light rain.<|role_end|><role>HUMAN</role>Thanks<|role_end|><role>ASSISTANT</role>""##
+            ),
+            "tools, thinking on"
+        );
+        let no_system: Vec<Value> = plain().into_iter().filter(|m| m["role"] != "system").collect();
+        assert_eq!(
+            prompt(&no_system, &[], true),
+            want(
+                r##""<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>What is the weather in Paris?<|role_end|><role>ASSISTANT</role>\n<think></think>It is 17C with light rain.<|role_end|><role>HUMAN</role>Thanks<|role_end|><role>ASSISTANT</role>""##
+            ),
+            "no system message"
+        );
+        let reasoned = vec![
+            json!({"role": "user", "content": "Hi"}),
+            json!({"role": "assistant", "content": "<think>\nThey greet.\n</think>\n\nHello!"}),
+            json!({"role": "user", "content": "Bye"}),
         ];
         assert_eq!(
-            named(&read(&two, &typed_tools())),
-            vec![("Read".into(), json!({"path": "/tmp/a"})), ("calc".into(), json!({"n": 3, "note": "three"}))]
+            prompt(&reasoned, &[], true),
+            want(
+                r##""<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Hi<|role_end|><role>ASSISTANT</role>\n<think>They greet.</think>Hello!<|role_end|><role>HUMAN</role>Bye<|role_end|><role>ASSISTANT</role>""##
+            ),
+            "an earlier turn's reasoning is kept"
         );
-        // a body that is not a call is left out
-        assert!(read(&["text with a space in it".to_string()], &tools()).is_empty());
+    }
+
+    #[test]
+    fn calls_are_read() {
+        let bodies = vec![
+            "get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n".to_string(),
+            "calc\n<arg_key>n</arg_key>\n<arg_value>42</arg_value>\n<arg_key>opts</arg_key>\n<arg_value>{\"a\": [1, 2]}</arg_value>\n"
+                .to_string(),
+            "not a call at all".to_string(),
+        ];
+        assert_eq!(
+            named(&read(&bodies, &typed_tools())),
+            vec![
+                ("get_weather".to_string(), json!({"city": "Paris"})),
+                ("calc".to_string(), json!({"n": 42, "opts": {"a": [1, 2]}})),
+            ]
+        );
     }
 }
