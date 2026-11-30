@@ -55,6 +55,11 @@ fn has_experts(f: &File, l: u32) -> bool {
 /// The checks, on a file as read (or as a GGUF would become, format::convert::plan_gguf).
 pub fn check(f: &File) -> Result<Preflight> {
     let arch = f.header.arch.clone();
+    // a drafter is not a model: it has no token_embd and no output of its own, so it loads as a drafter and saying so
+    // beats the "isn't one ToRc runs yet" message, which would tell the reader the file is unsupported
+    if arch == "dflash" {
+        return err("its architecture is dflash: a drafter, not a model — pass it as dflash=<file> to a Ling 3.0 run");
+    }
     if !models::ARCHS.contains(&arch.as_str()) {
         let named = if arch.is_empty() { "unnamed" } else { arch.as_str() };
         return err(format!(

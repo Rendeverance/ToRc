@@ -23,10 +23,12 @@ const MIN_ROWS: usize = 16;
 /// back to an 11-bit mantissa after each token. A test of how much that rounding moves the model; the bits change.
 pub static REC_F32: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_REC_F32"));
 
-// TORC_GDN_CHUNK: tokens per chunk for the KDA recurrence's chunked form (default 32, 0 to run the sequential
-// kernel). The chunked form reassociates the fp32 accumulation and rounds the fp16 state once per chunk instead of
-// once per token, so it is NOT bit-identical to the sequential path; it replaces the prefill block path's token
-// chain (decode and short verify blocks keep using the sequential step).
+// TORC_GDN_CHUNK=n: tokens per chunk for the KDA recurrence's chunked form, off by default (0) so a run reads the same
+// bits as the sequential kernel. The chunked form reassociates the fp32 accumulation and rounds the fp16 state once per
+// chunk instead of once per token, so its output depends on where each chunk starts: a different prompt block, or a
+// follow-up turn that begins mid-chunk, moves the bits. 32 is the chunk measured to be worth it; anything past the
+// kernel's limit (64) is taken as 64. It replaces the prefill block path's token chain (decode and short verify blocks
+// keep using the sequential step).
 
 /// The rows of a value head's state per recurrence item in rec_core, for `nv` heads of `ds` rows. On ARM64, the whole
 /// head. On x86 the head is halved until there are four items per pool thread or a half would drop below MIN_ROWS:
@@ -901,7 +903,7 @@ fn rec_core(
     };
     // the u16 elements per state number: 1 (fp16), or 2 (qwen4exp's f32)
     static GDN_CHUNK: std::sync::LazyLock<usize> =
-        std::sync::LazyLock::new(|| crate::switches::num("TORC_GDN_CHUNK").unwrap_or(32).min(64));
+        std::sync::LazyLock::new(|| crate::switches::num("TORC_GDN_CHUNK").unwrap_or(0).min(64));
     let f32s = ly.hc || *REC_F32;
     let el = if f32s { 2 } else { 1 };
     assert!(!f32s || (ssm.as_ptr() as usize).is_multiple_of(4), "f32 DeltaNet state not 4-aligned");

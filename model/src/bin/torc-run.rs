@@ -16,6 +16,8 @@ fn put_u32s(d: &mut std::io::BufWriter<std::fs::File>, v: &[u32]) {
 
 /// f32 slice as bytes for the dump file
 fn bytemuck_cast(v: &[f32]) -> &[u8] {
+    // SAFETY: f32 is 4 bytes, has no padding and is Copy; the slice's own length bounds the view, and it lives only as
+    // long as the caller's slice
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
 }
 
@@ -28,7 +30,9 @@ fn main() {
         std::process::exit(2);
     }
     let dump = args.iter().find_map(|a| a.strip_prefix("dump="));
-    // block=N: read the tokens in blocks of N (Model::prefill, with every position's logits) rather than one by one
+    // block=N: read the tokens in blocks of N (Model::prefill, with every position's logits) rather than one by one.
+    // Unset, a run that only needs the last row's logits reads the way the server does, with its block (TORC_BLOCK,
+    // else the tuned value, else the rule: 512 on one machine's CPU); block=1 asks for the token-by-token read
     let block: usize = args.iter().find_map(|a| a.strip_prefix("block=")).and_then(|v| v.parse().ok()).unwrap_or(0);
     // the positional arguments are what is left once the name=value options and the flags are taken out
     const OPTIONS: [&str; 15] = [
@@ -199,11 +203,15 @@ fn main() {
         // lastlogits: read the prompt as the server reads it, in blocks of block= with no logits, then the last token
         // alone for its row. Otherwise the whole prompt is one block with every row's logits, and an 8k prompt then
         // holds 8 GB of logits. The ids are the same either way on the CPU, since a token's bits do not depend on its
-        // block
+        // block — with one exception: a KDA layer's chunked prefill (TORC_GDN_CHUNK) folds inside its chunk, so those
+        // layers' bits do move with the block. It is off by default, which is why these two reads match
         // a gen run only needs the last row's logits: reading the prompt the way the server does (blocks with no
         // logits, then the last token alone) keeps an 8k+ prompt from paying a full head GEMM per row. dflash
         // capture fires per block, so the feature rows come out the same either way
         let last = (args.iter().any(|a| a == "lastlogits") || ng > 0) && np > 1;
+        // unset, that read uses the server's block: an unset block here meant one token at a time, which costs an 8k
+        // prompt twice its time and keeps every chunked prefill kernel out of the run
+        let blk = if block > 0 { block } else { model::tune::block() };
         let mut lg = vec![0.0f32; if last { nv } else { np * nv }];
         // with MTP, log the prompt's hidden rows as the server does (its MTP start reads them)
         if last && d > 0 {
@@ -211,7 +219,7 @@ fn main() {
         }
         let tp = Instant::now();
         let read = if last {
-            m.prefill_blocks(&tokens[..np - 1], block.max(1), false, &mut |_, _| {})
+            m.prefill_blocks(&tokens[..np - 1], blk, false, &mut |_, _| {})
                 .and_then(|_| m.prefill(&tokens[np - 1..], (np - 1) as u32, &mut lg))
         } else {
             m.prefill(&tokens, 0, &mut lg)

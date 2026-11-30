@@ -383,14 +383,18 @@ impl Engine {
         }
     }
 
-    /// The prompt, in the chat format of the model loaded (Chat): each format is in its model's folder.
-    fn prompt(msgs: &[Value], tools: &[Value]) -> String {
+    /// The prompt, in the chat format of the model loaded (Chat): each format is in its model's folder. Ling writes
+    /// the thinking request into its system turn, so it gets `c.think` too (prompt_of).
+    fn prompt(msgs: &[Value], tools: &[Value], _think: bool) -> String {
         match chat() {
             Chat::Qwen => super::chat::prompt(msgs, tools),
             Chat::Glm => crate::models::glm::chat::prompt(msgs, tools),
             Chat::Ernie => crate::models::ernie::chat::prompt(msgs, tools),
             Chat::Kimi => crate::models::moonlight::chat::prompt(msgs, tools),
             Chat::Lfm2 => crate::models::lfm2::chat::prompt(msgs, tools),
+            // Ling's format names the thinking in its system turn; a request that says otherwise is applied in
+            // reply_of, which builds the prompt with the thinking it settled on.
+            Chat::Ling => crate::models::bailing::chat::prompt(msgs, tools, true),
         }
     }
 
@@ -935,8 +939,8 @@ impl Engine {
 }
 
 /// The chat format of the model loaded, each in its model's folder: Qwen's ChatML (qwen/chat.rs),
-/// ERNIE 4.5's (ernie4_5-moe), GLM-4.7's (deepseek2 with a glm4 tokenizer), LFM2's (lfm2moe) and Moonlight's (deepseek2
-/// with a kimi-k2 tokenizer). Set once by open, from the file's metadata.
+/// ERNIE 4.5's (ernie4_5-moe), GLM-4.7's (deepseek2 with a glm4 tokenizer), LFM2's (lfm2moe), Moonlight's (deepseek2
+/// with a kimi-k2 tokenizer) and Ling 3.0's (bailingmoe3, bailing/chat.rs). Set once by open, from the file's metadata.
 #[derive(Clone, Copy, PartialEq)]
 enum Chat {
     Qwen,
@@ -946,6 +950,7 @@ enum Chat {
     /// off; the model writes its own <think> when it reasons)
     Lfm2,
     Kimi,
+    Ling,
 }
 static CHAT: std::sync::OnceLock<Chat> = std::sync::OnceLock::new();
 
@@ -976,7 +981,11 @@ impl Engine {
     /// The request's prompt, with what the user, the tools and the tool servers wrote made safe to put in it.
     fn prompt_of(&self, c: &api::Chat) -> String {
         let d: &dyn Fn(&str) -> std::borrow::Cow<str> = &|t| self.tok.defuse(t, MARKERS);
-        Engine::prompt(&defused(&c.msgs, d), &defused_tools(&c.tools, d))
+        Engine::prompt(
+            &defused(&c.msgs, d),
+            &defused_tools(&c.tools, d),
+            c.think.unwrap_or(self.think_default) && self.reasons,
+        )
     }
 }
 
@@ -1004,6 +1013,10 @@ impl Serve for Engine {
         // when thinking is off (its template's enable_thinking)
         let opener = if chat() == Chat::Glm {
             if think { "<think>" } else { "</think>" }
+        } else if chat() == Chat::Ling {
+            // Ling's template opens the reply with a newline, and asks for the thinking in the system turn: with it
+            // off, that block is written empty
+            if think { "\n" } else { "\n<think>\n\n</think>\n\n" }
         } else if !self.reasons || chat() == Chat::Lfm2 {
             ""
         } else if think {
@@ -1015,6 +1028,7 @@ impl Serve for Engine {
         let calls = match chat() {
             Chat::Qwen => super::chat::read(&calls, &c.tools),
             Chat::Glm => crate::models::glm::chat::read(&calls, &c.tools),
+            Chat::Ling => crate::models::bailing::chat::read(&calls, &c.tools),
             Chat::Lfm2 => crate::models::lfm2::chat::read(&calls),
             Chat::Ernie | Chat::Kimi => json_calls::read(&calls),
         };
@@ -1060,17 +1074,20 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         Some((Some("deepseek2"), Some("glm4"))) => Chat::Glm,
         Some((Some("deepseek2"), Some("kimi-k2"))) => Chat::Kimi,
         Some((Some("lfm2moe"), _)) => Chat::Lfm2,
+        Some((Some("bailingmoe3"), _)) => Chat::Ling,
         _ => Chat::Qwen,
     });
-    // "</s>": a SentencePiece model's end of sequence (ERNIE 4.5); "<|user|>" and "<|observation|>": GLM's turn ends.
-    // The Qwen vocabularies have none of these tokens
+    // the turn ends: ChatML's end of message, GLM's next role tag, Ling's role end. The Qwen vocabularies have none
+    // of these tokens
     let glm_stops: &[&str] = if chat() == Chat::Glm { &["<|user|>", "<|observation|>"] } else { &[] };
+    let ling_stops: &[&str] = if chat() == Chat::Ling { &crate::models::bailing::chat::STOP_TAGS } else { &[] };
     // Moonlight's turns end in <|im_end|>; its end of sequence (tokenizer.ggml.eos_token_id) stops a reply too
     let kimi_eos =
         if chat() == Chat::Kimi { meta.as_ref().and_then(|mm| mm.u32("tokenizer.ggml.eos_token_id")) } else { None };
     let stops = ["<|im_end|>", "<|endoftext|>", "</s>"]
         .iter()
         .chain(glm_stops)
+        .chain(ling_stops)
         .filter_map(|s| tok.find(s))
         .chain(kimi_eos)
         .collect();
@@ -1080,6 +1097,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     let (open_tag, close_tag) = match chat() {
         Chat::Lfm2 => crate::models::lfm2::chat::CALL_TAGS,
         Chat::Glm => crate::models::glm::chat::CALL_TAGS,
+        Chat::Ling => crate::models::bailing::chat::CALL_TAGS,
         _ => super::chat::CALL_TAGS,
     };
     let (e_tok_find_open, e_tok_find_close) = (tok.find(open_tag), tok.find(close_tag));

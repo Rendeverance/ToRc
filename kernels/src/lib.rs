@@ -331,7 +331,7 @@ pub fn delta_rule_h_kda_portable(
         let mut a = [[0.0f32; 8]; 2];
         for i in 0..dim {
             let x = d.mul_add(k[i], r[i]);
-            row[i] = q8k::f32_to_f16(x as f32);
+            row[i] = q8k::f32_to_f16(x);
             let (h, l) = ((i / 8) % 2, i % 8);
             a[h][l] = x.mul_add(q[i], a[h][l]);
         }
@@ -1072,7 +1072,7 @@ pub fn delta_rule_h_scalar(
         let mut a = [[0.0f32; 8]; 2];
         for i in 0..dim {
             let x = d.mul_add(k[i], r[i]);
-            row[i] = q8k::f32_to_f16(x as f32);
+            row[i] = q8k::f32_to_f16(x);
             let (h, l) = ((i / 8) % 2, i % 8);
             a[h][l] = x.mul_add(q[i], a[h][l]);
         }

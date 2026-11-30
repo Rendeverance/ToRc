@@ -747,8 +747,13 @@ impl Bpe {
         }
     }
 
+    /// A token's id by its text, only for a string the tokenizer matches whole (a control, user-defined or unknown
+    /// token): the ones `encode` with specials on turns into that one id. An ordinary vocabulary entry that reads like
+    /// a marker ("<role>" in Ling's) is text split like any other, and None is what stops a caller treating it as a
+    /// token of its own.
     fn find(&self, s: &str) -> Option<u32> {
-        self.ids.get(s.as_bytes()).copied()
+        let id = self.ids.get(s.as_bytes()).copied()?;
+        matches!(self.kind[id as usize], T_CONTROL | T_USER_DEFINED | T_UNKNOWN).then_some(id)
     }
 }
 

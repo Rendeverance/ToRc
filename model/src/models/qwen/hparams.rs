@@ -49,7 +49,8 @@ pub struct Hparams {
     /// ernie4_5-moe: keys and values cached at sixteen bits. Its q and k have no RMS norm, and with the int8 cache its
     /// log-probabilities drift several times further from llama.cpp's and greedy tokens change. Also deepseek2 (MLA)
     /// and lfm2moe: on LFM2.5-8B the int8 cache tips a near-tie expert choice and moves its log-probabilities well away
-    /// from an f32 reference; only 6 of its 24 layers keep a cache
+    /// from an f32 reference; only 6 of its 24 layers keep a cache. Also bailingmoe3 (Ling), whose MLA layers share
+    /// deepseek2's cache path
     pub kv16: bool,
     /// deepseek2: multi-head latent attention (mla.rs). head_dim is then the cache row (kv_lora + n_rot) and n_head_kv
     /// 1
@@ -97,9 +98,9 @@ impl Hparams {
         // lfm2moe (LFM2 / LFM2.5-8B-A1B): attention layers and short-convolution layers, as its per-layer KV head count
         // says (0: a convolution), no DeltaNet
         let lfm2 = arch == "lfm2moe";
-        // bailingmoe3 (Ling 3.0 Tiny): KDA recurrent layers with MLA on every 4th layer (the head_count_kv array names
-        // them), sigmoid MoE like deepseek2's. llama.cpp's graph is the reference; it reads no expert_group_* keys,
-        // so the routing is plain sigmoid top-k
+        // bailingmoe3 (Ling 3.0 Tiny): KDA recurrent layers with MLA on the layers its head_count_kv array names,
+        // sigmoid MoE like deepseek2's. llama.cpp's bailingmoe3 graph is the reference; where its GGUF carries
+        // expert_group_count and expert_group_used_count, its routing keeps only the best groups (moe.rs)
         let ling = arch == "bailingmoe3";
         let plain = arch == "qwen3moe" || ernie || ds || lfm2 || arch == "dflash";
         let hc_arch = arch == "qwen4exp";
@@ -262,7 +263,10 @@ impl Hparams {
             hc,
             hc_rank,
             rope_pairs: ernie || ds,
-            kv16: ernie || ds || lfm2,
+            // bailingmoe3 shares deepseek2's MLA cache, which is at 16 bits because int8 rows drift from llama.cpp;
+            // the alias (mla.rs, attn.rs share_v_with_k) already freed the duplicate V rows, so 16-bit K costs what
+            // un-aliased 8-bit K and V cost
+            kv16: ernie || ds || lfm2 || ling,
             mla,
             mla_layers,
             kda_gate_lb,
