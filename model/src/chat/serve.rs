@@ -26,6 +26,20 @@ pub fn is_too_long(e: &format::Error) -> bool {
     e.0.starts_with(TOO_LONG)
 }
 
+const BAD_REQUEST: &str = "the request cannot be served: ";
+
+/// The other errors that are the caller's fault: a picture in a request this server cannot read, a picture named by an
+/// address instead of carried in the request, a prompt whose picture markers and picture parts disagree. torc-server
+/// answers these with 400 as well.
+pub fn bad_request(what: String) -> format::Error {
+    format::Error(format!("{BAD_REQUEST}{what}"))
+}
+
+/// Whether an error is a bad_request one.
+pub fn is_bad_request(e: &format::Error) -> bool {
+    e.0.starts_with(BAD_REQUEST)
+}
+
 /// How a request's reply picks its tokens: its temperature, top_p, top_k (40 when not given), seed (the time when not
 /// given) and penalties. Temperature 0 with no penalty is greedy.
 pub fn sampling(c: &Chat) -> crate::models::qwen::sample::Sampling {
@@ -144,6 +158,12 @@ pub trait Serve {
 
     /// Called once when no reply has been asked for in a while (TORC_IDLE_SAVE).
     fn idle(&mut self) {}
+
+    /// Whether a request may carry pictures: a vision tower is loaded (TORC_MMPROJ). /v1/models says so, so a client
+    /// can tell a tower that failed to load from one that is there.
+    fn sees(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

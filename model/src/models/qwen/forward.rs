@@ -101,6 +101,17 @@ pub struct Model {
     hcm: Option<crate::hc::HcModel>,
     /// the other architectures' residual rows between the pieces of a pass (std_embed / std_layers / std_head)
     px: Vec<f32>,
+    /// The prompt's image embeddings, by absolute position: each entry is one image's rows, starting at the position of
+    /// its first `<|image_pad|>` token, `rows.len() / d_model` rows deep. std_embed writes these rows instead of the
+    /// token table's. Empty for a prompt with no image, which is every prompt until one arrives.
+    vision_rows: Vec<(u32, Vec<f32>)>,
+    /// The m-rope planes of the current pass, one `[temporal, height, width, spare]` per position, as long as the pass.
+    /// None is the usual case: one position per token, and attention takes rope_row's plain table.
+    pos4: Option<Vec<[u32; 4]>>,
+    /// With planes set, the rope position of a token past them is its own position plus this (rope_pos): a picture
+    /// advances the positions by its grid's longer side, not by its token count, so the reply and every later turn
+    /// carry on from the last plane rather than from the token count. 0 without planes.
+    pos_shift: i64,
     /// the pipeline worker's layers were pulled back here (pull_states), so passes run on this machine alone
     pipe_off: bool,
     /// the next prefill_blocks_at is the prompt's last stretch before a pull: its last block brings the worker's layer
@@ -302,6 +313,9 @@ impl Model {
             hidden: Vec::new(),
             hidden_log: None,
             px: Vec::new(),
+            vision_rows: Vec::new(),
+            pos4: None,
+            pos_shift: 0,
             pipe_off: false,
             stream_pull: false,
             psplit: std::cell::Cell::new(0),
@@ -615,7 +629,7 @@ impl Model {
         kops::dequantize(emb.t.ty, &emb.data[token as usize * rb..(token as usize + 1) * rb], &mut x);
         let half = (h.n_rot / 2) as usize;
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
-        rope_row(&mut cs, &mut sn, pos, h.n_rot, h.rope_base);
+        rope_row(&mut cs, &mut sn, self.rope_pos(pos), h.n_rot, h.rope_base);
         let mut xn = vec![0.0f32; dm];
         let mut xq = Q8::new(dm / QK);
         let trace = crate::switches::get("TORC_TRACE").is_some_and(|v| v != "0");
@@ -720,7 +734,7 @@ impl Model {
             return self.forward_hc(tokens, pos0, logits, true);
         }
         let nl = self.layers.len();
-        self.std_embed(tokens)?;
+        self.std_embed_at(tokens, pos0)?;
         // two machines as a layer pipeline (pipe.rs): this machine's layers, then the worker's and its head
         if let Some(cl) = self.pipe() {
             let s = self.split();
@@ -781,8 +795,10 @@ impl Model {
         self.hidden = xn;
     }
 
-    /// The residual rows of n tokens start as their embeddings (px).
-    fn std_embed(&mut self, tokens: &[u32]) -> Result<()> {
+    /// The residual rows of n tokens at absolute positions pos0.. start as their embeddings (px). An image's rows, when
+    /// the prompt carries one, replace the table rows of the positions they cover: the tower wrote those rows, and the
+    /// `<|image_pad|>` token's own embedding is a placeholder the model never saw in training.
+    fn std_embed_at(&mut self, tokens: &[u32], pos0: u32) -> Result<()> {
         let dm = self.h.d_model as usize;
         let n = tokens.len();
         let emb = self.w.need("token_embd.weight")?;
@@ -798,7 +814,27 @@ impl Model {
                 &mut self.px[t * dm..(t + 1) * dm],
             );
         }
+        self.paste_vision(pos0, n, dm);
         Ok(())
+    }
+
+    /// The image rows over the block pos0..pos0+n, into px. A block that holds no image position copies nothing.
+    fn paste_vision(&mut self, pos0: u32, n: usize, dm: usize) {
+        if self.vision_rows.is_empty() {
+            return;
+        }
+        let end = pos0 + n as u32;
+        for (start, rows) in self.vision_rows.iter() {
+            let start = *start;
+            let depth = (rows.len() / dm) as u32;
+            let (s, e) = (start.max(pos0), (start + depth).min(end));
+            for p in s..e {
+                let (r, dst) = ((p - start) as usize * dm, (p - pos0) as usize * dm);
+                if let Some(src) = rows.get(r..r + dm) {
+                    self.px[dst..dst + dm].copy_from_slice(src);
+                }
+            }
+        }
     }
 
     /// Layers l0..l1 for n rows at positions pos0.., on the residual rows (px), through the block paths (the same bits
@@ -832,6 +868,16 @@ impl Model {
         let h = self.h.clone();
         let dm = h.d_model as usize;
         let nb = dm / QK;
+        // the block's rope planes, taken out so the layer loop can hold self.layers mutably; put back below
+        let pos4 = std::mem::take(&mut self.pos4);
+        // this block's planes: the prompt's own, and past them (the reply, a verify block) one plane per token at
+        // rope_pos's position. None for every text run, as before
+        let shift = self.pos_shift;
+        let block_planes: Option<Vec<[u32; 4]>> = pos4.as_ref().map(|p| {
+            (pos0..pos0 + n as u32)
+                .map(|q| p.get(q as usize).copied().unwrap_or([(q as i64 + shift) as u32; 4]))
+                .collect()
+        });
         let mut x = std::mem::take(&mut self.px);
         let mut xn = vec![0.0f32; n * dm];
         let mut xq = Q8::new(n * nb);
@@ -872,7 +918,9 @@ impl Model {
             r = match &mut ly.mixer {
                 Mixer::Rec(rl, st) => crate::rec::rec_block(&self.w, &h, rl, st, &xn, xq.view(), &mut x, n),
                 Mixer::Attn(a, kv) => {
-                    crate::attn::attn_block(&self.w, &h, a, &self.eng, kv, pos0, &xn, xq.view(), &mut x, n)
+                    // the block's rope planes when the prompt carries an image (None for every text run)
+                    let planes = block_planes.as_deref();
+                    crate::attn::attn_block(&self.w, &h, a, &self.eng, kv, pos0, planes, &xn, xq.view(), &mut x, n)
                 }
             };
             if r.is_err() {
@@ -899,6 +947,7 @@ impl Model {
             }
         }
         self.px = x;
+        self.pos4 = pos4;
         self.prof = p;
         r
     }
@@ -922,6 +971,44 @@ impl Model {
         crate::moe::apply_group_multi(&mut [(Mat::of(&out), logits)], xq.view(), n);
         self.prof.out += tm.elapsed().as_secs_f64();
         Ok(())
+    }
+
+    /// The tower's embedding rows for the images in the next prompt, and the m-rope planes of its tokens. Each span in
+    /// `rows` starts at the absolute position of that image's first `<|image_pad|>` and is `rows.len() / d_model` rows
+    /// deep; `planes` gives `[temporal, height, width, spare]` for every token of the prompt. Both empty is a text-only
+    /// prompt, and no path in the pass reads them. A position past `planes` (the generated answer) carries on from the
+    /// last plane (rope_pos), as the reference does: the picture advanced the positions by its grid's longer side, so
+    /// the token count is ahead of the rope position by the rest of the grid.
+    pub fn set_vision(&mut self, rows: Vec<(u32, Vec<f32>)>, planes: Vec<[u32; 4]>) -> Result<()> {
+        let dm = self.h.d_model as usize;
+        let mut cover = 0u32;
+        for (start, r) in &rows {
+            if !r.len().is_multiple_of(dm) {
+                return err("an image embedding span is not a whole number of rows");
+            }
+            cover = cover.max(*start + (r.len() / dm) as u32);
+        }
+        if rows.is_empty() != planes.is_empty() {
+            return err("image embedding rows without rope planes, or rope planes without rows");
+        }
+        if (planes.len() as u32) < cover {
+            return err("the rope planes stop before the last image row");
+        }
+        self.vision_rows = rows;
+        // the last plane is a text token's (the picture's end marker at least), all four equal: the next position
+        // after it is that plus one
+        self.pos_shift = planes.last().map_or(0, |l| l[0] as i64 + 1 - planes.len() as i64);
+        self.pos4 = if planes.is_empty() { None } else { Some(planes) };
+        Ok(())
+    }
+
+    /// The rope position of token position `p`: `p` itself without planes, or past them `p` plus pos_shift (the
+    /// reply after a picture). Inside the planes the planes give it, and the single-token path is never there.
+    fn rope_pos(&self, p: u32) -> u32 {
+        match &self.pos4 {
+            Some(v) if p as usize >= v.len() => (p as i64 + self.pos_shift) as u32,
+            _ => p,
+        }
     }
 
     /// A prompt in blocks of `block` from position 0, with each block's logits (every row's when `rows` is set, else
@@ -1008,7 +1095,7 @@ impl Model {
                     self.hc_layers(ch, pos, 0, s)?;
                     &self.hcm.as_ref().unwrap().res
                 } else {
-                    self.std_embed(ch)?;
+                    self.std_embed_at(ch, pos)?;
                     self.std_layers(pos, ch.len(), 0, s)?;
                     &self.px
                 };
@@ -1881,7 +1968,7 @@ impl Model {
                             if n == 1 {
                                 attn_token(w, &h, a, eng, kv, pos0, &cs, &sn, xq.view(), &mut x)?;
                             } else {
-                                crate::attn::attn_block(w, &h, a, eng, kv, pos0, &xn, xq.view(), &mut x, n)?;
+                                crate::attn::attn_block(w, &h, a, eng, kv, pos0, None, &xn, xq.view(), &mut x, n)?;
                             }
                             lap(&mut p.attn, &mut tm);
                         }

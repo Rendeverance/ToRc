@@ -1,7 +1,7 @@
 //! chat.rs - the Qwen models' chat format: ChatML, with tools written the way the Qwen3.5 / 3.6 chat template writes
 //! them (its XML dialect), and the reader of the calls a reply makes in it.
 
-use crate::chat::format::{props, text_of, tojson, tool_answers, value};
+use crate::chat::format::{props, text_of, text_of_pics, tojson, tool_answers, value};
 use crate::serve::Call;
 use serde_json::{Map, Value};
 
@@ -54,7 +54,7 @@ pub fn prompt(msgs: &[Value], tools: &[Value]) -> String {
             s += &format!("<|im_start|>user\n{}<|im_end|>\n", tool_answers(msgs, &mut i));
             continue;
         }
-        let mut body = text_of(m);
+        let mut body = text_of_pics(m);
         if role == "assistant" {
             let tn = body.trim().len();
             for (k, c) in m["tool_calls"].as_array().map(|v| v.as_slice()).unwrap_or(&[]).iter().enumerate() {

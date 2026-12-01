@@ -141,6 +141,13 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_HEAD` | setting | changes output: Gemma 4's output head at load (default `q4_0`; `q8_0`, or `file` for the file's own head) |
 | `TORC_TUNE_LENS`, `TORC_TUNE_TEXT` | setting | torc-tune's prompt lengths and text |
 
+## Pictures (the mmproj tower)
+
+| Switch | Kind | What it does |
+|---|---|---|
+| `TORC_MMPROJ` | setting | the vision projector (`mmproj-*.gguf`) a `torc-server` loads beside its model: requests may then carry pictures, as an OpenAI `image_url` part holding a `data:` URL. Without it a request with a picture is answered with 400, and a text-only request is served exactly as before |
+| `TORC_VIT_GELU` | development | the picture tower's gelu: `tanh` (what the reference graph runs) by default, `erf` to compare against the exact curve |
+
 ## Diagnostics
 
 | Switch | Kind | What it does |

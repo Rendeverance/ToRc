@@ -29,6 +29,7 @@ function openLoader() {
     await setSettings({ lastModel: picked });
     file.textContent = baseName(picked);
     noteFor(picked);
+    visionFor(picked);
   };
   const context = field('number', s.ctx, (v) => setSettings({ ctx: Math.max(1024, Math.round(v)) }), {
     min: 1024,
@@ -38,6 +39,32 @@ function openLoader() {
     min: 1024,
     step: 1024,
   });
+  // Vision: the vision file (an mmproj GGUF) beside the model reads pictures. The tick is greyed out when there is none
+  const visionTick = toggle(!!s.vision, (v) => setSettings({ vision: v }));
+  const vision = row(
+    'Vision',
+    'Reads pictures, with the vision file beside the model',
+    visionTick,
+    'Some models ship a second file, an mmproj GGUF, that turns a picture into something the model can read. Put ' +
+      'it in the same folder as the model and tick this, and the Image button attaches pictures (JPEG or PNG) to ' +
+      'a message. Pictures take memory and a few seconds each to read. One machine only, for now.',
+  );
+  // which vision file the chosen model has, said beside the tick; none (or two machines) greys it out
+  const visionFor = async (path) => {
+    const found = path ? (await window.torc.visionFile(path)).file : null;
+    const hint = vision[0].querySelector('.lb span');
+    const two = !!(S.settings.worker || '').trim();
+    const input = visionTick.querySelector('input');
+    input.disabled = !found || two;
+    visionTick.classList.toggle('off', input.disabled);
+    const text = two
+      ? 'One machine only for now: clear Second machine to use it'
+      : found
+        ? `Reads pictures, with ${baseName(found)}`
+        : 'No vision file (mmproj) beside this model';
+    if (hint) hint.textContent = text;
+  };
+  visionFor(s.lastModel);
   const threadChoices = ['auto', 2, 4, 6, 8, 10, 12, 16].map((v) => [String(v), String(v)]);
   const threads = select(threadChoices, String(s.threads), (v) => setSettings({ threads: v }));
   body.append(
@@ -49,6 +76,7 @@ function openLoader() {
         'ToRc has its own model format. Choose a GGUF and ToRc converts it once, to a .torc file beside it (or in ' +
           'models, when ToRc runs from its own folder). Models keep their own licences.',
       ),
+      vision,
       row(
         'Context',
         'The most tokens a chat can hold',
@@ -236,7 +264,9 @@ async function loadNow() {
   if (!S.settings.lastModel) return toast('Choose a model file first');
   closeSheet();
   const was = S.loaded;
+  const wasVision = S.vision;
   S.loaded = null;
+  S.vision = false;
   setStatus('Loading the model', true);
   renderPane();
   const asked = JSON.parse(JSON.stringify(S.settings));
@@ -258,12 +288,17 @@ async function loadNow() {
     setStatus(`Second machine: waiting for the first one. Its Second machine box: ${where}`, false);
   } else if (r.ok) {
     S.loadedCtx = S.settings.ctx;
+    // the engine says whether it reads pictures (the Vision tick, and a vision file it could read)
+    S.vision = !!r.vision;
     S.modelArch = await window.torc.modelArch(S.settings.lastModel);
     S.loaded = r.name;
     setStatus('Idle', false);
   } else {
     // refused before anything was stopped: the model that was loaded still is
-    if (r.kept) S.loaded = was;
+    if (r.kept) {
+      S.loaded = was;
+      S.vision = wasVision;
+    }
     setStatus(`The model did not load: ${r.error}`, false);
     toast(r.error);
   }
@@ -376,6 +411,7 @@ async function openJob(kind, args) {
   if (tuning) {
     // the tuner needs the model to itself, so the engine is stopped for it
     S.loaded = null;
+    S.vision = false;
     renderPane();
   }
   // nothing else may load, chat or start another job until it ends, and its sheet stays open for its Stop
