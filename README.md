@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/Rendeverance/ToRc/actions/workflows/ci.yml/badge.svg)](https://github.com/Rendeverance/ToRc/actions/workflows/ci.yml) [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#licence) [![Release](https://img.shields.io/github/v/release/Rendeverance/ToRc)](https://github.com/Rendeverance/ToRc/releases/latest) [![Works with ToolFunnel](https://img.shields.io/badge/works%20with-ToolFunnel-8250df)](https://github.com/Rendeverance/toolfunnel)
 
-***Now supports Inkling 2 Mini (faster than llama.cpp)***
+***Now supports Qwen3.6-35B vision, Inkling 2 Mini and Ling-3.0-tiny***
 
 *By Rendeverance.*
 
