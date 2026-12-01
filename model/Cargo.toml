@@ -59,6 +59,10 @@ name = "torc-golden"
 path = "src/bin/dev/torc-golden.rs"
 
 [[bin]]
+name = "torc-vit"
+path = "src/bin/dev/torc-vit.rs"
+
+[[bin]]
 name = "torc-gpubench"
 path = "src/bin/dev/torc-gpubench.rs"
 

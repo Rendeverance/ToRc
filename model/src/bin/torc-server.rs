@@ -179,32 +179,9 @@ fn basic_key(line: &str) -> Option<String> {
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
     }
-    let pair = String::from_utf8(base64(coded.trim())?).ok()?;
+    let pair = String::from_utf8(model::chat::format::b64(coded.trim())?).ok()?;
     let key = pair.split_once(':')?.1;
     (!key.is_empty()).then(|| key.to_string())
-}
-
-/// Standard base64, padding optional. None for anything that isn't.
-fn base64(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for c in text.trim_end_matches('=').bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 /// Whether two keys are the same, in a time that doesn't depend on where they first differ.
@@ -281,7 +258,9 @@ fn status_key_refused(has_key: bool) -> String {
 
 /// The loaded model as /v1/models lists it.
 fn model_entry(name: &str) -> Value {
-    json!({"id": name, "object": "model", "created": CREATED.get().copied().unwrap_or(0), "owned_by": "torc"})
+    let created = CREATED.get().copied().unwrap_or(0);
+    let vision = VISION.get().copied().unwrap_or(false);
+    json!({"id": name, "object": "model", "created": created, "owned_by": "torc", "vision": vision})
 }
 
 /// A path segment with its %XX escapes undone ("Llama%203" is "Llama 3"); a bad escape is kept as written.
@@ -429,6 +408,8 @@ struct Job {
 
 /// The loaded model's name and context, for the routes answered off the model's thread.
 static SERVED: std::sync::OnceLock<(String, usize)> = std::sync::OnceLock::new();
+/// Whether the served model reads pictures (Serve::sees): /v1/models carries it as `vision`
+static VISION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// What the server is doing and has done, for /slots and /metrics: the model's thread writes it, the connections'
 /// threads read it.
@@ -494,6 +475,8 @@ fn status_json() -> Value {
     let (name, ctx) = SERVED.get().map_or(("", 0), |s| (s.0.as_str(), s.1));
     let (tokens, done, prompt_s) = model::status::reading();
     let (pass, pass_total) = model::status::pass_progress();
+    let (vpics, vat, vpatches, vtokens) = model::status::vision_phase();
+    let (vl, vlt) = model::status::vision_progress();
     json!({
         "model": name,
         // the name a person reads, without folder or extension: the page's header is the app's, and the
@@ -527,6 +510,17 @@ fn status_json() -> Value {
         // worked out from it anywhere, and a piped run reports 0,0 because half the pass is on another machine.
         "prompt_layer": pass,
         "prompt_layers": pass_total,
+            // a picture the tower is reading right now: which of the request's pictures, the patch rows it runs over,
+            // the language-model tokens the picture will cost the prompt, and how far through the tower's blocks the
+            // pass has got. All zero between pictures: the prompt counters above stay at zero through this phase, so
+            // without these a request with a picture looks like one that has been stuck reading nothing for seconds.
+            "vision_pictures": vpics,
+            "vision_current": vat,
+            "vision_patches": vpatches,
+            "vision_tokens": vtokens,
+            "vision_layer": vl,
+            "vision_layers": vlt,
+            "vision_seconds": model::status::vision_seconds(),
             "output_seconds": model::status::writing(),
             // the rate of the reply's last tokens, or null when too few were written in the recent window to measure a
             // span from. `decoded / output_seconds` is what the engine prints at the end of a reply and holds its fast
@@ -974,7 +968,8 @@ enum Api {
 /// The HTTP status for a reply that failed: a prompt that does not fit the context is the request's fault, anything
 /// else the server's.
 fn status(e: &format::Error) -> &'static str {
-    if model::chat::serve::is_too_long(e) { "400 Bad Request" } else { "500 Internal Server Error" }
+    let caller = model::chat::serve::is_too_long(e) || model::chat::serve::is_bad_request(e);
+    if caller { "400 Bad Request" } else { "500 Internal Server Error" }
 }
 
 /// Runs a request and writes its reply in the shape of the API it came in by: one JSON body, or that API's stream of
@@ -1233,6 +1228,7 @@ fn listen(e: &mut dyn Serve, port: u16, ctx: usize) {
     let keyed = key.is_some();
     let _ = KEY.set(key);
     let _ = SERVED.set((e.name().to_string(), ctx));
+    let _ = VISION.set(e.sees());
     let l = TcpListener::bind((host.as_str(), port)).unwrap_or_else(|err| {
         eprintln!("torc-server: cannot listen on {host}:{port}: {err}");
         std::process::exit(1)
@@ -1402,6 +1398,11 @@ mod guards {
     #[test]
     fn a_prompt_over_the_context_is_the_callers_error() {
         assert_eq!(status(&model::chat::serve::too_long(9000, 8192)), "400 Bad Request");
+        // a picture this server cannot read is the caller's fault too
+        assert_eq!(
+            status(&model::chat::serve::bad_request("this server has no vision tower".to_string())),
+            "400 Bad Request"
+        );
         assert_eq!(status(&format::Error("the NPU went away".into())), "500 Internal Server Error");
         // an engine fault that happens to mention the context is still the server's
         assert_eq!(status(&format::Error("position past the context".into())), "500 Internal Server Error");
@@ -1451,9 +1452,6 @@ mod guards {
         assert_eq!(basic_key("Authorization: Basic YW55b25lOnMzY3JldA==\r\n").as_deref(), Some("s3cret"));
         assert_eq!(basic_key("authorization: basic YW55b25lOnMzY3JldA").as_deref(), Some("s3cret"), "unpadded");
         assert_eq!(basic_key("Authorization: Basic OmE6Yg==").as_deref(), Some("a:b"), "the key after the first colon");
-        assert_eq!(base64("YQ"), Some(b"a".to_vec()), "unpadded");
-        assert_eq!(base64("YQ=="), Some(b"a".to_vec()));
-        assert_eq!(base64("YQ==YQ"), None, "padding only at the end");
         // no password, no colon, not base64, another scheme, another header
         for h in [
             "Authorization: Basic YW55b25lOg==",

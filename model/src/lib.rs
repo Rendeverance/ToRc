@@ -16,6 +16,7 @@ pub mod layers;
 pub mod models;
 pub mod runtime;
 pub mod tiers;
+pub mod vision;
 
 // every module stays reachable at the crate root by its own name (crate::attn, model::gemma, ...)
 pub(crate) use chat::uniflags;

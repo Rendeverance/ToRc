@@ -30,6 +30,11 @@ pub struct Hparams {
     pub n_rot: u32,
     pub eps: f32,
     pub rope_base: f32,
+    /// `rope.dimension_sections`: how many of the n_rot/2 rope pairs each position plane drives, in the order
+    /// (temporal, height, width, extra). All zero means one position per token, which is how every text model here
+    /// reads. qwen35moe stores {11, 11, 10, 0}: pairs 0..11 take the first plane, 11..22 the second, 22..32 the third,
+    /// and the fourth plane drives nothing. A text token's four planes are equal, so the angles are the plain ones.
+    pub rope_sections: [u32; 4],
     pub full_attention_interval: u32,
     pub n_expert: u32,
     pub n_used: u32,
@@ -127,6 +132,23 @@ impl Hparams {
             None => need("attention.key_length")?,
         };
         let n_rot = m.arch_u32("rope.dimension_count").unwrap_or(head_dim);
+        // m-rope (the vision inputs): four planes share the n_rot/2 rope pairs. A file with sections must cover every
+        // pair; a file without them keeps one plane, which is every text model here.
+        let mut rope_sections = [0u32; 4];
+        if let Some(v) = m.ints(&m.arch_key("rope.dimension_sections")) {
+            if v.len() != 4 {
+                return err("rope.dimension_sections with a length other than 4");
+            }
+            for (i, &x) in v.iter().enumerate() {
+                if x < 0 {
+                    return err("a negative rope.dimension_sections entry");
+                }
+                rope_sections[i] = x as u32;
+            }
+            if rope_sections.iter().sum::<u32>() != n_rot / 2 {
+                return err("rope.dimension_sections do not add up to rope.dimension_count / 2");
+            }
+        }
         // deepseek2: the cache row is the latent and the rotary key (kv_lora + n_rot), one KV head; the scores are
         // scaled by the full key width of a head (key_length_mla: its no-rope part and its rope part)
         let (mut mla, mut attn_scale) = (None, None);
@@ -253,6 +275,7 @@ impl Hparams {
             n_rot,
             eps: needf("attention.layer_norm_rms_epsilon")?,
             rope_base: needf("rope.freq_base")?,
+            rope_sections,
             full_attention_interval,
             n_expert: g.n_expert,
             n_used: g.n_used,

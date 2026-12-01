@@ -196,7 +196,7 @@ impl MtpHc {
                 moe_tokens(ow, &self.moe, &xn, xq.view(), &mut x, n)?;
             } else {
                 qsa_prepare_mtp(ow, h, &self.attn, &mut self.kv, &xn, n, pos0);
-                attn_block(ow, h, &self.attn, eng, &mut self.kv, pos0, &xn, xq.view(), &mut x, n)?;
+                attn_block(ow, h, &self.attn, eng, &mut self.kv, pos0, None, &xn, xq.view(), &mut x, n)?;
             }
             combine(h, &mut res, &x, &self.bufs.inj, n);
         }
