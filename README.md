@@ -309,7 +309,8 @@ now; with two, a chat that comes back is read again. It has no system-prompt mar
 - Several replies written at once. The server writes one at a time today, and other requests wait their turn.
 - File tools: the model writing files into the workspace folder, asking you before each write, built as ToolFunnel
   tools.
-- Vision for more models: today Qwen3.6-35B-A3B reads pictures.
+- ~~Vision: models that read images, and pictures in the desktop app's chats.~~ Done: Qwen3.6-35B-A3B reads pictures
+  with its vision file, and the app attaches them to a chat.
 - Speech and audio: talking to a model and hearing it reply, and models that take audio in.
 
 ## Licence
