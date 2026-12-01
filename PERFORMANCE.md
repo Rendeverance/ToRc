@@ -16,10 +16,11 @@ configured to take a share of a long prompt's attention only. The two-machine ta
 since llama.cpp's RPC is not a directly comparable setup. Write speed will depend on how predictable the reply is:
 code, prose and so on will produce different speeds.
 
-## Qwen3.8 Flash Next on two boxes!!!
+## Qwen3.8 Flash Next on two boxes!!! (IQ4_NL)
 
 Read / write, tokens per second. A 107 GB model on two mini PCs with 64 GB of RAM between them: the experts that
-don't fit are read from the SSDs as they are needed.
+don't fit are read from the SSDs as they are needed. ggml-org's IQ4_NL file (Qwen3.8-Flash-Next-IQ4_NL), converted
+with `torc convert-gguf`; the GGUF has no MTP block, so drafting uses one from a Q8_0 file of its own (`TORC_MTP_FILE`).
 
 **Two Snapdragon X mini PCs (X1-26-100, 8 cores, 32 GB each) over USB4**
 
@@ -69,6 +70,29 @@ The RTX 4070 measured slower than the CPU alone for Inkling's attention on this 
 | llama.cpp (CPU, 32 threads: its best read) | 80.2 / 10.3 | 79.8 / 9.7 | 73.8 / 9.0 | 69.1 / 8.6 | - | - |
 
 *The R9700 takes a share of attention only; the experts stay on the CPU.
+
+## Ling-3.0-tiny (Q4_K_M)
+
+inclusionAI's Q4_K_M file, converted with `torc convert-gguf`. Replies are 128 tokens, and the figures up to 4k are
+the average of two warm requests (single requests from 8k; on the 13900K, two runs of each). Ling ends its reply early
+on the 16k text (after 38 tokens) and almost at once on the 32k text, so the 16k write figure is from 38 tokens and
+there is none at 32k. On the 13900K, llama.cpp was measured to 8k only.
+
+**One Snapdragon X mini PC: X1-26-100 (8 Oryon cores), 32 GB, Hexagon NPU**
+
+| | short | 1k | 4k | 8k | 16k | 32k |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU | 305 / 87.9 | 301 / 95.7 | 246 / 84.3 | 194 / 71.2 | 139 / 55.9 | 88.0 / - |
+| CPU + NPU | 335 / 88.0 | 333 / 92.4 | 288 / 83.0 | 227 / 70.4 | 165 / 55.8 | 106 / - |
+| llama.cpp (CPU) | 304 / 58.9 | 302 / 55.5 | 253 / 38.2 | 207 / 26.2 | 152 / 15.7 | 98.5 / - |
+
+**Workstation: Core i9-13900K (8P + 16E), 96 GB DDR5-6000, ToRc at 8 threads**
+
+| | short | 1k | 4k | 8k | 16k | 32k |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU | 418 / 77.7 | 442 / 80.1 | 394 / 77.2 | 327 / 70.2 | 243 / 61.2 | 160 / - |
+| llama.cpp (CPU, 8 threads) | 405 / 56.1 | 432 / 54.2 | 342 / 43.0 | 275 / 34.6 | - | - |
+| llama.cpp (CPU, 24 threads: its default, and its best) | 467 / 56.5 | 467 / 55.7 | 375 / 48.3 | 298 / 41.1 | - | - |
 
 ## Qwen3.6-35B-A3B (Q4_0)
 

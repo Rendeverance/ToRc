@@ -328,7 +328,8 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         marks: Vec::new(),
         stops,
         name,
-        block: crate::switches::num::<usize>("TORC_BLOCK").filter(|&b| b > 0).unwrap_or(512).min(BLOCK_MAX),
+        // TORC_BLOCK, else the tune file's (torc-tune), else Inkling's rule: 512 on one machine, 256 on two (Ink::load)
+        block: crate::tune::block().min(BLOCK_MAX),
         pipe: None,
         kept: 0,
         timed: (0, 0.0, 0.0, 0, 0.0),
@@ -342,18 +343,8 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
             eprintln!("{}", er.0);
             std::process::exit(1)
         });
-        // two machines read in blocks of 256 unless TORC_BLOCK says otherwise: twice the blocks, so the two machines'
-        // halves overlap more
-        if e.pipe.is_some() && !crate::switches::given("TORC_BLOCK") {
-            e.block = 256;
-        }
-        // saved chats on disk: on one machine (a pipeline worker's half of the state is not saved with them) and
-        // without the GPU tier (whose 16-bit copy of the keys and values a load would not refill)
-        e.saved = crate::chat::saved::Saved::new(
-            e.pipe.is_none() && e.m.saves_whole_state(),
-            &e.m.w.file.header.model_id,
-            "inkling2",
-        );
+        // saved chats on disk: on one machine (a pipeline worker's half of the state is not saved with them)
+        e.saved = crate::chat::saved::Saved::new(e.pipe.is_none(), &e.m.w.file.header.model_id, "inkling2");
         let mut last = vec![0.0f32; nv];
         let _ = e.fwd(&[0u32; 16], 0, Some(&mut last));
         let _ = e.fwd(&[0], 16, Some(&mut last));

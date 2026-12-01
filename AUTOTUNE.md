@@ -26,11 +26,25 @@ neither, and the server is what uses the result (`torc-run` and `torc-chat` keep
 skips the step. On Linux the step is skipped for now and the threads stay unpinned, and on macOS, where a thread
 can't be pinned, there is nothing to measure.
 
+It tunes every model ToRc runs. A step a model's engine doesn't read is not measured, so nothing is kept that changes
+nothing:
+
+| Engine | Block rule (untuned) | Work split | Two machines |
+|---|---|---|---|
+| Qwen family, ERNIE 4.5, GLM Flash, Moonlight, LFM2 | 512 on the CPU, 256 with the NPU (more on some, see `TORC_BLOCK` in [SWITCHES.md](SWITCHES.md)), 128 on two machines | measured | yes |
+| Inkling 2 | 512 on one machine, 256 on two | not measured (its experts always use guided runs) | yes |
+| Gemma 4 | 512 | measured | no |
+| gpt-oss | 512 | not measured (its experts' work is split by block size alone) | no |
+
+With no tune file each engine reads with its rule above, as it always has, so an untuned model runs as before.
+
 One more value is learned by the server rather than by `torc-tune`: with the GPU tier on, the GPU's share of each
 block's attention, measured on the first long prompts and kept in the same file (GUIDE, Making it fast).
 
 Run it with the server's environment (`TORC_NPU`, and `TORC_PIPE` with the worker up for two machines): the result
-is kept per layout, one machine or two, NPU or CPU, since the best block changes with both.
+is kept per layout, one machine or two, NPU or CPU, since the best block changes with both. On two machines it runs on
+the main one; with `TORC_PIPE_TUNED=1` it tunes the worker's half together with it ([TWO-BOX.md](TWO-BOX.md), Tuning
+the pair).
 
 ## How a setting is measured
 
@@ -44,8 +58,8 @@ is kept per layout, one machine or two, NPU or CPU, since the best block changes
    measured on the default itself, by at least 2.5%, and is no slower than the default on any of the texts. Ties
    keep the default.
 5. **Correctness.** Every candidate's decoded logits are compared with the default's bit for bit on the CPU: none of
-   these settings may change the output, so a difference is a bug, and that candidate is not used. With the NPU on,
-   each prompt must pick the same next token.
+   these settings may change the output, so a difference is a bug, and that candidate is not used. With the NPU on
+   (on either machine, for two), each prompt must pick the same next token.
 
 ## Where results live
 
@@ -59,8 +73,8 @@ is kept per layout, one machine or two, NPU or CPU, since the best block changes
 
 ## When it runs
 
-`torc-tune <model>`, by hand: a few minutes for a model in RAM. Start the server again afterwards; it reads the file
-once.
+`torc-tune <model>`, by hand: from about ten minutes to most of an hour, depending on the model. Start the server
+again afterwards; it reads the file once.
 
 ## The NPU and the GPU
 

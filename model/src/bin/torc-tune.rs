@@ -12,7 +12,9 @@
 //! block when it is better by more than the rule's own spread and by at least 2.5%, and no slower than the rule on any
 //! text. Every candidate's decoded logits must match the rule's bit for bit on the CPU - the block size changes no
 //! arithmetic there, so this catches a bug. With the NPU, each prompt must pick the same next token (see below). With
-//! two machines the split is held where it was for every run, and the saved balance is put back afterwards.
+//! two machines the split is held where it was for every run, and the saved balance is put back afterwards. With
+//! TORC_PIPE_TUNED=1 the worker runs every guided, pinning and reply-threads candidate too, and the values are kept
+//! with the worker they were measured with (pipe.rs SETOP).
 //! AUTOTUNE.md's planned checks (a quiet machine first, the heat check at the end) are not built yet.
 
 use serde_json::json;
@@ -127,6 +129,182 @@ fn median(v: &[f64]) -> f64 {
     if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
 }
 
+/// What torc-tune needs from an engine: a prompt read from position 0 in blocks, one token decoded with its logits,
+/// and which of the tuned settings the engine reads. The qwen engine (Model) and Inkling 2 (Ink) give it.
+trait Engine {
+    fn n_vocab(&self) -> format::Result<usize>;
+    /// a new sequence (on both machines when piped)
+    fn clear(&mut self);
+    /// `tokens` from position 0 in blocks of `block`, no logits kept; returns once every block is done on both machines
+    fn read(&mut self, tokens: &[u32], block: usize) -> format::Result<()>;
+    fn decode(&mut self, token: u32, pos: u32, logits: &mut [f32]) -> format::Result<()>;
+    fn piped(&self) -> bool;
+    /// the layer count the learned two-machine split is kept under (pipe::save_split), or None where the engine's split
+    /// is not learned
+    fn split_layers(&self) -> Option<usize>;
+    /// the largest block the engine reads in one go
+    fn max_block(&self) -> usize;
+    /// whether the guided work split (moe::guided) changes how the engine runs
+    fn reads_guided(&self) -> bool;
+}
+
+impl Engine for model::Model {
+    fn n_vocab(&self) -> format::Result<usize> {
+        model::Model::n_vocab(self)
+    }
+    fn clear(&mut self) {
+        self.clear_states();
+    }
+    fn read(&mut self, tokens: &[u32], block: usize) -> format::Result<()> {
+        self.prefill_blocks(tokens, block, false, &mut |_, _| {})
+    }
+    fn decode(&mut self, token: u32, pos: u32, logits: &mut [f32]) -> format::Result<()> {
+        model::Model::decode(self, token, pos, logits)
+    }
+    fn piped(&self) -> bool {
+        model::Model::piped(self)
+    }
+    fn split_layers(&self) -> Option<usize> {
+        Some(self.h.n_layer as usize)
+    }
+    fn max_block(&self) -> usize {
+        usize::MAX
+    }
+    fn reads_guided(&self) -> bool {
+        true
+    }
+}
+
+/// Inkling 2: the model, and its half of the two-machine pipeline when TORC_PIPE is set (models/inkling/pipe.rs).
+struct InkTune {
+    m: model::models::inkling::inkling::Ink,
+    pipe: Option<model::models::inkling::pipe::Pipe>,
+}
+
+impl InkTune {
+    /// One block, with the last row's logits into `logits` when given. A piped block without them does not wait for the
+    /// worker; the next block with logits reads its reply first (Pipe::forward), so nothing is left on the link after it.
+    fn fwd(&mut self, tokens: &[u32], pos: u32, logits: Option<&mut [f32]>) -> format::Result<()> {
+        match (self.pipe.as_mut(), logits) {
+            (Some(p), l) => p.forward(&mut self.m, tokens, pos, l),
+            (None, Some(l)) => self.m.forward(tokens, pos, l, false),
+            (None, None) => {
+                let mut scratch = vec![0.0f32; self.m.n_vocab()];
+                self.m.forward(tokens, pos, &mut scratch, false)
+            }
+        }
+    }
+}
+
+impl Engine for InkTune {
+    fn n_vocab(&self) -> format::Result<usize> {
+        Ok(self.m.n_vocab())
+    }
+    fn clear(&mut self) {
+        // as the server does: a block at position 0 starts a new sequence on both machines (Ink::forward_range)
+        self.m.reset();
+    }
+    fn read(&mut self, tokens: &[u32], block: usize) -> format::Result<()> {
+        // the last block asks for its logits, so its reply (and every earlier one) is read before this returns
+        let mut last = vec![0.0f32; self.m.n_vocab()];
+        let mut p0 = 0;
+        while p0 < tokens.len() {
+            let p1 = (p0 + block).min(tokens.len());
+            let l = if p1 == tokens.len() { Some(&mut last[..]) } else { None };
+            self.fwd(&tokens[p0..p1], p0 as u32, l)?;
+            p0 = p1;
+        }
+        Ok(())
+    }
+    fn decode(&mut self, token: u32, pos: u32, logits: &mut [f32]) -> format::Result<()> {
+        self.fwd(&[token], pos, Some(logits))
+    }
+    fn piped(&self) -> bool {
+        self.pipe.is_some()
+    }
+    fn split_layers(&self) -> Option<usize> {
+        None
+    }
+    fn max_block(&self) -> usize {
+        model::models::inkling::inkling::BLOCK_MAX
+    }
+    fn reads_guided(&self) -> bool {
+        // its experts run as one wave that always deals guided runs, and its dense products pick by block size alone
+        false
+    }
+}
+
+/// The model file's architecture (general.architecture), or "" when it can't be read.
+fn arch_of(path: &str) -> String {
+    format::read::Model::open(path)
+        .ok()
+        .and_then(|f| {
+            format::meta::Meta::parse(&f.metadata).ok().and_then(|m| m.str("general.architecture").map(String::from))
+        })
+        .unwrap_or_default()
+}
+
+/// Gemma 4 and gpt-oss: one machine only (neither has a two-machine pipeline), keys and values alone (a prompt read
+/// again from position 0 rewrites them, as their servers do), any block size. Gemma's experts go through the shared
+/// MoE layer (moe_tokens), which reads the guided split; gpt-oss runs each expert's products itself
+/// (apply_group_multi, split by block size alone), so guided changes nothing there.
+macro_rules! one_machine_engine {
+    ($t:ty, $guided:expr) => {
+        impl Engine for $t {
+            fn n_vocab(&self) -> format::Result<usize> {
+                <$t>::n_vocab(self)
+            }
+            fn clear(&mut self) {}
+            fn read(&mut self, tokens: &[u32], block: usize) -> format::Result<()> {
+                let mut last = vec![0.0f32; <$t>::n_vocab(self)?];
+                let mut p0 = 0;
+                while p0 < tokens.len() {
+                    let p1 = (p0 + block).min(tokens.len());
+                    self.forward(&tokens[p0..p1], p0 as u32, &mut last, false)?;
+                    p0 = p1;
+                }
+                Ok(())
+            }
+            fn decode(&mut self, token: u32, pos: u32, logits: &mut [f32]) -> format::Result<()> {
+                self.forward(&[token], pos, logits, false)
+            }
+            fn piped(&self) -> bool {
+                false
+            }
+            fn split_layers(&self) -> Option<usize> {
+                None
+            }
+            fn max_block(&self) -> usize {
+                usize::MAX
+            }
+            fn reads_guided(&self) -> bool {
+                $guided
+            }
+        }
+    };
+}
+one_machine_engine!(model::gemma::Gemma, true);
+one_machine_engine!(model::gptoss::Oss, false);
+
+/// The engine for the file at `path`: Inkling 2's, Gemma 4's or gpt-oss's own, else the qwen engine's Model (which
+/// refuses what it can't run).
+fn load(path: &str, ctx: u32) -> Box<dyn Engine> {
+    match arch_of(path).as_str() {
+        "inkling2_loop" => {
+            let m = model::models::inkling::inkling::Ink::load(path, ctx).unwrap_or_else(|e| fail(e));
+            let pipe = model::models::inkling::pipe::Pipe::from_env(&m).unwrap_or_else(|e| fail(e));
+            Box::new(InkTune { m, pipe })
+        }
+        // one machine only: with TORC_PIPE set the tune would be kept under a two-machine layout this model never runs
+        "gemma4" | "gpt-oss" if model::switches::given("TORC_PIPE") => {
+            fail("this model runs on one machine only: unset TORC_PIPE to tune it")
+        }
+        "gemma4" => Box::new(model::gemma::Gemma::load(path, ctx).unwrap_or_else(|e| fail(e))),
+        "gpt-oss" => Box::new(model::gptoss::Oss::load(path, ctx).unwrap_or_else(|e| fail(e))),
+        _ => Box::new(model::Model::load(path, ctx).unwrap_or_else(|e| fail(e))),
+    }
+}
+
 fn main() {
     model::set_npu_env();
     let a: Vec<String> = std::env::args().collect();
@@ -138,7 +316,7 @@ fn main() {
     let threads = model::pool::init(asked).threads as i32;
     let ctx: u32 = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(8192);
     let tok = model::tok::Tokenizer::open(&a[1]).unwrap_or_else(|e| fail(e));
-    let mut m = model::Model::load(&a[1], ctx).unwrap_or_else(|e| fail(e));
+    let mut m = load(&a[1], ctx);
     let nv = m.n_vocab().unwrap_or_else(|e| fail(e));
     // two prompts, neither a multiple of any candidate: a prompt that is an exact multiple of a block has no tail,
     // which flatters that block size. TORC_TUNE_LENS=575,4678: other lengths
@@ -170,22 +348,46 @@ fn main() {
         })
         .collect();
     let nt = texts.len();
-    let nl = m.h.n_layer as usize;
-    let saved = m.piped().then(|| model::pipe::saved_split(nl));
-    if m.piped() && !model::switches::given("TORC_PIPE_SPLIT") {
+    // the qwen engine's learned split (Inkling's is fixed, TORC_PIPE_SPLIT or its default)
+    let nl = m.split_layers().filter(|_| m.piped());
+    let saved = nl.map(model::pipe::saved_split);
+    if let Some(nl) = nl
+        && !model::switches::given("TORC_PIPE_SPLIT")
+    {
         // every candidate runs at the split the server would start at
         let s = model::pipe::split(nl);
         model::switches::set("TORC_PIPE_SPLIT", &s.to_string());
+    }
+    // TORC_PIPE_TUNED=1 on two machines: the worker runs each candidate of the settings both halves read (guided,
+    // pinning, the reply's threads) with this machine, and each value is kept with the worker it was measured with, for
+    // a server with TORC_PIPE_TUNED to send it (pipe.rs SETOP, tune.rs pair_value). Both start on this machine's
+    // current values. Without it the worker keeps its own values throughout, as before
+    let pair = m.piped() && model::switches::on("TORC_PIPE_TUNED");
+    let send = |v: [u32; 3]| {
+        if pair && !model::pipe::send_pair(v).unwrap_or_else(|e| fail(e)) {
+            fail("TORC_PIPE_TUNED: no worker to tune with")
+        }
+    };
+    let both = |guided: bool, pin: bool, threads: u32| send([guided as u32, pin as u32, threads]);
+    both(model::moe::guided(), model::pool::pinned(), model::pipe::NONE);
+    let tag = pair.then(|| model::pipe::worker_hw().map(|(mc, npu)| model::tune::worker_tag(mc, npu))).flatten();
+    if pair {
+        eprintln!(
+            "torc-tune: both machines tuned together (TORC_PIPE_TUNED), worker {}",
+            tag.clone().unwrap_or_default()
+        );
     }
     let rule = model::tune::block_rule();
     // The search climbs from the rule until it starts getting slower: the rule and its two neighbours (half and double)
     // first, then one more doubling (or halving) at a time while each step is faster than the one before. No fixed top:
     // a list that stops at 512 has models choosing 512, its top, when they read faster in bigger blocks. The ceiling is
     // the longest test prompt rounded up to a power of two (a larger block reads it the same way, so it cannot be
-    // ranked) and the context; TORC_TUNE_LENS with a longer prompt lets it climb higher. The floor is 32 (the NPU's
-    // smallest block).
+    // ranked), the context and the engine's largest block; TORC_TUNE_LENS with a longer prompt lets it climb higher.
+    // The floor is 32 (the NPU's smallest block).
     let longest = *lens.iter().max().unwrap();
-    let ceil = longest.next_power_of_two().min(ctx as usize);
+    let max_block = m.max_block();
+    let reads_guided = m.reads_guided();
+    let ceil = longest.next_power_of_two().min(ctx as usize).min(max_block);
     let ok = |b: usize| b >= 32 && b <= ceil;
     eprintln!(
         "torc-tune: layout {}, threads {threads}, climbing from the rule {rule} (blocks 32..={ceil}), texts {:?}, \
@@ -202,9 +404,9 @@ fn main() {
         for tid in &ids[..n] {
             let mut lsum = 0.0f64;
             for &l in ls {
-                m.clear_states();
+                m.clear();
                 let t = std::time::Instant::now();
-                m.prefill_blocks(&tid[..l], b, false, &mut |_, _| {}).unwrap_or_else(|e| fail(e));
+                m.read(&tid[..l], b).unwrap_or_else(|e| fail(e));
                 lsum += (l as f64 / t.elapsed().as_secs_f64()).ln();
                 let mut lg = vec![0.0f32; nv];
                 m.decode(tid[l], l as u32, &mut lg).unwrap_or_else(|e| fail(e));
@@ -217,8 +419,9 @@ fn main() {
     };
     // the CPU path gives the same bits whatever the block. With the NPU, a block's rows only go to it from 32 rows up,
     // so a different block size can move a prompt's short tail between the NPU and the CPU and change the last bits.
-    // There, each prompt must pick the same next token, and the largest logit difference is kept
-    let npu = model::switches::on("TORC_NPU");
+    // There, each prompt must pick the same next token, and the largest logit difference is kept. On two machines the
+    // worker's NPU counts too (its hello says whether it has one): its layers' bits move the same way
+    let npu = model::switches::on("TORC_NPU") || model::pipe::worker_hw().is_some_and(|(_, n)| n);
     let argmax = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap_or(0);
     // per block measured: its speeds, per-text speeds, bits identical to the rule's, same next tokens, largest
     // difference
@@ -317,7 +520,7 @@ fn main() {
     let speeds: Vec<Vec<f64>> = cands.iter().map(|b| seen[b].speeds.clone()).collect();
     let tspeeds: Vec<Vec<Vec<f64>>> = cands.iter().map(|b| seen[b].t.clone()).collect();
     let same: Vec<bool> = (0..cands.len()).map(|i| exact[i] || (npu && token[i])).collect();
-    if let Some(v) = saved {
+    if let (Some(v), Some(nl)) = (saved, nl) {
         model::pipe::restore_split(nl, v);
     }
     let ri = cands.iter().position(|&b| b == rule).unwrap();
@@ -365,10 +568,11 @@ fn main() {
     // Top-out race (a machine may want 4096): when the climb chose the ceiling, the standard prompts cannot rank
     // anything bigger, so race the ceiling against double it on one longer prompt (the first text, one block of the
     // bigger size and a third, not a multiple of either), and keep doubling while the bigger block wins by the margin
-    // with the same next token. Only machines that top out pay for the long prompt.
+    // with the same next token. Only machines that top out pay for the long prompt, and never past the engine's largest
+    // block.
     let mut value = cands[chosen];
     let mut race: Vec<serde_json::Value> = Vec::new();
-    while value >= ceil && cands[chosen] == ceil {
+    while value >= ceil && cands[chosen] == ceil && value * 2 <= max_block {
         let big = value * 2;
         let plen = big + big / 3 + 1;
         if plen + 1 >= ctx as usize || plen >= ids[0].len() {
@@ -415,39 +619,50 @@ fn main() {
         Err(e) => fail(format!("writing the result: {e}")),
     }
     // the MoE work split at the chosen block: even (the default) or guided, three passes in alternating order; guided
-    // is kept only when it is faster by more than the margin. The split changes no arithmetic, so the logits must match
+    // is kept only when it is faster by more than the margin. The split changes no arithmetic, so the logits must match.
+    // Not measured where the engine doesn't read it (Inkling), so nothing is kept that changes nothing
     let b = value;
-    eprintln!("  work split at block {b}: measuring even and guided, three passes ({})", at());
-    let mut gs = [Vec::new(), Vec::new()];
-    let mut g_same = true;
-    for pass in 0..3 {
-        let order = if pass % 2 == 0 { [0usize, 1] } else { [1, 0] };
-        for g in order {
-            model::moe::set_guided(g == 1);
-            let (_, tps, lg) = run(b, &lens, nt);
-            gs[g].push(tps);
-            if g == 1 && pass == 0 {
-                let (_, _, lg0) = {
-                    model::moe::set_guided(false);
-                    run(b, &lens, nt)
-                };
-                g_same = lg.iter().zip(&lg0).all(|(a, c)| a.to_bits() == c.to_bits()) || npu;
+    if reads_guided {
+        eprintln!("  work split at block {b}: measuring even and guided, three passes ({})", at());
+        let mut gs = [Vec::new(), Vec::new()];
+        let mut g_same = true;
+        for pass in 0..3 {
+            let order = if pass % 2 == 0 { [0usize, 1] } else { [1, 0] };
+            for g in order {
+                model::moe::set_guided(g == 1);
+                both(g == 1, model::pool::pinned(), model::pipe::NONE);
+                let (_, tps, lg) = run(b, &lens, nt);
+                gs[g].push(tps);
+                if g == 1 && pass == 0 {
+                    let (_, _, lg0) = {
+                        model::moe::set_guided(false);
+                        both(false, model::pool::pinned(), model::pipe::NONE);
+                        run(b, &lens, nt)
+                    };
+                    g_same = lg.iter().zip(&lg0).all(|(a, c)| a.to_bits() == c.to_bits()) || npu;
+                }
             }
         }
-    }
-    let (s0, s1) = (median(&gs[0]), median(&gs[1]));
-    let use_guided = g_same && s1 > s0 * (1.0 + margin);
-    eprintln!(
-        "  work split at block {b}: even {s0:.1}, guided {s1:.1} tokens/s{}  <- {}",
-        if g_same { "" } else { " (OUTPUT DIFFERS: not used)" },
-        if use_guided { "guided" } else { "even" }
-    );
-    let gentry = json!({"value": use_guided as u64, "even": gs[0], "guided": gs[1], "block": b, "threads": threads,
+        let (s0, s1) = (median(&gs[0]), median(&gs[1]));
+        let use_guided = g_same && s1 > s0 * (1.0 + margin);
+        eprintln!(
+            "  work split at block {b}: even {s0:.1}, guided {s1:.1} tokens/s{}  <- {}",
+            if g_same { "" } else { " (OUTPUT DIFFERS: not used)" },
+            if use_guided { "guided" } else { "even" }
+        );
+        let mut gentry = json!({"value": use_guided as u64, "even": gs[0], "guided": gs[1], "block": b, "threads": threads,
         "when": when});
-    if let Err(e) = model::tune::put("guided", gentry) {
-        fail(format!("writing the result: {e}"));
+        if let Some(t) = &tag {
+            gentry["worker"] = t.clone();
+        }
+        if let Err(e) = model::tune::put("guided", gentry) {
+            fail(format!("writing the result: {e}"));
+        }
+        model::moe::set_guided(use_guided);
+        both(use_guided, model::pool::pinned(), model::pipe::NONE);
+    } else {
+        eprintln!("  work split: not measured (this model's engine does not read it)");
     }
-    model::moe::set_guided(use_guided);
     // pinning (TORC_PIN): each thread held to one CPU, or left to the OS. Which is faster depends on the machine and on
     // what else runs on it, so both are measured, three passes in alternating order: the prompts read, then 64 tokens
     // written. The other setting replaces the platform's default only when reading and writing together are faster by
@@ -466,6 +681,7 @@ fn main() {
             let order = if pass % 2 == 0 { [0usize, 1] } else { [1, 0] };
             for k in order {
                 model::pool::set_pin(pins[k]);
+                both(model::moe::guided(), pins[k], model::pipe::NONE);
                 let (_, tps, lg) = run(b, &lens, nt);
                 rs[k].push(tps);
                 if pass == 0 && k == 0 {
@@ -481,8 +697,9 @@ fn main() {
             let order = if pass % 2 == 0 { [0usize, 1] } else { [1, 0] };
             for k in order {
                 model::pool::set_pin(pins[k]);
-                m.clear_states();
-                m.prefill_blocks(&tid[..l], b, false, &mut |_, _| {}).unwrap_or_else(|e| fail(e));
+                both(model::moe::guided(), pins[k], model::pipe::NONE);
+                m.clear();
+                m.read(&tid[..l], b).unwrap_or_else(|e| fail(e));
                 let mut lg = vec![0.0f32; nv];
                 let t = std::time::Instant::now();
                 for i in 0..64 {
@@ -497,6 +714,7 @@ fn main() {
         let switch = p_same && (gr * gw).sqrt() > 1.0 + margin && gr >= 1.0 - margin && gw >= 1.0 - margin;
         let pin = if switch { !pin0 } else { pin0 };
         model::pool::set_pin(pin);
+        both(model::moe::guided(), pin, model::pipe::NONE);
         let name = |p: bool| if p { "pinned" } else { "not pinned" };
         eprintln!(
             "  pinning: {} reads {r0:.1}, writes {w0:.1}; {} reads {r1:.1}, writes {w1:.1} tokens/s{}  <- {}",
@@ -505,8 +723,11 @@ fn main() {
             if p_same { "" } else { " (OUTPUT DIFFERS: not used)" },
             name(pin)
         );
-        let pentry = json!({"value": pin as u64, "default": pin0 as u64, "read": rs[0], "write": ws[0],
+        let mut pentry = json!({"value": pin as u64, "default": pin0 as u64, "read": rs[0], "write": ws[0],
             "other_read": rs[1], "other_write": ws[1], "block": b, "threads": threads, "when": when});
+        if let Some(t) = &tag {
+            pentry["worker"] = t.clone();
+        }
         if let Err(e) = model::tune::put("pin", pentry) {
             fail(format!("writing the result: {e}"));
         }
@@ -525,8 +746,9 @@ fn main() {
             let order = if pass % 2 == 0 { [0usize, 1] } else { [1, 0] };
             for k in order {
                 model::pool::force_decode_width(0);
-                m.clear_states();
-                m.prefill_blocks(&tid[..l], b, false, &mut |_, _| {}).unwrap_or_else(|e| fail(e));
+                both(model::moe::guided(), model::pool::pinned(), widths[k] as u32);
+                m.clear();
+                m.read(&tid[..l], b).unwrap_or_else(|e| fail(e));
                 model::pool::force_decode_width(widths[k]);
                 let mut lg = vec![0.0f32; nv];
                 let t = std::time::Instant::now();
@@ -540,6 +762,7 @@ fn main() {
             }
         }
         model::pool::force_decode_width(usize::MAX);
+        both(model::moe::guided(), model::pool::pinned(), model::pipe::NONE);
         let same = lgs[0].iter().zip(&lgs[1]).all(|(a, c)| a.to_bits() == c.to_bits());
         let (d0, d1) = (median(&ds[0]), median(&ds[1]));
         let narrow = same && d1 > d0 * (1.0 + margin);
@@ -549,8 +772,11 @@ fn main() {
             widths[0],
             if same { "" } else { " (OUTPUT DIFFERS: not used)" }
         );
-        let dentry = json!({"value": value as u64, "all": ds[0], "one_a_core": ds[1], "threads": threads,
+        let mut dentry = json!({"value": value as u64, "all": ds[0], "one_a_core": ds[1], "threads": threads,
             "cores": cores, "block": b, "when": when});
+        if let Some(t) = &tag {
+            dentry["worker"] = t.clone();
+        }
         if let Err(e) = model::tune::put("decode_threads", dentry) {
             fail(format!("writing the result: {e}"));
         }

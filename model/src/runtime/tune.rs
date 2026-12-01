@@ -67,6 +67,27 @@ pub fn get(name: &str) -> Option<u64> {
     T.get_or_init(read).get(layout())?.get(name)?.get("value")?.as_u64()
 }
 
+/// The value of `name` a two-machine tune chose for the pair's worker: only an entry that names the worker it was
+/// measured with (its "worker" object: machine, as tune::machine gives it, and NPU state) matching `machine` and
+/// `npu`, so a worker never runs a number measured with another machine. None otherwise.
+pub fn pair_value(name: &str, machine: u64, npu: bool) -> Option<u64> {
+    static T: OnceLock<Value> = OnceLock::new();
+    pair_value_in(T.get_or_init(read), &layout(), name, machine, npu)
+}
+
+/// pair_value over a tune file's contents `v`, for the layout `lay`.
+fn pair_value_in(v: &Value, lay: &str, name: &str, machine: u64, npu: bool) -> Option<u64> {
+    let e = v.get(lay)?.get(name)?;
+    let w = e.get("worker")?;
+    let same = w.get("machine")?.as_str()? == format!("{machine:016x}") && w.get("npu")?.as_bool()? == npu;
+    if same { e.get("value")?.as_u64() } else { None }
+}
+
+/// The "worker" object a two-machine tune keeps beside each value it measured on both halves (pair_value).
+pub fn worker_tag(machine: u64, npu: bool) -> Value {
+    json!({"machine": format!("{machine:016x}"), "npu": npu})
+}
+
 /// Stores `entry` (the value and its evidence) as `name`'s value for this layout, keeping the rest of the file.
 pub fn put(name: &str, entry: Value) -> std::io::Result<PathBuf> {
     put_in(&layout(), name, entry)
@@ -113,8 +134,8 @@ pub fn set_resident(on: bool) {
     RESIDENT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the loaded model reads its prompt block from the tune file (the Qwen family's Model::load says so). Gemma 4
-/// and gpt-oss keep a tune file too, for what the GPU tier learns, but read the block from TORC_BLOCK alone.
+/// Whether the loaded model reads its prompt block from the tune file: each engine's load says so (Model::load, and
+/// Inkling 2's, Gemma 4's and gpt-oss's).
 static READS_BLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Records that the loaded model reads its prompt block from the tune file (Model::load).
@@ -147,10 +168,22 @@ pub fn npu_hot_default() -> usize {
     npu_defaults().map_or(16, |d| d.1)
 }
 
-/// The prompt block by rule: 128 on the two-machine pipeline, with the NPU or not; with the NPU tier on one machine
-/// the model's own default (npu_defaults), else 256; and 512 on one machine's CPU.
+/// An engine's own block rule, when it has one (set_block_rule); 0: the qwen engine's (block_rule).
+static OWN_RULE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Records the loaded engine's own block rule (Inkling 2: 512 on one machine, 256 on two), for block() and torc-tune.
+pub fn set_block_rule(b: usize) {
+    OWN_RULE.store(b, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The prompt block by rule: the loaded engine's own when it set one (set_block_rule). Else the qwen engine's: 128 on
+/// the two-machine pipeline, with the NPU or not; with the NPU tier on one machine the model's own default
+/// (npu_defaults), else 256; and 512 on one machine's CPU.
 pub fn block_rule() -> usize {
-    if crate::switches::given("TORC_PIPE") {
+    let own = OWN_RULE.load(std::sync::atomic::Ordering::Relaxed);
+    if own > 0 {
+        own
+    } else if crate::switches::given("TORC_PIPE") {
         128
     } else if crate::switches::on("TORC_NPU") {
         npu_defaults().map_or(256, |d| d.0)
@@ -165,4 +198,30 @@ pub fn block() -> usize {
         .filter(|&b: &usize| b > 0)
         .or_else(|| get("block").map(|b| b as usize).filter(|&b| b > 0))
         .unwrap_or_else(block_rule)
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    /// A value reaches the worker only from an entry measured with that same worker and NPU state.
+    #[test]
+    fn only_the_worker_it_was_measured_with() {
+        let mc = 0x43eb_bfbc_f93c_a1d5u64;
+        let v = json!({
+            "two-npu": {
+                "guided": {"value": 1, "worker": worker_tag(mc, true)},
+                "pin": {"value": 0},
+            },
+            "one-npu": {"guided": {"value": 1, "worker": worker_tag(mc, true)}},
+        });
+        assert_eq!(pair_value_in(&v, "two-npu", "guided", mc, true), Some(1));
+        // another machine, or the same one with its NPU off
+        assert_eq!(pair_value_in(&v, "two-npu", "guided", mc + 1, true), None);
+        assert_eq!(pair_value_in(&v, "two-npu", "guided", mc, false), None);
+        // an entry from before (no worker named), a value never tuned, another layout
+        assert_eq!(pair_value_in(&v, "two-npu", "pin", mc, true), None);
+        assert_eq!(pair_value_in(&v, "two-npu", "decode_threads", mc, true), None);
+        assert_eq!(pair_value_in(&v, "two-cpu", "guided", mc, true), None);
+    }
 }

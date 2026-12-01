@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/Rendeverance/ToRc/actions/workflows/ci.yml/badge.svg)](https://github.com/Rendeverance/ToRc/actions/workflows/ci.yml) [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#licence) [![Release](https://img.shields.io/github/v/release/Rendeverance/ToRc)](https://github.com/Rendeverance/ToRc/releases/latest) [![Works with ToolFunnel](https://img.shields.io/badge/works%20with-ToolFunnel-8250df)](https://github.com/Rendeverance/toolfunnel)
 
-***Now supports Inkling 2 Mini (faster than llama.cpp)***
+***Now supports Qwen3.6-35B vision, Inkling 2 Mini and Ling-3.0-tiny***
 
 *By Rendeverance.*
 
@@ -52,7 +52,11 @@ system's WebKitGTK, which most desktops already have (if yours hasn't, on Ubuntu
 2. Open ToRc.
 3. Pick a model. A GGUF is converted once, in the app, to ToRc's format. GGUFs are on Hugging Face: search for the
    model's name with "GGUF". Most of the speeds here are Q4_0, so that's a good place to start.
-4. Press Auto-tune once: it measures your machine and keeps the fastest settings.
+4. Run Auto-tune (optional, but well worth it). A model runs straight away on good defaults, so if you only want to
+   see it working, skip this step and load it. Auto-tune measures your machine with that model and keeps the best your
+   machine can do without manual tweaking. It takes a while, from about ten minutes to most of an hour depending on the
+   model, so run it when you have the time. You only need to run it once per model on each machine, and again if you
+   turn the NPU on or off or add a second machine.
 5. Load it and talk.
 
 The folder holds everything the app keeps (settings, chats, primers, the MCP servers you add), so moving ToRc is
@@ -69,7 +73,7 @@ on your hardware.
 
 | Model | Architecture | Tool calls written in |
 |---|---|---|
-| Qwen3.6-35B-A3B | `qwen35moe` | Qwen3.5's format |
+| Qwen3.6-35B-A3B (reads pictures too, with its mmproj file) | `qwen35moe` | Qwen3.5's format |
 | Qwen3-30B-A3B | `qwen3moe` | Qwen3.5's format |
 | Qwen3.8 Flash Next (larger than RAM, two boxes) | `qwen4exp` | Qwen3.5's format |
 | Qwen3-Next 80B, Qwen3.5 122B | `qwen3next` | Qwen3.5's format |
@@ -81,6 +85,7 @@ on your hardware.
 | Gemma 4 26B-A4B | `gemma4` | its own template's format |
 | gpt-oss | `gpt-oss` | its own template's format |
 | Inkling 2 Mini (one box or two) | `inkling2_loop` | its own template's format |
+| Ling-3.0-tiny | `bailingmoe3` | its own template's format |
 
 Quant types: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, IQ4_XS, IQ3_S, Q3_K, Q4_K, Q5_K, Q6_K, MXFP4, and Q2_K, Q2_0,
 IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ1_M through portable kernels that run on any CPU (Q2_K and Q2_0 with vector code
@@ -304,7 +309,8 @@ now; with two, a chat that comes back is read again. It has no system-prompt mar
 - Several replies written at once. The server writes one at a time today, and other requests wait their turn.
 - File tools: the model writing files into the workspace folder, asking you before each write, built as ToolFunnel
   tools.
-- Vision: models that read images, and pictures in the desktop app's chats.
+- ~~Vision: models that read images, and pictures in the desktop app's chats.~~ Done: Qwen3.6-35B-A3B reads pictures
+  with its vision file, and the app attaches them to a chat.
 - Speech and audio: talking to a model and hearing it reply, and models that take audio in.
 
 ## Licence
