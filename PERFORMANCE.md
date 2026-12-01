@@ -16,10 +16,11 @@ configured to take a share of a long prompt's attention only. The two-machine ta
 since llama.cpp's RPC is not a directly comparable setup. Write speed will depend on how predictable the reply is:
 code, prose and so on will produce different speeds.
 
-## Qwen3.8 Flash Next on two boxes!!!
+## Qwen3.8 Flash Next on two boxes!!! (IQ4_NL)
 
 Read / write, tokens per second. A 107 GB model on two mini PCs with 64 GB of RAM between them: the experts that
-don't fit are read from the SSDs as they are needed.
+don't fit are read from the SSDs as they are needed. ggml-org's IQ4_NL file (Qwen3.8-Flash-Next-IQ4_NL), converted
+with `torc convert-gguf`; the GGUF has no MTP block, so drafting uses one from a Q8_0 file of its own (`TORC_MTP_FILE`).
 
 **Two Snapdragon X mini PCs (X1-26-100, 8 cores, 32 GB each) over USB4**
 
