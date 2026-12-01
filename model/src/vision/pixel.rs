@@ -380,8 +380,12 @@ impl<'a> Infl<'a> {
     }
 }
 
+/// The length bases of codes 257..285, straight from the deflate spec. The gap between two bases is the earlier
+/// code's extra-bit span, and that span doubles every time the extra bits do: the 3-bit codes run 35, 43, 51, 59
+/// and the 4-bit ones then start at 67, 83, 99, 115. Reading the table as if the old gap kept going (code 278 at 59
+/// instead of 83) shortens every long match, and the match after it then reads as reaching before the output.
 const LEN_BASE: [u32; 29] =
-    [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 39, 43, 47, 51, 59, 67, 75, 83, 91, 99, 107, 115];
+    [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const LEN_EXTRA: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
 const DIST_BASE: [u32; 30] = [
     1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
@@ -1643,6 +1647,28 @@ mod tests {
     const BAD_DEPTH4: &[u8] = include_bytes!("fixtures/png-bad-depth4.png");
     const BAD_ZLIB: &[u8] = include_bytes!("fixtures/png-bad-zlib.png");
 
+    /// 32 x 32 white, written by Pillow: the filtered rows repeat every 97 bytes, so the compressor covers them with
+    /// the longest match deflate has.
+    const LONG_RUN: &[u8] = include_bytes!("fixtures/png-long-run.png");
+
+    /// A zlib stream over runs of 80, 130, 200 and 250 identical bytes plus one 400 byte block written twice, made by
+    /// Python's zlib at level 9: deflate puts those matches on length codes 277, 280, 281, 283, 284 and 285, which no
+    /// png fixture in this directory ever reaches.
+    const LONG_MATCHES: &[u8] = include_bytes!("fixtures/deflate-long-matches.zlib");
+
+    /// The bytes LONG_MATCHES inflates to, rebuilt here so the fixture is checked against the spec of its content
+    /// rather than against a second copy of the same file.
+    fn long_match_payload() -> Vec<u8> {
+        let block: Vec<u8> = (0..400u32).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+        let mut out: Vec<u8> = Vec::new();
+        for (byte, run) in [(0x11u8, 3usize), (b'A', 80), (b'B', 130), (b'C', 200), (b'D', 250)] {
+            out.extend(std::iter::repeat_n(byte, run));
+        }
+        out.extend_from_slice(&block);
+        out.extend_from_slice(&block);
+        out
+    }
+
     fn check(bytes: &[u8], w: usize, h: usize, want: &[u8]) {
         let pm = decode(bytes).expect("fixture decodes");
         assert_eq!((pm.w, pm.h), (w, h));
@@ -1693,6 +1719,42 @@ mod tests {
         check(GRAY16, 2, 2, GRAY16_EXPECT);
         check(RGB16, 2, 2, RGB16_EXPECT);
         check(RGBA16, 2, 2, RGBA16_EXPECT);
+    }
+
+    /// Rows that repeat are covered by deflate's longest match: code 285, a whole 258 bytes, no extra bits. The length
+    /// table read that code as 115, which puts every symbol after it out of step, so a PNG of any real size failed with
+    /// "the deflate match reaches before the start of the output" while the 5 x 5 fixtures above — whose streams are
+    /// literals only — passed.
+    #[test]
+    fn a_png_of_repeating_rows_uses_the_whole_258_match() {
+        check(LONG_RUN, 32, 32, &vec![255u8; 32 * 32 * 3]);
+    }
+
+    /// Matches in the 70..258 byte range decode to their full length. The small png fixtures here are literals-only and
+    /// the row-repeat fixture above only asks codes 272, 273, 278 and 285, so codes 274 to 277 and 279 to 284 stay
+    /// untouched: with those bases one extra-bit span too small the fixture inflates short and this test fails.
+    #[test]
+    fn a_long_match_across_the_whole_length_table_decodes() {
+        let want = long_match_payload();
+        let got = inflate(LONG_MATCHES, want.len()).expect("the long-match fixture inflates");
+        assert_eq!(got.len(), want.len(), "the fixture inflated to a different length");
+        assert_eq!(&got[..], &want[..], "the fixture inflated to different bytes");
+    }
+
+    /// The same bug pinned without a stream: a code's base has to be the previous base plus the previous code's whole
+    /// extra-bit span, so the gap doubles whenever the extra bits do. Code 284 is the one place the spec breaks that,
+    /// because its 5 bits would reach 259 while a match stops at 258 and code 285 is exactly that length.
+    #[test]
+    fn the_length_and_distance_bases_cover_their_extra_bit_spans() {
+        for i in 0..27 {
+            assert_eq!(LEN_BASE[i] + (1 << LEN_EXTRA[i]), LEN_BASE[i + 1], "length code {}", 257 + i);
+        }
+        assert_eq!(LEN_BASE[27] + (1 << LEN_EXTRA[27]), 259, "length code 284 is capped by the 258 byte match");
+        assert_eq!(LEN_BASE[28], 258, "length code 285 is the whole match");
+        assert_eq!(LEN_EXTRA[28], 0, "length code 285 carries no extra bits");
+        for i in 0..29 {
+            assert_eq!(DIST_BASE[i] + (1 << DIST_EXTRA[i]), DIST_BASE[i + 1], "distance code {}", i);
+        }
     }
 
     #[test]
