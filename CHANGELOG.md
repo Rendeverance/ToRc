@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.10 (1 December 2026)
+
+Pictures and Ling 3.0 come to ToRc + substantive autotune improvements!!!
+(Thank you to RainerSC for two pull requests)
+
+- Pictures: Qwen3.6-35B-A3B now reads pictures with its vision file (the mmproj GGUF beside the model). Start the
+  server with `TORC_MMPROJ=<file>` and send JPEG or PNG pictures in a chat request the OpenAI way (`image_url`).
+  Paving the way for future vision models!!!
+- Pictures in the app: a Vision option is now available when a vision file sits next to the model.
+- Ling 3.0 (RainerSC): Ling-3.0-tiny (inclusionAI's Q4_K_M GGUF).
+- **Auto-tune now works with every model.** Inkling 2, Gemma 4 and gpt-oss could not be tuned before; now they can.
+  Each model still runs on known good /safe defaults without it. (Measured on the machines we have: Inkling writes
+  about 7% faster on a laptop, and on two Snapdragon X boxes reads about 14% faster on short prompts and 8% at 1k;
+  Gemma 4 writes about 10% faster and gpt-oss about 8%. PERFORMANCE.md will be updated later.)
+- Auto-tune may take from about ten minutes to most of an hour, depending on the model and system in question; the
+  README and the app now say so.
+- Inkling's GPU attention now reads the same int8 attention cache as the CPU, instead of keeping a 16-bit copy of its
+  own on the card.
+- PERFORMANCE.md now names the Flash Next file the two-box figures were measured with: ggml-org's IQ4_NL GGUF, and
+  has Ling-3.0-tiny figures.
+
 ## 0.1.9 (27 November 2026)
 
 Inkling 2 Mini comes to ToRc!!!
