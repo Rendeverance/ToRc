@@ -76,7 +76,7 @@ The RTX 4070 measured slower than the CPU alone for Inkling's attention on this 
 inclusionAI's Q4_K_M file, converted with `torc convert-gguf`. Replies are 128 tokens, and the figures up to 4k are
 the average of two warm requests (single requests from 8k; on the 13900K, two runs of each). Ling ends its reply early
 on the 16k text (after 38 tokens) and almost at once on the 32k text, so the 16k write figure is from 38 tokens and
-there is none at 32k. llama.cpp is b12631.
+there is none at 32k. On the 13900K, llama.cpp was measured to 8k only.
 
 **One Snapdragon X mini PC: X1-26-100 (8 Oryon cores), 32 GB, Hexagon NPU**
 

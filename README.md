@@ -73,7 +73,7 @@ on your hardware.
 
 | Model | Architecture | Tool calls written in |
 |---|---|---|
-| Qwen3.6-35B-A3B | `qwen35moe` | Qwen3.5's format |
+| Qwen3.6-35B-A3B (reads pictures too, with its mmproj file) | `qwen35moe` | Qwen3.5's format |
 | Qwen3-30B-A3B | `qwen3moe` | Qwen3.5's format |
 | Qwen3.8 Flash Next (larger than RAM, two boxes) | `qwen4exp` | Qwen3.5's format |
 | Qwen3-Next 80B, Qwen3.5 122B | `qwen3next` | Qwen3.5's format |
@@ -85,6 +85,7 @@ on your hardware.
 | Gemma 4 26B-A4B | `gemma4` | its own template's format |
 | gpt-oss | `gpt-oss` | its own template's format |
 | Inkling 2 Mini (one box or two) | `inkling2_loop` | its own template's format |
+| Ling-3.0-tiny | `bailingmoe3` | its own template's format |
 
 Quant types: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, IQ4_XS, IQ3_S, Q3_K, Q4_K, Q5_K, Q6_K, MXFP4, and Q2_K, Q2_0,
 IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ1_M through portable kernels that run on any CPU (Q2_K and Q2_0 with vector code
@@ -308,7 +309,7 @@ now; with two, a chat that comes back is read again. It has no system-prompt mar
 - Several replies written at once. The server writes one at a time today, and other requests wait their turn.
 - File tools: the model writing files into the workspace folder, asking you before each write, built as ToolFunnel
   tools.
-- Vision: models that read images, and pictures in the desktop app's chats.
+- Vision for more models: today Qwen3.6-35B-A3B reads pictures.
 - Speech and audio: talking to a model and hearing it reply, and models that take audio in.
 
 ## Licence
