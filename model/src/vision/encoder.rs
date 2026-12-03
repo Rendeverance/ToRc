@@ -561,7 +561,7 @@ const KB: usize = 4;
 /// out of cache instead of out of shared memory, which is worth better than half the pass. The run boundary is a fixed
 /// count and not a machine property, so the fold happens in the same place on every target.
 const KC: usize = 32;
-/// Components a value sweep keeps in registers at a time. Eight costs eight accumulators and one probability vector,
+/// Components a value sweep keeps in registers at a time. Six costs six accumulators and one probability vector,
 /// which both the x86-64 and the aarch64 vector units hold without spilling, and it is the largest tile that keeps
 /// the value rows and the probability rows read about equally often.
 const TC: usize = 6;
