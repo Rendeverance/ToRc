@@ -408,45 +408,383 @@ fn rope_row(row: &mut [f32], n: usize, d: usize, cs: &[f32], sn: &[f32]) {
     }
 }
 
-/// Attention over every patch, no window and no mask: scores, softmax, values. A head is a task and writes only its
-/// own columns, so the output does not depend on how the tasks are dealt out.
+/// Attention over every patch, no window and no mask: scores, softmax, values. A task takes one head and one block of
+/// queries and writes only the columns of its own rows, so the output does not depend on how the tasks are dealt out.
+///
+/// The block is what makes it fast, and the layout inside the block is what makes the block pay. Taken a head at a
+/// time, every key and value row is read once per query: at 4096 patches that is 2 GB of key rows per head, and a
+/// loop that walks a query's 72 components one at a time never gives the machine eight multiplies at once. `QB`
+/// queries are therefore taken together and laid out a component a row, one query per lane: a score becomes one
+/// broadcast key element times a contiguous run of `QB` query elements, with no horizontal reduction at the end.
+/// `KB` keys go through that run together, so their accumulators are independent and one loaded query element feeds
+/// `KB` multiplies. A block is always a whole `QB` wide, padded with zero queries, and the scores of a padded key
+/// are never read back.
+///
+/// Keys still ascend, every score is still the sum of its `d` products taken in that order, a row's softmax still
+/// runs over the whole row before any value is folded in, and the divisor is still multiplied into each probability
+/// where the plain loop multiplied it. The one thing that does move is the multiply and the add: on the fused kernels
+/// they are one instruction, and Rust will not contract `a += b * c` into one on its own, so the portable loop and
+/// the vector kernels are not bit-for-bit equal to each other. They are bit-for-bit equal to one another across the
+/// fused machines, which is the determinism that matters here: lanes never mix, and the kernels tile in fixed sizes
+/// whatever the CPU. `fused_attention` says which path a machine takes, and the embedding md5 checks pin it down.
 fn attention(qkv: &[f32], att: &mut [f32], n: usize, d: usize, n_head: usize, ntok: usize) {
     let scale = 1.0 / (d as f32).sqrt();
-    // SAFETY: a head writes the columns [o, o + d) of every row and no other task touches them
+    let nqb = ntok.div_ceil(QB);
+    let fused = fused_attention();
+    // SAFETY: a task writes the columns [o, o + d) of its own rows and no other task touches them
     let ap = SyncPtr::new(att);
-    pool::par_for(n_head, &|hd| {
-        let o = hd * d;
-        let mut sc = vec![0.0f32; ntok];
-        let mut acc = vec![0.0f32; d];
-        for t in 0..ntok {
-            let tq = &qkv[t * 3 * n + o..t * 3 * n + o + d];
-            let mut top = f32::MIN;
-            for s in 0..ntok {
-                let ks = &qkv[s * 3 * n + n + o..s * 3 * n + n + o + d];
-                let mut a = 0.0f32;
-                for i in 0..d {
-                    a += tq[i] * ks[i];
+    pool::par_for(n_head * nqb, &|job| {
+        let (hd, qb_i) = (job / nqb, job % nqb);
+        let (o, t0) = (hd * d, qb_i * QB);
+        let tn = QB.min(ntok - t0);
+        // the block's queries a component a row, so a key element multiplies a contiguous run of them
+        let mut qt = vec![0.0f32; d * QB];
+        for t in 0..tn {
+            let src = &qkv[(t0 + t) * 3 * n + o..(t0 + t) * 3 * n + o + d];
+            for i in 0..d {
+                qt[i * QB + t] = src[i];
+            }
+        }
+        // scores, a key a row of the block's queries; `top` keeps each query's maximum. The score buffer carries `KB`
+        // rows past the last key so a key block near the end needs no special case.
+        let mut sc = vec![0.0f32; (ntok + KB) * QB];
+        let mut top = vec![f32::MIN; QB];
+        let mut kb = vec![0.0f32; KB * d];
+        for s0 in (0..ntok).step_by(KB) {
+            let kn = KB.min(ntok - s0);
+            for k in kn..KB {
+                // a key the block does not have contributes nothing, and saying so keeps the branch out of the loop
+                kb[k * d..k * d + d].fill(0.0);
+            }
+            for k in 0..kn {
+                let a = s0 * 3 * n + k * 3 * n + n + o;
+                kb[k * d..k * d + d].copy_from_slice(&qkv[a..a + d]);
+            }
+            let rows = &mut sc[s0 * QB..(s0 + KB) * QB];
+            if fused {
+                unsafe { score_tile(&qt, &kb, rows, d, scale) };
+                for k in 0..kn {
+                    let row = &rows[k * QB..k * QB + QB];
+                    for t in 0..QB {
+                        top[t] = top[t].max(row[t]);
+                    }
                 }
-                sc[s] = a * scale;
-                top = top.max(sc[s]);
-            }
-            let mut sum = 0.0f32;
-            for s in 0..ntok {
-                sc[s] = (sc[s] - top).exp();
-                sum += sc[s];
-            }
-            let inv = 1.0 / sum;
-            acc.fill(0.0);
-            for s in 0..ntok {
-                let p = sc[s] * inv;
-                let vs = &qkv[s * 3 * n + 2 * n + o..s * 3 * n + 2 * n + o + d];
+            } else {
                 for i in 0..d {
-                    acc[i] += p * vs[i];
+                    let qs = &qt[i * QB..i * QB + QB];
+                    for k in 0..KB {
+                        let kv = kb[k * d + i];
+                        for t in 0..QB {
+                            rows[k * QB + t] += qs[t] * kv;
+                        }
+                    }
+                }
+                for k in 0..kn {
+                    let row = &mut rows[k * QB..k * QB + QB];
+                    for t in 0..QB {
+                        row[t] *= scale;
+                        top[t] = top[t].max(row[t]);
+                    }
                 }
             }
-            unsafe { ap.slice(t * n + o, d) }.copy_from_slice(&acc);
+        }
+        // the row's exponentials, in place
+        let mut inv = vec![0.0f32; QB];
+        {
+            let mut sum = vec![0.0f32; QB];
+            for s in 0..ntok {
+                let row = &mut sc[s * QB..(s + 1) * QB];
+                for t in 0..QB {
+                    row[t] = (row[t] - top[t]).exp();
+                    sum[t] += row[t];
+                }
+            }
+            for t in 0..QB {
+                inv[t] = 1.0 / sum[t];
+            }
+        }
+        let mut acc = vec![0.0f32; d * QB];
+        if fused {
+            // the divisor folded in where the plain loop multiplied by it, then one pass per component tile over the
+            // keys, with the tile's accumulators in registers for the whole sweep
+            for s in 0..ntok {
+                let row = &mut sc[s * QB..(s + 1) * QB];
+                for t in 0..QB {
+                    row[t] *= inv[t];
+                }
+            }
+            unsafe { value_tile(qkv, &sc, &mut acc, o, n, d, ntok) };
+        } else {
+            let mut vb = vec![0.0f32; KB * d];
+            for s0 in (0..ntok).step_by(KB) {
+                let kn = KB.min(ntok - s0);
+                for k in 0..kn {
+                    let row = &mut sc[(s0 + k) * QB..(s0 + k) * QB + QB];
+                    for t in 0..QB {
+                        row[t] *= inv[t];
+                    }
+                    let a = s0 * 3 * n + k * 3 * n + 2 * n + o;
+                    vb[k * d..k * d + d].copy_from_slice(&qkv[a..a + d]);
+                }
+                for k in kn..KB {
+                    vb[k * d..k * d + d].fill(0.0);
+                }
+                for i in 0..d {
+                    let arow = &mut acc[i * QB..i * QB + QB];
+                    for k in 0..KB {
+                        let p = &sc[(s0 + k) * QB..(s0 + k) * QB + QB];
+                        let v = vb[k * d + i];
+                        for t in 0..QB {
+                            arow[t] += p[t] * v;
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = vec![0.0f32; d];
+        for t in 0..tn {
+            for i in 0..d {
+                out[i] = acc[i * QB + t];
+            }
+            unsafe { ap.slice((t0 + t) * n + o, d) }.copy_from_slice(&out);
         }
     });
+}
+
+/// A block is always this many queries wide, and keys are taken this many at a time. Both are the tile the kernels
+/// are written against, so they are fixed rather than tuned per picture: the padding a small picture pays is one
+/// block, and the register plan only works if the size is a standing one.
+const QB: usize = 128;
+const KB: usize = 4;
+/// Keys a value sweep walks before folding its registers into the accumulator array. A run of `KC` probability rows is
+/// `KC * QB * 4` bytes, which at 32 is the core's own level one: every tile of components and lanes walks the same run
+/// out of cache instead of out of shared memory, which is worth better than half the pass. The run boundary is a fixed
+/// count and not a machine property, so the fold happens in the same place on every target.
+const KC: usize = 32;
+/// Components a value sweep keeps in registers at a time. Eight costs eight accumulators and one probability vector,
+/// which both the x86-64 and the aarch64 vector units hold without spilling, and it is the largest tile that keeps
+/// the value rows and the probability rows read about equally often.
+const TC: usize = 6;
+
+/// Whether this machine runs the fused kernels: they need the vector unit and its fused multiply-add. Both the ARM
+/// and x86-64 targets this engine ships on have had it since well before the oldest box in use, and a machine without
+/// it takes the portable loop above.
+fn fused_attention() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma");
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("asimd");
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    return false;
+}
+
+/// `KB` rows of `QB` scores: each is the dot of one key with every query of the block. One row of the block's queries
+/// is loaded once and multiplied into `KB` accumulators that stay in registers for the whole dot product, and the
+/// scale goes on at the end, where the plain loop put it.
+///
+/// # Safety
+/// `qt` is `d * QB` elements, `kb` is `KB * d`, `rows` is `KB * QB`.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_op_in_unsafe_fn)] // whole-kernel body is one unsafe contract; calls read bare
+#[target_feature(enable = "avx,fma")]
+unsafe fn score_tile(qt: &[f32], kb: &[f32], rows: &mut [f32], d: usize, scale: f32) {
+    use std::arch::x86_64::*;
+    let (qp, kp, rp) = (qt.as_ptr(), kb.as_ptr(), rows.as_mut_ptr());
+    let vs = _mm256_set1_ps(scale);
+    for t0 in (0..QB).step_by(16) {
+        // `KB` keys by two lane vectors: the broadcast key element is read once for sixteen lanes, and eight
+        // accumulators stay in the register file
+        let mut a = [[_mm256_setzero_ps(); 2]; KB];
+        for i in 0..d {
+            for u in 0..2 {
+                let q = _mm256_loadu_ps(qp.add(i * QB + t0 + u * 8));
+                for k in 0..KB {
+                    a[k][u] = _mm256_fmadd_ps(q, _mm256_set1_ps(*kp.add(k * d + i)), a[k][u]);
+                }
+            }
+        }
+        for k in 0..KB {
+            _mm256_storeu_ps(rp.add(k * QB + t0), _mm256_mul_ps(a[k][0], vs));
+            _mm256_storeu_ps(rp.add(k * QB + t0 + 8), _mm256_mul_ps(a[k][1], vs));
+        }
+    }
+}
+
+/// The same tile on aarch64, four lanes at a time. The accumulators are independent of each other and the lanes never
+/// mix, which is why this and the x86-64 kernel land on the same bits.
+///
+/// # Safety
+/// `qt` is `d * QB` elements, `kb` is `KB * d`, `rows` is `KB * QB`.
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_op_in_unsafe_fn)] // whole-kernel body is one unsafe contract; calls read bare
+#[target_feature(enable = "neon")] // neon carries the fused multiply-add this target needs
+unsafe fn score_tile(qt: &[f32], kb: &[f32], rows: &mut [f32], d: usize, scale: f32) {
+    use std::arch::aarch64::*;
+    let (qp, kp, rp) = (qt.as_ptr(), kb.as_ptr(), rows.as_mut_ptr());
+    let vs = vdupq_n_f32(scale);
+    for t0 in (0..QB).step_by(16) {
+        let mut a = [[vdupq_n_f32(0.0); 4]; KB];
+        for i in 0..d {
+            for u in 0..4 {
+                let q = vld1q_f32(qp.add(i * QB + t0 + u * 4));
+                for k in 0..KB {
+                    a[k][u] = vfmaq_f32(a[k][u], q, vdupq_n_f32(*kp.add(k * d + i)));
+                }
+            }
+        }
+        for k in 0..KB {
+            for u in 0..4 {
+                vst1q_f32(rp.add(k * QB + t0 + u * 4), vmulq_f32(a[k][u], vs));
+            }
+        }
+    }
+}
+
+/// The value pass for one block of queries: `acc[i * QB + t]` is the sum over the keys of the key's `i`-th component
+/// times that key's probability for query `t`. `TC` components are swept together, holding their accumulators in
+/// registers while the keys stream past, so a probability row is read once per tile instead of once per component and
+/// the accumulators stop being a memory channel. `sc` already carries the softmax divisor.
+///
+/// The tile is six components over sixteen lanes, which is what the machine measures best: the accumulators stay
+/// inside the register file, and each key costs one probability load per lane vector and one broadcast per component,
+/// so neither the load ports nor the shuffle unit sits alone in the critical path. `TC` and the lane run only ever
+/// group outputs that are independent of each other, so they may be tuned per instruction set without moving a bit:
+/// the key order, which is what a sum depends on, is the same everywhere.
+///
+/// # Safety
+/// `sc` has `(ntok + KB) * QB` elements, `acc` is `d * QB`, and `qkv` has rows of `3 * n` with the values at
+/// `2 * n + o..2 * n + o + d` for every row below `ntok`.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_op_in_unsafe_fn)] // whole-kernel body is one unsafe contract; calls read bare
+#[target_feature(enable = "avx,fma")]
+unsafe fn value_tile(qkv: &[f32], sc: &[f32], acc: &mut [f32], o: usize, n: usize, d: usize, ntok: usize) {
+    use std::arch::x86_64::*;
+    let (vp0, sp, ap) = (qkv.as_ptr(), sc.as_ptr(), acc.as_mut_ptr());
+    for s0 in (0..ntok).step_by(KC) {
+        let kn = KC.min(ntok - s0);
+        for t0 in (0..QB).step_by(16) {
+            let mut i0 = 0;
+            while i0 + TC <= d {
+                let mut a = [[_mm256_setzero_ps(); 2]; TC];
+                for s in 0..kn {
+                    let ps = sp.add((s0 + s) * QB + t0);
+                    let vp = vp0.add((s0 + s) * 3 * n + 2 * n + o + i0);
+                    for j in 0..TC {
+                        let b = _mm256_set1_ps(*vp.add(j));
+                        a[j][0] = _mm256_fmadd_ps(_mm256_loadu_ps(ps), b, a[j][0]);
+                        a[j][1] = _mm256_fmadd_ps(_mm256_loadu_ps(ps.add(8)), b, a[j][1]);
+                    }
+                }
+                for j in 0..TC {
+                    let p0 = ap.add((i0 + j) * QB + t0);
+                    let p1 = ap.add((i0 + j) * QB + t0 + 8);
+                    _mm256_storeu_ps(p0, _mm256_add_ps(_mm256_loadu_ps(p0), a[j][0]));
+                    _mm256_storeu_ps(p1, _mm256_add_ps(_mm256_loadu_ps(p1), a[j][1]));
+                }
+                i0 += TC;
+            }
+            // the components a tower whose width is not a multiple of `TC` has left over, one at a time
+            while i0 < d {
+                let mut a0 = _mm256_setzero_ps();
+                let mut a1 = _mm256_setzero_ps();
+                for s in 0..kn {
+                    let ps = sp.add((s0 + s) * QB + t0);
+                    let b = _mm256_set1_ps(*vp0.add((s0 + s) * 3 * n + 2 * n + o + i0));
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(ps), b, a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(ps.add(8)), b, a1);
+                }
+                let p0 = ap.add(i0 * QB + t0);
+                let p1 = ap.add(i0 * QB + t0 + 8);
+                _mm256_storeu_ps(p0, _mm256_add_ps(_mm256_loadu_ps(p0), a0));
+                _mm256_storeu_ps(p1, _mm256_add_ps(_mm256_loadu_ps(p1), a1));
+                i0 += 1;
+            }
+        }
+    }
+}
+
+/// The same sweep on aarch64, four lanes a vector, so sixteen lanes are four vectors and the tile keeps twelve of them
+/// live — the most that leaves registers for the loads and the broadcasts.
+///
+/// # Safety
+/// As for the x86-64 kernel: `sc` is `(ntok + KB) * QB`, `acc` is `d * QB`, `qkv` has `3 * n` a row.
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_op_in_unsafe_fn)] // whole-kernel body is one unsafe contract; calls read bare
+#[target_feature(enable = "neon")] // neon carries the fused multiply-add this target needs
+unsafe fn value_tile(qkv: &[f32], sc: &[f32], acc: &mut [f32], o: usize, n: usize, d: usize, ntok: usize) {
+    use std::arch::aarch64::*;
+    let (vp0, sp, ap) = (qkv.as_ptr(), sc.as_ptr(), acc.as_mut_ptr());
+    for s0 in (0..ntok).step_by(KC) {
+        let kn = KC.min(ntok - s0);
+        for t0 in (0..QB).step_by(16) {
+            let mut i0 = 0;
+            while i0 + TC <= d {
+                let mut a = [[vdupq_n_f32(0.0); 4]; TC];
+                for s in 0..kn {
+                    let ps = sp.add((s0 + s) * QB + t0);
+                    let vp = vp0.add((s0 + s) * 3 * n + 2 * n + o + i0);
+                    for j in 0..TC {
+                        let b = vdupq_n_f32(*vp.add(j));
+                        for u in 0..4 {
+                            a[j][u] = vfmaq_f32(a[j][u], vld1q_f32(ps.add(u * 4)), b);
+                        }
+                    }
+                }
+                for j in 0..TC {
+                    for u in 0..4 {
+                        let p = ap.add((i0 + j) * QB + t0 + u * 4);
+                        vst1q_f32(p, vaddq_f32(vld1q_f32(p), a[j][u]));
+                    }
+                }
+                i0 += TC;
+            }
+            while i0 < d {
+                let mut a = [vdupq_n_f32(0.0); 4];
+                for s in 0..kn {
+                    let ps = sp.add((s0 + s) * QB + t0);
+                    let b = vdupq_n_f32(*vp0.add((s0 + s) * 3 * n + 2 * n + o + i0));
+                    for u in 0..4 {
+                        a[u] = vfmaq_f32(a[u], vld1q_f32(ps.add(u * 4)), b);
+                    }
+                }
+                for u in 0..4 {
+                    let p = ap.add(i0 * QB + t0 + u * 4);
+                    vst1q_f32(p, vaddq_f32(vld1q_f32(p), a[u]));
+                }
+                i0 += 1;
+            }
+        }
+    }
+}
+
+/// The same two tiles on a target with no fused vector unit to write them against: `fused_attention` is false there,
+/// so the block loop in `attention` is what runs and these only keep the crate building. They take the products in the
+/// same order the kernels do, fused where the target has it.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+unsafe fn score_tile(qt: &[f32], kb: &[f32], rows: &mut [f32], d: usize, scale: f32) {
+    for k in 0..KB {
+        for t in 0..QB {
+            let mut s = 0.0f32;
+            for i in 0..d {
+                s = qt[i * QB + t].mul_add(kb[k * d + i], s);
+            }
+            rows[k * QB + t] = s * scale;
+        }
+    }
+}
+
+/// The value pass on the same target.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+unsafe fn value_tile(qkv: &[f32], sc: &[f32], acc: &mut [f32], o: usize, n: usize, d: usize, ntok: usize) {
+    for i in 0..d {
+        for t in 0..QB {
+            let mut s = 0.0f32;
+            for k in 0..ntok {
+                s = qkv[k * 3 * n + 2 * n + o + i].mul_add(sc[k * QB + t], s);
+            }
+            acc[i * QB + t] = s;
+        }
+    }
 }
 
 /// ggml's gelu: the tanh approximation, which is what FFN_GELU is and what the reference of this tower runs.
