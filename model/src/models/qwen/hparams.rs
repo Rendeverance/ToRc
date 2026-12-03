@@ -35,6 +35,10 @@ pub struct Hparams {
     /// reads. qwen35moe stores {11, 11, 10, 0}: pairs 0..11 take the first plane, 11..22 the second, 22..32 the third,
     /// and the fourth plane drives nothing. A text token's four planes are equal, so the angles are the plain ones.
     pub rope_sections: [u32; 4],
+    /// how many of the first layers take a deepstack plane from the vision tower (Qwen3 VL: 3, every other model: 0).
+    /// The tower's own file says which of its blocks the planes come from; the two counts have to agree, and
+    /// `qwen/serve.rs` refuses a pairing that does not.
+    pub n_deepstack: usize,
     pub full_attention_interval: u32,
     pub n_expert: u32,
     pub n_used: u32,
@@ -107,7 +111,10 @@ impl Hparams {
         // sigmoid MoE like deepseek2's. llama.cpp's bailingmoe3 graph is the reference; where its GGUF carries
         // expert_group_count and expert_group_used_count, its routing keeps only the best groups (moe.rs)
         let ling = arch == "bailingmoe3";
-        let plain = arch == "qwen3moe" || ernie || ds || lfm2 || arch == "dflash";
+        // qwen3vl (Qwen3 VL): the text half of the vision model, a dense Qwen3 — attention on every layer, no
+        // DeltaNet, and no MTP block. Its picture arrives through the vision tower (vision/), which writes rows into
+        // the token embeddings the forward pass reads, so nothing here differs from qwen3moe's attention layout.
+        let plain = arch == "qwen3moe" || arch == "qwen3vl" || ernie || ds || lfm2 || arch == "dflash";
         let hc_arch = arch == "qwen4exp";
         let need = |k: &str| m.arch_u32(k).ok_or_else(|| format::Error(format!("missing {arch}.{k}")));
         let needf = |k: &str| m.arch_f32(k).ok_or_else(|| format::Error(format!("missing {arch}.{k}")));
@@ -276,6 +283,7 @@ impl Hparams {
             eps: needf("attention.layer_norm_rms_epsilon")?,
             rope_base: needf("rope.freq_base")?,
             rope_sections,
+            n_deepstack: m.arch_u32("n_deepstack_layers").unwrap_or(0) as usize,
             full_attention_interval,
             n_expert: g.n_expert,
             n_used: g.n_used,

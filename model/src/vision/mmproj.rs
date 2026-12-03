@@ -5,9 +5,11 @@
 //! language model's hidden size. This file reads that second GGUF with ToRc's own reader.
 //!
 //! The tower's matrices are kept as Q8_0 rows, which is what `moe::Mat` multiplies: the file's fp16 weights are
-//! requantised once at load. Their column counts (1152, 4304) are not whole 256-blocks, and this engine quantises a
-//! vector in whole 256-blocks everywhere, so every matrix is padded up to one, with zeros on both sides of the
-//! product. The padding adds nothing to any sum and buys the vector kernels unchanged.
+//! requantised once at load, and a file that stores them as Q8_0 itself (`mmproj-…-Q8_0.gguf`) comes through those
+//! same 32-weight blocks, so neither file shape is worse than the step the engine takes by itself. Their column counts
+//! (1152, 4304) are not whole 256-blocks, and this engine quantises a vector in whole 256-blocks everywhere, so every
+//! matrix is padded up to one, with zeros on both sides of the product. The padding adds nothing to any sum and buys
+//! the vector kernels unchanged.
 
 use format::gguf::Gguf;
 use format::meta::{Meta, Value};
@@ -19,6 +21,9 @@ use crate::moe::Mat;
 /// The weights a vision projector file holds in practice.
 const F32: u32 = 0;
 const F16: u32 = 1;
+/// ggml's Q8_0: 34 bytes per 32 weights. The tower's own matrices are Q8_0 rows, so a file that already stores them
+/// that way is read without a loss the engine would not take itself.
+const Q8_0: u32 = 8;
 
 /// A matrix of the tower as it is multiplied: Q8_0 rows of `cols` weights, `cols` already padded to a whole number
 /// of 256-blocks.
@@ -108,9 +113,16 @@ pub struct Vhparams {
     /// the file's own pixel bounds; 0 when it states none
     pub min_px: usize,
     pub max_px: usize,
+    /// the most language-model tokens one picture may cost. 0 means the engine's own ceiling (`MAX_TOKENS` in
+    /// `encoder.rs`); `TORC_VIT_MAX_TOKENS` sets it, for a server whose context can afford a bigger upload than the
+    /// default allows (an OCR page, a wide screenshot).
+    pub max_tokens: usize,
     /// the gelu of the merger and the feed-forward: the tanh approximation (what ggml's FFN_GELU is, and what the
     /// reference implementations of these models run) or the exact one
     pub gelu_erf: bool,
+    /// the tower blocks whose output also feeds a projector of its own (Qwen3 VL: 8, 16 and 24), in block order.
+    /// Empty for a tower without them, which is every projector file before Qwen3 VL.
+    pub deepstack: Vec<usize>,
 }
 
 /// The whole vision tower, in the form the engine multiplies.
@@ -128,6 +140,23 @@ pub struct Tower {
     pub mm0_b: Vec<f32>,
     pub mm1: Lin,
     pub mm1_b: Vec<f32>,
+    /// the deepstack projectors, in block order: empty for a tower whose file names none
+    pub deep: Vec<Deepstack>,
+}
+
+/// One deepstack projector: a LayerNorm over a merged cell's four patches, then up/GELU/down to the language model's
+/// width — the same shape as the merger, run on the output of three of the tower's blocks instead of on its last one.
+/// The language model adds the rows of each one to the hidden states of one of its first layers, which is what makes
+/// a Qwen3 VL picture the features of three depths rather than one.
+pub struct Deepstack {
+    /// the tower block whose output this reads
+    pub blk: usize,
+    pub ln_w: Vec<f32>,
+    pub ln_b: Vec<f32>,
+    pub fc1: Lin,
+    pub fc1_b: Vec<f32>,
+    pub fc2: Lin,
+    pub fc2_b: Vec<f32>,
 }
 
 /// What a file says about itself, read without touching its weights.
@@ -161,8 +190,10 @@ pub fn info(path: &str) -> Result<Info, String> {
     let std = arr3(&m, "clip.vision.image_std", path)?;
     let n_embd = need("clip.vision.embedding_length")? as usize;
     let n_head = need("clip.vision.attention.head_count")? as usize;
+    let n_layer = need("clip.vision.block_count")? as usize;
+    let deepstack = deepstack_blocks(&m, n_layer, path)?;
     let hp = Vhparams {
-        n_layer: need("clip.vision.block_count")? as usize,
+        n_layer,
         n_embd,
         n_head,
         n_ff: need("clip.vision.feed_forward_length")? as usize,
@@ -178,7 +209,9 @@ pub fn info(path: &str) -> Result<Info, String> {
         pos_side: m.u32("clip.vision.position_embedding_size").unwrap_or(0) as usize,
         min_px: m.u32("clip.vision.image_min_pixels").unwrap_or(0) as usize,
         max_px: m.u32("clip.vision.image_max_pixels").unwrap_or(0) as usize,
+        max_tokens: crate::switches::num::<usize>("TORC_VIT_MAX_TOKENS").unwrap_or(0),
         gelu_erf: crate::switches::is("TORC_VIT_GELU", "erf"),
+        deepstack,
     };
     if !n_embd.is_multiple_of(n_head) || hp.patch == 0 || hp.merge == 0 || hp.n_layer == 0 {
         return Err(format!("{path}: impossible sizes ({n_embd} features, {n_head} heads)"));
@@ -204,6 +237,28 @@ fn arr3(m: &Meta, key: &str, path: &str) -> Result<[f32; 3], String> {
             Value::Int(i) => *i as f32,
             _ => return Err(format!("{path}: {key} holds something that is not a number")),
         };
+    }
+    Ok(out)
+}
+
+/// The tower blocks that also feed a projector of their own, from `clip.vision.is_deepstack_layers`: one bool per
+/// block, in block order. A file without the key has none. One that disagrees with its own block count is not
+/// guessable, so it is refused here rather than at the first weight read.
+fn deepstack_blocks(m: &Meta, n_layer: usize, path: &str) -> Result<Vec<usize>, String> {
+    let Some(Value::Array(_, xs)) = m.get("clip.vision.is_deepstack_layers") else { return Ok(Vec::new()) };
+    if xs.len() != n_layer {
+        return Err(format!(
+            "{path}: clip.vision.is_deepstack_layers holds {} entries for a tower of {n_layer} blocks",
+            xs.len()
+        ));
+    }
+    let mut out = Vec::new();
+    for (i, x) in xs.iter().enumerate() {
+        match x {
+            Value::Bool(true) => out.push(i),
+            Value::Bool(false) => {}
+            _ => return Err(format!("{path}: clip.vision.is_deepstack_layers entry {i} is not a bool")),
+        }
     }
     Ok(out)
 }
@@ -235,17 +290,28 @@ impl Mmproj {
         // ggml names a matrix by its columns first, so the loader's shapes below are (cols, rows)
         let rd = |name: &str, want: &[u64]| -> Result<Vec<f32>, String> {
             let t = g.tensor(name).ok_or_else(|| format!("{path}: tensor {name} is missing"))?;
-            if t.ty != F32 && t.ty != F16 {
-                return Err(format!("{path}: tensor {name} is ggml type {}, and this reads fp16 and fp32 only", t.ty));
+            if t.ty != F32 && t.ty != F16 && t.ty != Q8_0 {
+                return Err(format!(
+                    "{path}: tensor {name} is ggml type {}, and this reads fp16, fp32 and Q8_0 only",
+                    t.ty
+                ));
             }
             let dims = &t.dims[..t.n_dims as usize];
             if dims != want {
                 return Err(format!("{path}: tensor {name} has shape {dims:?}, expected {want:?}"));
             }
+            let n = want.iter().product::<u64>() as usize;
+            // a block format has no place for a count that is not a whole number of blocks, and the dequantiser
+            // refuses such a tensor rather than reading a partial block
+            if t.ty == Q8_0 && !n.is_multiple_of(32) {
+                return Err(format!(
+                    "{path}: tensor {name} holds {n} weights, which is not a whole number of Q8_0 blocks"
+                ));
+            }
             let part = &maps[usize::from(t.file)];
             let (a, b) = (t.offset as usize, t.offset as usize + t.bytes as usize);
             let bytes = part.get(a..b).ok_or_else(|| format!("{path}: tensor {name} runs past its file"))?;
-            let mut v = vec![0.0f32; want.iter().product::<u64>() as usize];
+            let mut v = vec![0.0f32; n];
             kops::dequantize(t.ty, bytes, &mut v);
             Ok(v)
         };
@@ -293,7 +359,26 @@ impl Mmproj {
         let mm0_b = rd("mm.0.bias", &[m4])?;
         let mm1 = lin("mm.2.weight", [m4, hp.proj as u64])?;
         let mm1_b = rd("mm.2.bias", &[hp.proj as u64])?;
-        Ok(Mmproj { info: inf, tower: Tower { hp, conv, conv_b, pos, blk, post_w, post_b, mm0, mm0_b, mm1, mm1_b } })
+        // the deepstack projectors, one per block the file's flags name. Their tensors are the merger's shapes
+        // (`fc1` is 4·n_embd by 4·n_embd, `fc2` reaches the language model's width), and a file whose flags promise
+        // them without the weights fails on the first missing one, naming it.
+        let mut deep = Vec::with_capacity(hp.deepstack.len());
+        for &l in &hp.deepstack {
+            let p = format!("v.deepstack.{l}");
+            deep.push(Deepstack {
+                blk: l,
+                ln_w: rd(&format!("{p}.norm.weight"), &[m4])?,
+                ln_b: rd(&format!("{p}.norm.bias"), &[m4])?,
+                fc1: lin(&format!("{p}.fc1.weight"), [m4, m4])?,
+                fc1_b: rd(&format!("{p}.fc1.bias"), &[m4])?,
+                fc2: lin(&format!("{p}.fc2.weight"), [m4, hp.proj as u64])?,
+                fc2_b: rd(&format!("{p}.fc2.bias"), &[hp.proj as u64])?,
+            });
+        }
+        Ok(Mmproj {
+            info: inf,
+            tower: Tower { hp, conv, conv_b, pos, blk, post_w, post_b, mm0, mm0_b, mm1, mm1_b, deep },
+        })
     }
 }
 

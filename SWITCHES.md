@@ -147,6 +147,8 @@ The switches are read once, when the program starts, so changing one means start
 |---|---|---|
 | `TORC_MMPROJ` | setting | the vision projector (`mmproj-*.gguf`) a `torc-server` loads beside its model: requests may then carry pictures, as an OpenAI `image_url` part holding a `data:` URL. Without it a request with a picture is answered with 400, and a text-only request is served exactly as before |
 | `TORC_VIT_GELU` | development | the picture tower's gelu: `tanh` (what the reference graph runs) by default, `erf` to compare against the exact curve |
+| `TORC_VIT_MAX_TOKENS` | setting | the most prompt tokens one picture may cost (1024 by default): the ceiling that shrinks a large upload before the tower sees it. Raise it on a server whose context can hold a document page or a wide screenshot at full size |
+| `TORC_VIT_DEEPSTACK` | development | `0`: the tower's deepstack planes are left out of the language model's layers, so the same picture is answered from the merger's rows alone (Qwen3-VL: projectors at tower blocks 8/16/24, added after language layers 0/1/2) |
 
 ## Diagnostics
 

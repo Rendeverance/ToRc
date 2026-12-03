@@ -209,6 +209,7 @@ fn experts_of(g: &Gguf, l: u32, n_used: u32) -> Result<Option<LayerExperts>> {
 /// dense layers of ernie4_5-moe), the converter gathers its ffn_gate, ffn_up and ffn_down into a one-expert record.
 fn dense_as_expert(arch: &str) -> bool {
     arch == "qwen35"
+        || arch == "qwen3vl"
         || arch == "ernie4_5-moe"
         || arch == "deepseek2"
         || arch == "lfm2moe"

@@ -997,7 +997,7 @@ impl Engine {
     fn apply_images(&mut self, ids: &mut Vec<u32>) -> format::Result<()> {
         // every prompt starts from no picture at all: the rows and planes of the last request's picture must not still
         // be there for a text-only one, whose positions would otherwise pick them up again
-        self.m.set_vision(Vec::new(), Vec::new()).map_err(|e| bad_request(e.0))?;
+        self.m.set_vision(Vec::new(), Vec::new(), Vec::new()).map_err(|e| bad_request(e.0))?;
         // and the status page starts from no picture: a tower pass that ended in an error would otherwise leave its
         // block counts standing next to the next request's prompt
         crate::status::vision_end();
@@ -1023,8 +1023,14 @@ impl Engine {
                 self.pictures.len()
             )));
         }
-        let (mut rows, mut planes, mut out, mut pos, mut at, mut k) =
-            (Vec::new(), Vec::with_capacity(ids.len()), Vec::with_capacity(ids.len() + 256), 0u32, 0usize, 0usize);
+        let mut rows: Vec<(u32, Vec<f32>)> = Vec::new();
+        // the deepstack planes, collected per projector rather than per picture: plane `k` is what the model adds
+        // after its layer `k`, whatever image the rows came from
+        let mut deep: Vec<Vec<(u32, Vec<f32>)>> = Vec::new();
+        let deep_on = crate::switches::get("TORC_VIT_DEEPSTACK").map(|v| v != "0").unwrap_or(true);
+        let mut planes = Vec::with_capacity(ids.len());
+        let mut out = Vec::with_capacity(ids.len() + 256);
+        let (mut pos, mut at, mut k) = (0u32, 0usize, 0usize);
         while k < ids.len() {
             if ids[k] == vs && ids.get(k + 1) == Some(&pad) && ids.get(k + 2) == Some(&ve) {
                 let pic = &self.pictures[at];
@@ -1035,8 +1041,8 @@ impl Engine {
                 // the bytes are decoded and resized before the tower's own counters start, and that costs a
                 // noticeable second on a large picture: the page is told a picture is being read from here
                 crate::status::vision_picture(at, self.pictures.len());
-                let (nx, ny, emb) = match tower.picture(pic) {
-                    Ok(e) => (e.nx, e.ny, e.emb),
+                let enc = match tower.picture(pic) {
+                    Ok(e) => e,
                     // the tower's pass over this picture failed and the request with it: the page goes back to no
                     // picture now, rather than holding a stalled tower next to a request that already got its 400
                     Err(e) => {
@@ -1044,12 +1050,26 @@ impl Engine {
                         return Err(bad_request(e));
                     }
                 };
-                let start = pos;
+                let (nx, ny) = (enc.nx, enc.ny);
+                // `pos` is the m-rope position the picture starts at and `row` the prompt row its first
+                // `<|image_pad|>` sits on: one picture costs the prompt nx*ny rows and only max(nx, ny) positions, so
+                // from the second picture on the two have fallen apart, and the tower's rows go by `row`.
+                let (start, row) = (pos, out.len() as u32);
                 for i in 0..(nx * ny) {
                     out.push(pad);
                     planes.push([start, start + (i / nx) as u32, start + (i % nx) as u32, 0]);
                 }
-                rows.push((start, emb));
+                rows.push((row, enc.emb));
+                // TORC_VIT_DEEPSTACK=0 keeps the planes out of the language model, so the same picture can be
+                // answered from the merger's rows alone: what the two answers differ by is what the projectors add
+                if deep_on {
+                    for (pi, plane) in enc.deep.into_iter().enumerate() {
+                        if deep.len() < pi + 1 {
+                            deep.resize(pi + 1, Vec::new());
+                        }
+                        deep[pi].push((row, plane));
+                    }
+                }
                 pos = start + nx.max(ny) as u32;
                 out.push(ve);
                 planes.push([pos; 4]);
@@ -1064,7 +1084,7 @@ impl Engine {
         }
         crate::status::vision_end();
         *ids = out;
-        self.m.set_vision(rows, planes).map_err(|e| bad_request(e.0))?;
+        self.m.set_vision(rows, deep, planes).map_err(|e| bad_request(e.0))?;
         Ok(())
     }
 
@@ -1180,7 +1200,10 @@ impl Serve for Engine {
 /// The tower TORC_MMPROJ names, and the three vision markers as single token ids. A named file that cannot be read is
 /// a line in the log and no tower: the server still answers text, and a picture comes back as the refusal below
 /// rather than a failed start.
-fn vision_and_marks(tok: &crate::tok::Tokenizer) -> (Option<crate::vision::mmproj::Tower>, Option<[u32; 3]>) {
+fn vision_and_marks(
+    tok: &crate::tok::Tokenizer,
+    n_deepstack: usize,
+) -> (Option<crate::vision::mmproj::Tower>, Option<[u32; 3]>) {
     let marks = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
         .iter()
         .map(|s| tok.find(s))
@@ -1193,8 +1216,25 @@ fn vision_and_marks(tok: &crate::tok::Tokenizer) -> (Option<crate::vision::mmpro
     match crate::vision::mmproj::Mmproj::load(&p) {
         Ok(mp) => {
             let hp = &mp.tower.hp;
+            // a tower that projects from three blocks only serves a model with three layers that take one. Pairing
+            // them wrongly would answer from the picture's first plane alone: plausible output, wrong model.
+            if hp.deepstack.len() != n_deepstack {
+                eprintln!(
+                    "torc-server: TORC_MMPROJ={p} does not go with this model: the tower projects from {} block(s), \
+                     the model has {} layer(s) that take one",
+                    hp.deepstack.len(),
+                    n_deepstack
+                );
+                return (None, marks);
+            }
+            let deep = if hp.deepstack.is_empty() {
+                String::new()
+            } else {
+                let blocks: Vec<String> = hp.deepstack.iter().map(|b| b.to_string()).collect();
+                format!(", deepstack at block(s) {}", blocks.join(", "))
+            };
             eprintln!(
-                "torc-server: vision tower {} ({} layers, {} features, patch {}, merge {})",
+                "torc-server: vision tower {} ({} layers, {} features, patch {}, merge {}{deep})",
                 mp.info.path, hp.n_layer, hp.n_embd, hp.patch, hp.merge
             );
             (Some(mp.tower), marks)
@@ -1304,7 +1344,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     // TORC_MMPROJ=<a vision projector file> gives the server a vision tower. A request that carries a picture then
     // runs through it, and the rows replace the embeddings of the prompt's image placeholders (Engine::apply_images);
     // a request with a picture without the switch is refused rather than answered from the text alone.
-    let (tower, marks) = vision_and_marks(&tok);
+    let (tower, marks) = vision_and_marks(&tok, m.h.n_deepstack);
     let metrics = crate::switches::get("TORC_METRICS")
         .filter(|p| !p.is_empty())
         .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());

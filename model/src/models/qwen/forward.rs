@@ -105,6 +105,9 @@ pub struct Model {
     /// its first `<|image_pad|>` token, `rows.len() / d_model` rows deep. std_embed writes these rows instead of the
     /// token table's. Empty for a prompt with no image, which is every prompt until one arrives.
     vision_rows: Vec<(u32, Vec<f32>)>,
+    /// the same spans again, one list per deepstack projector: what Qwen3 VL adds to the picture's rows after each of
+    /// its first layers (empty for every other model, and for a tower whose file names no projector)
+    vision_deep: Vec<Vec<(u32, Vec<f32>)>>,
     /// The m-rope planes of the current pass, one `[temporal, height, width, spare]` per position, as long as the pass.
     /// None is the usual case: one position per token, and attention takes rope_row's plain table.
     pos4: Option<Vec<[u32; 4]>>,
@@ -314,6 +317,7 @@ impl Model {
             hidden_log: None,
             px: Vec::new(),
             vision_rows: Vec::new(),
+            vision_deep: Vec::new(),
             pos4: None,
             pos_shift: 0,
             pipe_off: false,
@@ -837,6 +841,26 @@ impl Model {
         }
     }
 
+    /// One deepstack plane onto the residual rows of a block: plane `l`'s spans added to the picture's rows, every
+    /// other row untouched. An associated function rather than a method because the layer loop holds `layers`
+    /// mutably, and a per-row add so the bits do not depend on the thread count any more than the rest of the pass.
+    fn add_deepstack(spans: &[(u32, Vec<f32>)], x: &mut [f32], pos0: u32, n: usize, dm: usize) {
+        let end = pos0 + n as u32;
+        for (start, rows) in spans {
+            let start = *start;
+            let depth = (rows.len() / dm) as u32;
+            let (s, e) = (start.max(pos0), (start + depth).min(end));
+            for p in s..e {
+                let (src, dst) = ((p - start) as usize * dm, (p - pos0) as usize * dm);
+                if let Some(v) = rows.get(src..src + dm) {
+                    for (a, &b) in x[dst..dst + dm].iter_mut().zip(v) {
+                        *a += b;
+                    }
+                }
+            }
+        }
+    }
+
     /// Layers l0..l1 for n rows at positions pos0.., on the residual rows (px), through the block paths (the same bits
     /// as the token paths).
     fn std_layers(&mut self, pos0: u32, n: usize, l0: usize, l1: usize) -> Result<()> {
@@ -870,6 +894,7 @@ impl Model {
         let nb = dm / QK;
         // the block's rope planes, taken out so the layer loop can hold self.layers mutably; put back below
         let pos4 = std::mem::take(&mut self.pos4);
+        let deep = std::mem::take(&mut self.vision_deep);
         // this block's planes: the prompt's own, and past them (the reply, a verify block) one plane per token at
         // rope_pos's position. None for every text run, as before
         let shift = self.pos_shift;
@@ -941,6 +966,12 @@ impl Model {
             if trace > 0 {
                 crate::ops::trace_state(l, &x[(n - 1) * dm..n * dm]);
             }
+            // Qwen3 VL: the deepstack projectors join the residual stream after the layer of their number — plane 1
+            // after layer 0, plane 2 after layer 1, and so on — at the picture's rows only. A text row never gets
+            // one, which is what the model was trained with, and the trace above stays the layer's own output.
+            if let Some(spans) = deep.get(l) {
+                Self::add_deepstack(spans, &mut x, pos0, n, dm);
+            }
             r = after(ly);
             if r.is_err() {
                 break;
@@ -948,6 +979,7 @@ impl Model {
         }
         self.px = x;
         self.pos4 = pos4;
+        self.vision_deep = deep;
         self.prof = p;
         r
     }
@@ -975,11 +1007,18 @@ impl Model {
 
     /// The tower's embedding rows for the images in the next prompt, and the m-rope planes of its tokens. Each span in
     /// `rows` starts at the absolute position of that image's first `<|image_pad|>` and is `rows.len() / d_model` rows
-    /// deep; `planes` gives `[temporal, height, width, spare]` for every token of the prompt. Both empty is a text-only
-    /// prompt, and no path in the pass reads them. A position past `planes` (the generated answer) carries on from the
-    /// last plane (rope_pos), as the reference does: the picture advanced the positions by its grid's longer side, so
-    /// the token count is ahead of the rope position by the rest of the grid.
-    pub fn set_vision(&mut self, rows: Vec<(u32, Vec<f32>)>, planes: Vec<[u32; 4]>) -> Result<()> {
+    /// deep; `planes` gives `[temporal, height, width, spare]` for every token of the prompt. Rows and planes are
+    /// numbered differently: a picture costs the prompt `nx * ny` rows and only `max(nx, ny)` positions, so a second
+    /// picture's rows stand past where its positions are. Both empty is a text-only prompt, and no path in the pass
+    /// reads them. A position past `planes` (the generated answer) carries on from the last plane (rope_pos), as the
+    /// reference does: the picture advanced the positions by its grid's longer side, so the token count is ahead of
+    /// the rope position by the rest of the grid.
+    pub fn set_vision(
+        &mut self,
+        rows: Vec<(u32, Vec<f32>)>,
+        deep: Vec<Vec<(u32, Vec<f32>)>>,
+        planes: Vec<[u32; 4]>,
+    ) -> Result<()> {
         let dm = self.h.d_model as usize;
         let mut cover = 0u32;
         for (start, r) in &rows {
@@ -987,6 +1026,17 @@ impl Model {
                 return err("an image embedding span is not a whole number of rows");
             }
             cover = cover.max(*start + (r.len() / dm) as u32);
+        }
+        // a deepstack span is the same rows again, projected again: same width, and it cannot reach past the image
+        for (k, spans) in deep.iter().enumerate() {
+            for (start, r) in spans {
+                if !r.len().is_multiple_of(dm) {
+                    return err(format!("deepstack plane {k} holds a span that is not a whole number of rows"));
+                }
+                if *start + (r.len() / dm) as u32 > cover {
+                    return err(format!("deepstack plane {k} reaches past the image it belongs to"));
+                }
+            }
         }
         if rows.is_empty() != planes.is_empty() {
             return err("image embedding rows without rope planes, or rope planes without rows");
@@ -998,6 +1048,7 @@ impl Model {
         // the last plane is a text token's (the picture's end marker at least), all four equal: the next position
         // after it is that plus one
         self.pos_shift = planes.last().map_or(0, |l| l[0] as i64 + 1 - planes.len() as i64);
+        self.vision_deep = deep;
         self.pos4 = if planes.is_empty() { None } else { Some(planes) };
         Ok(())
     }
