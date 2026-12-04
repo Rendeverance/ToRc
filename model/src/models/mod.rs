@@ -2,21 +2,22 @@
 //! network of its own, the forward pass and its server half (serve.rs, behind chat/serve.rs's Serve). A new network is
 //! a new folder here and one line in torc-server's dispatch.
 //!
-//! qwen: Qwen3.6 (qwen35moe, qwen35), Qwen3-Next (qwen3next), Qwen3 MoE (qwen3moe) and Qwen3.8 Flash Next (qwen4exp),
-//! with their MTP blocks, and the engine the next four run on. gemma: Gemma 4 and its drafter. gptoss: gpt-oss.
-//! inkling: Inkling 2 Mini.
-//! ernie, glm, moonlight, lfm2: ERNIE 4.5, GLM-4.7-Flash, Moonlight and LFM2, whose networks the qwen engine covers,
-//! so each folder holds only the model's chat format (chat.rs); a new chat format is a new folder here and one line
-//! in qwen/serve.rs.
+//! qwen: Qwen3.6 (qwen35moe, qwen35), Qwen3-Next (qwen3next), Qwen3 MoE (qwen3moe), Qwen3.8 Flash Next (qwen4exp)
+//! and the text half of Qwen3 VL (qwen3vl: dense, every layer attending, its picture side in vision/), with their MTP
+//! blocks, and the engine the next four run on. gemma: Gemma 4 and its drafter. gptoss: gpt-oss. inkling: Inkling 2
+//! Mini. ernie, glm, moonlight, lfm2: ERNIE 4.5, GLM-4.7-Flash, Moonlight and LFM2, whose networks the qwen engine
+//! covers, so each folder holds only the model's chat format (chat.rs); a new chat format is a new folder here and one
+//! line in qwen/serve.rs.
 
 /// The architectures (GGUF general.architecture) the qwen engine runs. `dflash` is a drafter: it converts and loads
 /// (under `Model::dflash`) but is never run on its own — it has no token_embd or output of its own.
-pub const QWEN_ENGINE: [&str; 10] = [
+pub const QWEN_ENGINE: [&str; 11] = [
     "qwen35moe",
     "qwen3next",
     "qwen35",
     "qwen4exp",
     "qwen3moe",
+    "qwen3vl",
     "ernie4_5-moe",
     "deepseek2",
     "lfm2moe",
@@ -28,12 +29,13 @@ pub const QWEN_ENGINE: [&str; 10] = [
 /// (`torc-server --archs` prints them). `dflash` is deliberately not here: it is a drafter, so the app must not offer
 /// one of its files as a model — a drafter loads with `dflash=<file>`. `QWEN_ENGINE` carries it, since the file still
 /// converts and loads.
-pub const ARCHS: [&str; 12] = [
+pub const ARCHS: [&str; 13] = [
     "qwen35moe",
     "qwen3next",
     "qwen35",
     "qwen4exp",
     "qwen3moe",
+    "qwen3vl",
     "ernie4_5-moe",
     "deepseek2",
     "lfm2moe",

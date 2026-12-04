@@ -25,6 +25,9 @@ pub struct Encoded {
     pub ny: usize,
     /// nx * ny rows of the language model's hidden size
     pub emb: Vec<f32>,
+    /// the deepstack planes, one per projector the tower has, in block order: each is nx * ny rows of the language
+    /// model's hidden size, and the language model adds plane `i` after its layer `i`. Empty for a tower without them.
+    pub deep: Vec<Vec<f32>>,
 }
 
 /// A picture has to be a whole number of patches, and of patches times the merger's side, so the blocks are whole.
@@ -48,16 +51,20 @@ const NV: usize = 256;
 /// The most language-model tokens one picture may cost the prompt: 1024 of the merger's blocks. A file can declare a
 /// large enough picture to want far more than that, and each token is a row of the tower's feed-forward and a row of
 /// the prompt: without a ceiling here, one upload decides how many minutes a server spends and how much it holds.
+/// `TORC_VIT_MAX_TOKENS` overrides it for a server that can afford the rows (a document page or a wide screenshot at
+/// full size), and the cost then belongs to whoever set the switch.
 const MAX_TOKENS: usize = 1024;
 
-/// The size the tower takes a picture at: inside the file's own pixel bounds and under [MAX_TOKENS], and a whole
-/// number of merger blocks. The same rule the reference implementation uses for these towers (its smart_resize):
-/// scale down past the ceiling, scale up below the floor. The rounding at the end differs from the reference on
-/// purpose: the reference rounds each side to the nearest block of `patch * merge` pixels, this rounds every side
-/// up to one. Rounding up never drops content the upload declared, and the MAX_TOKENS shrink before it keeps the
-/// ceiling honest even for the side that gained a block. A size under one whole block is grown to one.
+/// The size the tower takes a picture at: inside the file's own pixel bounds and under the token ceiling
+/// ([MAX_TOKENS], or `TORC_VIT_MAX_TOKENS` when set), and a whole number of merger blocks. The same rule the
+/// reference implementation uses for these towers (its smart_resize): scale down past the ceiling, scale up below the
+/// floor. The rounding at the end differs from the reference on purpose: the reference rounds each side to the nearest
+/// block of `patch * merge` pixels, this rounds every side up to one. Rounding up never drops content the upload
+/// declared, and the token shrink before it keeps the ceiling honest even for the side that gained a block. A size
+/// under one whole block is grown to one.
 pub fn fit(hp: &Vhparams, w: usize, h: usize) -> (usize, usize) {
     let f = hp.patch * hp.merge;
+    let budget = if hp.max_tokens == 0 { MAX_TOKENS } else { hp.max_tokens };
     // a declared size can be large enough that its pixel count does not fit a usize: saturating, never wrapping
     let want = (w as u64).saturating_mul(h as u64);
     let max_px = if hp.max_px == 0 { 4096 * f * f } else { hp.max_px };
@@ -70,8 +77,8 @@ pub fn fit(hp: &Vhparams, w: usize, h: usize) -> (usize, usize) {
         tw = ((tw as f64 * s) as usize).max(f);
         th = ((th as f64 * s) as usize).max(f);
     }
-    if want > (MAX_TOKENS * f * f) as u64 {
-        let s = ((MAX_TOKENS * f * f) as f64 / want as f64).sqrt();
+    if want > (budget as u64 * f as u64 * f as u64) {
+        let s = ((budget as u64 * f as u64 * f as u64) as f64 / want as f64).sqrt();
         tw = (tw as f64 * s) as usize;
         th = (th as f64 * s) as usize;
     }
@@ -125,6 +132,9 @@ impl Tower {
         let (nx, ny) = (pw / hp.merge, ph / hp.merge);
         let (n, ntok) = (hp.n_embd, pw * ph);
         let gelu = if hp.gelu_erf { gelu_erf } else { gelu_tanh };
+        // a merged cell is `merge * merge` patches lying end to end: `nmer` cells of `m4` features, which is what the
+        // merger multiplies and, from block 8 on, what a deepstack projector takes from a block's output
+        let (nmer, m4) = (nx * ny, n * hp.merge * hp.merge);
 
         // The status page's progress for this picture, from here: the grid is what makes the numbers real (the patch
         // rows the tower runs over and the language-model tokens the picture will cost the prompt), and the steps
@@ -161,6 +171,11 @@ impl Tower {
         let mut xn = vec![0.0f32; ntok * n];
         let mut qkv = vec![0.0f32; ntok * 3 * n];
         let mut y = vec![0.0f32; ntok * n.max(hp.n_ff)];
+        // a tower with deepstack projectors needs a merged cell's features (nmer rows of m4, which is ntok rows of n
+        // read as one row per cell) and their projections; every other tower never allocates them
+        let mut deep: Vec<Vec<f32>> = Vec::with_capacity(self.deep.len());
+        let mut d4: Vec<f32> = Vec::new();
+        let mut dy: Vec<f32> = Vec::new();
         for (li, b) in self.blk.iter().enumerate() {
             // LayerNorm 1, then QKV as one product; the bias goes on with the rope
             norm_rows(&xs, &mut xn, n, &b.ln1_w, &b.ln1_b, hp.eps, ntok);
@@ -192,16 +207,34 @@ impl Tower {
             seen(&format!("blk.{li}.down"), &xn);
             add_res(&mut xs, &xn, &b.down_b, n, ntok);
             seen(&format!("blk.{li}.res2"), &xs);
+            // Qwen3 VL: three of its blocks also feed a projector of their own, taken from the block's output rather
+            // than from the tower's last one. The fold is free: a merged cell is four rows of `n` standing next to
+            // each other, which is one row of `m4` read the same way, so the LayerNorm and the two products below see
+            // `nmer` cells where the blocks see `ntok` patches.
+            if let Some(t) = self.deep.iter().find(|t| t.blk == li) {
+                if d4.is_empty() {
+                    d4 = vec![0.0f32; ntok * n];
+                    dy = vec![0.0f32; ntok * n];
+                }
+                norm_rows(&xs, &mut d4, m4, &t.ln_w, &t.ln_b, hp.eps, nmer);
+                seen(&format!("blk.{li}.deep_norm"), &d4);
+                self.product(&t.fc1, &d4, m4, nmer, &mut dy);
+                activate(&mut dy[..nmer * m4], &t.fc1_b, m4, gelu);
+                seen(&format!("blk.{li}.deep_fc1"), &dy[..nmer * m4]);
+                let mut e = vec![0.0f32; nmer * hp.proj];
+                self.product(&t.fc2, &dy[..nmer * m4], m4, nmer, &mut e);
+                add_bias(&mut e, &t.fc2_b, hp.proj);
+                seen(&format!("blk.{li}.deep"), &e);
+                deep.push(e);
+            }
             crate::status::vision_layer();
         }
 
         // 3. the last LayerNorm, and four patches become one row: the copy below is the fold, because a block's four
         // patches are four rows of n standing next to each other
-        let m4 = n * hp.merge * hp.merge;
         let mut mm = vec![0.0f32; ntok * n];
         norm_rows(&xs, &mut mm, n, &self.post_w, &self.post_b, hp.eps, ntok);
         seen("post_ln", &mm);
-        let nmer = nx * ny;
         let mut m2 = vec![0.0f32; nmer * m4];
         self.product(&self.mm0, &mm, m4, nmer, &mut m2);
         activate(&mut m2, &self.mm0_b, m4, gelu);
@@ -212,7 +245,7 @@ impl Tower {
         add_bias(&mut emb, &self.mm1_b, hp.proj);
         seen("emb", &emb);
         crate::status::vision_layer();
-        Ok(Encoded { nx, ny, emb })
+        Ok(Encoded { nx, ny, emb, deep })
     }
 
     /// `ntok` rows of `cols_in` against one matrix. The rows are quantised in chunks of NV; each chunk is one call,
@@ -886,6 +919,23 @@ mod tests {
         assert!(fits(&t, 32, 32));
     }
 
+    /// What shrinks a big upload is the engine's token ceiling, not the file: a tower whose file states no pixel bound
+    /// takes a 2048x1536 page down to 1184x896, which is 37 x 28 = 1036 tokens. `TORC_VIT_MAX_TOKENS` moves that
+    /// ceiling, and the same page then keeps all 64 x 48 = 3072 of its tokens — what an OCR page or a wide screenshot
+    /// wants from a server with the context and the feed-forward rows to hold them.
+    #[test]
+    fn the_token_ceiling_shrinks_a_big_picture_and_the_switch_raises_it() {
+        let t = dummy(16, 2, 1152);
+        let (w, h) = fit(&t.hp, 2048, 1536);
+        assert_eq!((w, h), (1184, 896));
+        assert_eq!(tokens_for(&t, w, h), 37 * 28);
+        let mut big = dummy(16, 2, 1152);
+        big.hp.max_tokens = 4096;
+        let (bw, bh) = fit(&big.hp, 2048, 1536);
+        assert_eq!((bw, bh), (2048, 1536));
+        assert_eq!(tokens_for(&big, bw, bh), 64 * 48);
+    }
+
     #[test]
     fn the_position_table_of_its_own_size_is_a_copy() {
         let t = dummy(16, 2, 4);
@@ -1015,12 +1065,15 @@ mod tests {
             pos_side: 48,
             min_px: 0,
             max_px: 0,
+            max_tokens: 0,
             gelu_erf: false,
+            deepstack: Vec::new(),
         };
-        let lin = |rows: usize, cols: usize| Lin {
-            rows,
-            cols: cols.div_ceil(QK) * QK,
-            bytes: vec![0u8; rows * cols.div_ceil(32) * 34],
+        // a matrix of zeros with the row bytes its padded columns need: `Lin`'s cols are always whole 256-blocks, and
+        // a row's bytes have to cover them, or the kernels see a matrix narrower than it says
+        let lin = |rows: usize, cols: usize| {
+            let pc = cols.div_ceil(QK) * QK;
+            Lin { rows, cols: pc, bytes: vec![0u8; rows * pc / 32 * 34] }
         };
         let b = || Block {
             qkv: lin(n, n),
@@ -1046,8 +1099,47 @@ mod tests {
             post_b: vec![0.0; n],
             mm0: lin(n * 4, n * 4),
             mm0_b: vec![0.0; n * 4],
-            mm1: lin(n * 4, 2048),
+            // the merger's second matrix is the language model's width of rows over a merged cell's columns, which is
+            // the direction `product` reads
+            mm1: lin(2048, n * 4),
             mm1_b: vec![0.0; 2048],
+            deep: Vec::new(),
         }
+    }
+
+    /// A tower with one deepstack projector: the plane it hands the language model is one row per merged cell of the
+    /// language model's width. With zero weights every value is the projector's own output bias, which is enough to
+    /// catch a projector that never fires, fires on the wrong block, or folds the patches wrongly (a wrong fold shows
+    /// up as the wrong row count).
+    #[test]
+    fn a_deepstack_projector_hands_over_one_plane_per_picture() {
+        // the tower's products go through the pool, and the pool takes one caller at a time while the harness runs
+        // tests on parallel threads
+        let _one = crate::pool::one_caller();
+        let (patch, merge, n) = (16, 2, 64);
+        let mut t = dummy(patch, merge, n);
+        let (m4, proj) = (n * merge * merge, t.hp.proj);
+        // a `Lin` as a product wants it: `rows` outputs of `cols` weights, `cols` padded to whole 256-blocks
+        let q = |rows: usize, cols: usize| {
+            let pc = cols.div_ceil(QK) * QK;
+            Lin { rows, cols: pc, bytes: vec![0u8; rows * pc / 32 * 34] }
+        };
+        t.hp.deepstack = vec![0];
+        t.deep.push(super::super::mmproj::Deepstack {
+            blk: 0,
+            ln_w: vec![1.0; m4],
+            ln_b: vec![0.0; m4],
+            fc1: q(m4, m4),
+            fc1_b: vec![0.0; m4],
+            fc2: q(proj, m4),
+            fc2_b: vec![0.25; proj],
+        });
+        let (w, h) = (4 * patch * merge, 4 * patch * merge);
+        let enc = t.encode(&vec![0.0f32; 3 * w * h], w, h).expect("a picture this size");
+        let cells = (w / patch / merge) * (h / patch / merge);
+        assert_eq!(enc.deep.len(), 1, "one projector, one plane");
+        assert_eq!(enc.deep[0].len(), cells * proj, "one row per merged cell");
+        assert!(enc.deep[0].iter().all(|&v| v == 0.25), "the plane is its own bias where the weights are zero");
+        assert_eq!(enc.emb.len(), cells * proj, "the merger's rows are the same grid");
     }
 }

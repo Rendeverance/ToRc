@@ -113,11 +113,12 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let (tw, th) = fit(&hp, img.w, img.h);
+        let (dw, dh) = (img.w, img.h);
+        let (tw, th) = model::vision::encoder::fit(&hp, dw, dh);
         let img = img.resize(tw, th, model::vision::Resize::Bicubic);
         let mut planar = vec![0.0f32; 3 * tw * th];
         img.normalize_into(hp.mean, hp.std, &mut planar);
-        println!("picture: {} x {} -> {tw} x {th} ({} tokens)", img.w, img.h, tw * th / (hp.patch * hp.patch));
+        println!("picture: {dw} x {dh} -> {tw} x {th} ({} tokens)", tw * th / (hp.patch * hp.merge).pow(2));
         (tw, th, planar)
     };
 
@@ -309,8 +310,15 @@ fn main() {
         }
     };
     let dt = t1.elapsed().as_secs_f64();
+    // a tower with deepstack projectors hands over one plane per projector besides the merger's rows: the row count
+    // is what a picture costs the language model in each of them
+    let deep = if enc.deep.is_empty() {
+        String::new()
+    } else {
+        format!(", {} deepstack plane(s) of {} rows", enc.deep.len(), enc.deep[0].len() / hp.proj)
+    };
     println!(
-        "done: {} tokens ({} x {} grid), {} features a token, {dt:.2} s, \
+        "done: {} tokens ({} x {} grid), {} features a token{deep}, {dt:.2} s, \
          {:.1} M token-features/s",
         enc.nx * enc.ny,
         enc.nx,
@@ -358,27 +366,4 @@ fn rainbow(x: usize, y: usize, n: usize) -> (f32, f32, f32) {
         4 => (t, p, 1.0),
         _ => (1.0, p, q),
     }
-}
-
-/// The size a picture is brought to: a whole number of merged blocks on both sides, and no more pixels than the
-/// token budget (or than the file's own bound) allows.
-fn fit(hp: &model::vision::mmproj::Vhparams, w: usize, h: usize) -> (usize, usize) {
-    let f = hp.patch * hp.merge;
-    let max_px = match hp.max_px {
-        0 => 4096 * f * f,
-        m => m,
-    };
-    let min_px = hp.min_px.max(f * f);
-    let (mut tw, mut th) = (w, h);
-    if tw * th > max_px {
-        let s = (max_px as f64 / (tw * th) as f64).sqrt();
-        tw = ((tw as f64 * s) as usize).max(f);
-        th = ((th as f64 * s) as usize).max(f);
-    }
-    if tw * th < min_px {
-        let s = (min_px as f64 / (tw * th) as f64).sqrt();
-        tw = (tw as f64 * s).ceil() as usize;
-        th = (th as f64 * s).ceil() as usize;
-    }
-    (tw.div_ceil(f) * f, th.div_ceil(f) * f)
 }
