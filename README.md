@@ -320,3 +320,8 @@ Copies keep the copyright line, and under Apache the NOTICE file with it. [THIRD
 and ideas ToRc takes from other projects (ggml and llama.cpp, Strata, Cephes, papers), and [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) every
 crate a build compiles, with its licence text (all of them permissive: MIT, Apache-2.0, Zlib, ISC, BSD-2-Clause,
 Unicode-3.0). Models keep their own licences; this repository ships no weights.
+
+## Acknowledgements
+
+Writing ToRc was prompted by my use of [Janas](https://github.com/prabanta-dev/janas), Maurizio Cammalleri's LLM runtime.
+ToRc is a separate codebase.
