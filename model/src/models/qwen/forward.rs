@@ -496,6 +496,11 @@ impl Model {
         }
     }
 
+    /// Whether this file carries qwen4exp's MTP block (TORC_MTP_FILE on an hc model).
+    pub fn has_mtp_hc(&self) -> bool {
+        self.mtp_hc.is_some()
+    }
+
     /// Whether pipelined speculation (half / half_send / spec_begin ..) can run: it needs qwen4exp's MTP block here and
     /// a pipeline worker.
     pub fn can_pipespec(&self) -> bool {
