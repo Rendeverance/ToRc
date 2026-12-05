@@ -404,6 +404,16 @@ impl MixW {
     }
 }
 
+/// Whether a prompt's mixer products hand out their items token group first (the threads running at one time share a
+/// group of tokens, whose inputs then stay in cache while the matrix, a few MB, is read from L2 by each), instead of
+/// row chunk first (where they share rows, and every row chunk streams all the block's inputs again: tens of MB a
+/// chunk). Every item is the same call either way, so the bits are the same. TORC_MIX_TOKEN_MAJOR=0 turns it off.
+fn token_major() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !crate::switches::is("TORC_MIX_TOKEN_MAJOR", "0"));
+    *ON
+}
+
 /// y[j][r] = row r . x[j] for n quantised input vectors (x is n x cols / 32 blocks) against a quantised mixer matrix,
 /// with the rows claimed in chunks over the pool.
 pub fn q_mm(w: &Weights, m: &MixW, x: &[kernels::mix::BlockX], y: &mut [f32], n: usize) {
@@ -471,8 +481,10 @@ fn q_mm_on(
         xi
     });
     let yp = SyncPtr::new(y);
+    let nrc = rows.div_ceil(chunk);
+    let tm = token_major();
     let one = |i: usize| {
-        let (ci, tj) = (i / nt, i % nt);
+        let (ci, tj) = if tm { (i % nrc, i / nrc) } else { (i / nt, i % nt) };
         let (r0, r1) = (ci * chunk, ((ci + 1) * chunk).min(rows));
         let (j0, j1) = (tj * TB, ((tj + 1) * TB).min(n));
         #[cfg(target_arch = "aarch64")]
@@ -520,7 +532,7 @@ fn q_mm_on(
             }
         }
     };
-    let ni = rows.div_ceil(chunk) * nt;
+    let ni = nrc * nt;
     if ni < 2 {
         (0..ni).for_each(one);
     } else {
@@ -651,8 +663,9 @@ fn bf16_mm_tiled(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], 
         });
     }
     let xd = &xd[..];
+    let tm = token_major();
     crate::pool::par_for(nr * nt, &|it| {
-        let (r0, j0) = (it / nt * RC, it % nt * TB);
+        let (r0, j0) = if tm { (it % nr * RC, it / nr * TB) } else { (it / nt * RC, it % nt * TB) };
         let (r1, j1) = ((r0 + RC).min(rows), (j0 + TB).min(n));
         let ng = (j1 - j0) / 4;
         let mut acc = vec![[[0.0f64; 8]; 4]; (r1 - r0) * ng];
