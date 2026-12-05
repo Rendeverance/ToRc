@@ -323,5 +323,17 @@ Unicode-3.0). Models keep their own licences; this repository ships no weights.
 
 ## Acknowledgements
 
-Writing ToRc was prompted by my use of [Janas](https://github.com/prabanta-dev/janas), Maurizio Cammalleri's LLM runtime.
-ToRc is a separate codebase.
+With thanks to the projects and people ToRc builds on:
+
+- [ggml](https://github.com/ggml-org/ggml) and [llama.cpp](https://github.com/ggml-org/llama.cpp): the GGUF file and the
+  quantised formats ToRc reads, and the reference much of its maths is checked against.
+- [Strata](https://github.com/Niko1221/Strata): the idea of reading a prompt's experts ahead.
+- The research behind the fast paths: [SageAttention](https://arxiv.org/abs/2410.02367) for integer attention scores;
+  [Eliseev and Mazur](https://arxiv.org/abs/2312.17238), [MoE-Infinity](https://arxiv.org/abs/2401.14361) and
+  [PowerInfer](https://arxiv.org/abs/2312.12456) for keeping the right experts in memory;
+  [Skliar et al.](https://arxiv.org/abs/2412.00099) for letting the experts in memory shape the routing.
+- [Cephes](https://netlib.org/cephes/): the coefficients of ToRc's exp.
+- Writing ToRc was prompted by my use of [Janas](https://github.com/prabanta-dev/janas), Maurizio Cammalleri's LLM runtime.
+  ToRc is a separate codebase.
+
+All references and associated copyrights are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
