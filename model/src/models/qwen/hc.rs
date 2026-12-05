@@ -1305,6 +1305,28 @@ pub(crate) mod x86 {
     use super::{SyncPtr, bf, dot_bf16_dbl};
     use core::arch::x86_64::*;
 
+    /// dot_dbl_f16 of eight rows (rows r0..r0 + 8 of w, dm wide) against one token, a row to a lane: each lane's sum
+    /// is dot_dbl_f16_scalar's (the one-token router).
+    pub fn dot_dbl_f16_rows8(w: &[u16], dm: usize, r0: usize, x: &[f32]) -> [f32; 8] {
+        assert!(w.len() >= (r0 + 8) * dm && x.len() >= dm);
+        // SAFETY: AVX2 and FMA are compiled in; the assert bounds every load
+        unsafe {
+            let wp = w.as_ptr().add(r0 * dm);
+            let h = |r: usize, i: usize| kernels::f16_to_f32(*wp.add(r * dm + i));
+            let (mut lo, mut hi) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+            for i in 0..dm {
+                let wv = _mm256_setr_ps(h(0, i), h(1, i), h(2, i), h(3, i), h(4, i), h(5, i), h(6, i), h(7, i));
+                let p = _mm256_mul_ps(wv, _mm256_set1_ps(*x.get_unchecked(i)));
+                lo = _mm256_add_pd(lo, _mm256_cvtps_pd(_mm256_castps256_ps128(p)));
+                hi = _mm256_add_pd(hi, _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(p)));
+            }
+            let mut out = [0.0f32; 8];
+            _mm_storeu_ps(out.as_mut_ptr(), _mm256_cvtpd_ps(lo));
+            _mm_storeu_ps(out.as_mut_ptr().add(4), _mm256_cvtpd_ps(hi));
+            out
+        }
+    }
+
     /// dot_dbl_f16 of one row against eight tokens, a token to a lane: each lane's sum is dot_dbl_f16_scalar's.
     pub fn dot_dbl_f16_x8(w: &[u16], xs: [&[f32]; 8]) -> [f32; 8] {
         let n = w.len();
@@ -1517,6 +1539,31 @@ mod tests {
                 let got = x86::dot_dbl_f16_x8(&w, std::array::from_fn(|t| &xs[t][..]));
                 for t in 0..8 {
                     assert_eq!(got[t].to_bits(), dot_dbl_f16(&w, &xs[t]).to_bits(), "n {n} token {t}");
+                }
+            }
+        }
+    }
+
+    /// The one-token x86 router (eight rows to a register) gives each row dot_dbl_f16's bits.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    #[test]
+    fn x86_router_rows_same_bits() {
+        let mut s = 0x0a0b_2026_1205u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for dm in [2048usize, 5, 1] {
+            let rows = 24;
+            let w: Vec<u16> = (0..rows * dm).map(|_| kernels::ops::fp32_to_fp16(to_bf16(rnd() * 0.1))).collect();
+            let x: Vec<f32> = (0..dm).map(|_| rnd() * 2.0).collect();
+            for r0 in [0usize, 8, 16] {
+                let got = x86::dot_dbl_f16_rows8(&w, dm, r0, &x);
+                for k in 0..8 {
+                    let want = dot_dbl_f16(&w[(r0 + k) * dm..(r0 + k + 1) * dm], &x);
+                    assert_eq!(got[k].to_bits(), want.to_bits(), "dm {dm} row {}", r0 + k);
                 }
             }
         }

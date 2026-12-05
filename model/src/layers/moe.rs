@@ -2637,6 +2637,19 @@ pub fn predict_experts(ly: &MoeLayer, xn: &[f32], k: usize) -> Vec<u32> {
         let (e0, e1) = (i * 16, (i * 16 + 16).min(ne));
         // SAFETY: item i owns logits e0..e1
         let out = unsafe { lp.slice(e0, e1 - e0) };
+        // x86-64 with AVX2: eight rows to a register, each lane dot_dbl_f16's own sum
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+        if ly.hc && e1 - e0 == 16 {
+            for h in 0..2 {
+                out[h * 8..h * 8 + 8].copy_from_slice(&crate::hc::x86::dot_dbl_f16_rows8(
+                    &ly.router,
+                    dm,
+                    e0 + h * 8,
+                    xn,
+                ));
+            }
+            return;
+        }
         for (j, e) in (e0..e1).enumerate() {
             let row = &ly.router[e * dm..(e + 1) * dm];
             // qwen4exp: its router's own sum (this is only a guess at which reads to start early, never part of the
@@ -2761,6 +2774,19 @@ pub fn moe_token_with(
             let e0 = i * 16;
             // SAFETY: item i owns router entries e0..e0 + 16
             let r = unsafe { rp.slice(e0, 16.min(ne - e0)) };
+            // x86-64 with AVX2: eight rows to a register, each lane dot_dbl_f16's own sum
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+            if ly.hc && r.len() == 16 {
+                for h in 0..2 {
+                    r[h * 8..h * 8 + 8].copy_from_slice(&crate::hc::x86::dot_dbl_f16_rows8(
+                        &ly.router,
+                        dm,
+                        e0 + h * 8,
+                        xn,
+                    ));
+                }
+                return;
+            }
             for (j, v) in r.iter_mut().enumerate() {
                 let e = e0 + j;
                 let row = &ly.router[e * dm..(e + 1) * dm];
