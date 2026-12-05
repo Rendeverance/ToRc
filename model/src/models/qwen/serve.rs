@@ -1204,11 +1204,17 @@ impl Serve for Engine {
         sp.penalties(c.presence_penalty, c.frequency_penalty);
         let text = self.prompt_of(c);
         let think = c.think.unwrap_or(self.think_default) && self.reasons;
+        // Qwen4: effort off is thinking off, however it was asked for
+        let think =
+            if chat() == Chat::Qwen4 { super::chat::effort4(think, c.effort.as_deref()) != "off" } else { think };
         // a reasoning model's turn is opened the way the template opens it: with the reasoning opened, or with it
         // passed empty; any other model's turn opens on its reply GLM-4.7 opens it with "<think>", or with "</think>"
         // when thinking is off (its template's enable_thinking)
         let opener = if chat() == Chat::Glm {
             if think { "<think>" } else { "</think>" }
+        } else if chat() == Chat::Qwen4 {
+            // the release opens the reply with "<think>", or "<think></think>" when effort is off
+            if think { "<think>" } else { "<think></think>" }
         } else if chat() == Chat::Ling {
             // Ling's template opens the reply with "\n<think>", or with "\n<think></think>" when thinking is off
             // (the system turn then says "detailed thinking off")
@@ -1340,7 +1346,8 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         Some((Some("deepseek2"), Some("kimi-k2"))) => Chat::Kimi,
         Some((Some("lfm2moe"), _)) => Chat::Lfm2,
         Some((Some("bailingmoe3"), _)) => Chat::Ling,
-        Some((Some("qwen4exp"), _)) => Chat::Qwen4,
+        // Qwen4's own tokenizer, not its architecture: Flash Next is qwen4exp too, with Qwen's tokenizer and prompt
+        Some((Some("qwen4exp"), Some("qwen4"))) => Chat::Qwen4,
         _ => Chat::Qwen,
     });
     // the turn ends: ChatML's end of message, GLM's next role tag, Ling's role end. The Qwen vocabularies have none
