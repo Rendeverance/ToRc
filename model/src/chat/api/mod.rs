@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn one_tool_call_is_asked_the_three_ways() {
-        // more than one call is allowed unless the request says otherwise, in each API's own words (issue 13)
+        // more than one call is allowed unless the request says otherwise, in each API's own words
         let m = json!([{"role": "user", "content": "hi"}]);
         let chat = |v: Value| from_chat_completions(&json!({"messages": m, "parallel_tool_calls": v})).parallel;
         assert_eq!((chat(Value::Null), chat(json!(true)), chat(json!(false))), (true, true, false));
