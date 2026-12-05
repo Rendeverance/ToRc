@@ -120,6 +120,10 @@ window.EXPLAIN = {
   TORC_PIPE_BIND:
     'On a worker: the address it listens on. By default that’s every interface, and a worker has no ' +
     'authentication, so on a shared network set it to the address of the link between your two machines.',
+  TORC_CANCEL_ON_CLOSE:
+    'When a client hangs up or presses Stop, the server stops working on its request, even while it is still ' +
+    'reading a long prompt, and keeps what it has read for when the same prompt comes back. 0 serves every ' +
+    'request to the end instead, for a script that closes its side of the connection and then waits for the reply.',
   TORC_IDLE_SAVE:
     'After this many seconds without a request the server saves the current chat’s state to disk, so a ' +
     'restart comes back to it without reading the prompt again. 60 by default, 0 for never.',
