@@ -323,7 +323,7 @@ Unicode-3.0). Models keep their own licences; this repository ships no weights.
 
 ## Acknowledgements
 
-With thanks to the projects and people ToRc builds on:
+With thanks to these projects and people:
 
 - [ggml](https://github.com/ggml-org/ggml) and [llama.cpp](https://github.com/ggml-org/llama.cpp): the GGUF file and the
   quantised formats ToRc reads, and the reference much of its maths is checked against.
