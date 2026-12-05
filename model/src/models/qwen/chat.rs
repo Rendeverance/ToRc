@@ -44,6 +44,44 @@ pub fn prompt(msgs: &[Value], tools: &[Value]) -> String {
         }
         s += &format!("<|im_start|>system\n{sys}<|im_end|>\n");
     }
+    s + &chatml(msgs, i)
+}
+
+/// The Qwen4-35B-A3B release template: its first system block is always written, opening with the reasoning-effort
+/// line (`Reasoning effort is set to off|low|high|xhigh.`, high by default); thinking off is effort off. The tools
+/// follow in the same block, with the release's shorter call format; the caller's own system text stays an ordinary
+/// system turn. Everything after that block is the ChatML the Qwen3.5/3.6 prompt writes.
+pub fn prompt4(msgs: &[Value], tools: &[Value], think: bool, effort: Option<&str>) -> String {
+    let effort = if !think {
+        "off"
+    } else {
+        match effort {
+            Some("off") | Some("none") | Some("minimal") => "off",
+            Some("low") => "low",
+            Some("xhigh") => "xhigh",
+            _ => "high",
+        }
+    };
+    let mut s = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
+    if !tools.is_empty() {
+        s += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided \
+              with function signatures within <tools></tools> XML tags:\n<tools>";
+        for t in tools {
+            s += "\n";
+            s += &tojson(t);
+        }
+        s += "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n\
+              <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n\
+              </function>\n</tool_call>";
+    }
+    s += "<|im_end|>\n";
+    s + &chatml(msgs, 0)
+}
+
+/// The messages themselves: the loop every Qwen-family prompt shares (its turns, the call and answer blocks, the
+/// opened assistant turn), starting at message `i`.
+fn chatml(msgs: &[Value], mut i: usize) -> String {
+    let mut s = String::new();
     // Qwen3.5 / 3.6 chat template: an assistant turn that follows the final user message is rendered with an
     // (empty) think block, and every turn before that message is rendered with no reasoning at all
     let lastq = msgs.iter().rposition(|m| m["role"].as_str() == Some("user")).unwrap_or(0);
@@ -139,6 +177,30 @@ mod tests {
             prompt(&chat(), &tools()),
             want(
                 r##""<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n17C, light rain\n</tool_response><|im_end|>\n<|im_start|>assistant\nIt is 17C with light rain.<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n""##
+            ),
+            "tools"
+        );
+    }
+
+    // The Qwen4 release template: the effort line block first, always; the caller's system text stays its own turn.
+    #[test]
+    fn the_prompt_text_qwen4() {
+        assert_eq!(
+            prompt4(&plain(), &[], true, None),
+            want(
+                r##""<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n<|im_start|>assistant\nIt is 17C with light rain.<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n""##
+            ),
+            "plain"
+        );
+        assert_eq!(
+            prompt4(&plain(), &[], false, Some("xhigh")),
+            prompt4(&plain(), &[], false, None),
+            "thinking off is effort off whatever effort is named"
+        );
+        assert_eq!(
+            prompt4(&chat(), &tools(), true, Some("low")),
+            want(
+                r##""<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n17C, light rain\n</tool_response><|im_end|>\n<|im_start|>assistant\nIt is 17C with light rain.<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n""##
             ),
             "tools"
         );

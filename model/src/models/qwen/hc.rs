@@ -849,8 +849,11 @@ impl Ngram {
         let t = w
             .entry("per_layer_token_embd.weight")
             .ok_or_else(|| format::Error("missing per_layer_token_embd".into()))?;
-        if t.n_dims != 2 || t.dims[0] as usize != dim || t.dims[1] < rows || ![20, 8, 2].contains(&t.ty) {
-            return err("per_layer_token_embd.weight missing or unexpected");
+        if t.n_dims != 2 || t.dims[0] as usize != dim || t.dims[1] < rows || ![20, 8, 2, 6].contains(&t.ty) {
+            return err(format!(
+                "per_layer_token_embd.weight missing or unexpected: dims {}x{} ty {2} want dim {dim} rows {rows}",
+                t.dims[0], t.dims[1], t.ty
+            ));
         }
         let l = ngl as u32;
         let f = |s: &str| -> Result<Vec<f32>> {
@@ -861,7 +864,8 @@ impl Ngram {
             Ok(v)
         };
         let cw = w.layer(l, "ple_conv1d.weight")?;
-        if !matches!(cw.t.ty, 0 | 1) || cw.t.dims[0] as usize != kern || cw.t.dims[1] as usize != d {
+        // F32 as in the earlier checkpoints, BF16 as the release's quantized files keep it
+        if !matches!(cw.t.ty, 0 | 1 | 30) || cw.t.dims[0] as usize != kern || cw.t.dims[1] as usize != d {
             return err("ple_conv1d.weight unexpected");
         }
         let cwv = cw.f32s()?;
