@@ -531,6 +531,14 @@ fn q_mm_on(
 /// y[j][r] = dot_bf16_dbl(row r, x[j]) for n vectors x (n x cols) into y (n x rows), with the rows claimed in chunks
 /// over the pool; each value is the same call on any thread.
 pub fn bf16_mm(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], n: usize) {
+    // x86-64 with AVX2: the same in-order sums, one dot product to a lane (TORC_HC_X86=0 keeps the portable loop)
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_HC_X86", "0"));
+        if *ON {
+            return x86::bf16_mm(m, rows, cols, x, y, n);
+        }
+    }
     // a block of tokens (a prompt) is tiled so each item's rows and tokens stay in cache (TORC_HC_TILE=0 turns it off)
     #[cfg(target_arch = "aarch64")]
     {
@@ -1288,9 +1296,231 @@ impl HcModel {
     }
 }
 
+/// x86-64 with AVX2: bf16_mm with one dot product to a lane. Each lane adds its own products, (bf16 weight x input in
+/// f32) widened to f64, column after column from the first: dot_bf16_dbl_scalar's order, so the bits are x86's as
+/// before. A block of tokens goes eight tokens to a register (the inputs interleaved once), four rows at a time; a lone
+/// token goes eight rows to a register.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+pub(crate) mod x86 {
+    use super::{SyncPtr, bf, dot_bf16_dbl};
+    use core::arch::x86_64::*;
+
+    /// dot_dbl_f16 of one row against eight tokens, a token to a lane: each lane's sum is dot_dbl_f16_scalar's.
+    pub fn dot_dbl_f16_x8(w: &[u16], xs: [&[f32]; 8]) -> [f32; 8] {
+        let n = w.len();
+        assert!(xs.iter().all(|x| x.len() >= n));
+        // SAFETY: AVX2 and FMA are compiled in; i < n bounds every load
+        unsafe {
+            let (mut lo, mut hi) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+            for i in 0..n {
+                let wv = _mm256_set1_ps(kernels::f16_to_f32(*w.get_unchecked(i)));
+                let xv = _mm256_setr_ps(
+                    *xs[0].get_unchecked(i),
+                    *xs[1].get_unchecked(i),
+                    *xs[2].get_unchecked(i),
+                    *xs[3].get_unchecked(i),
+                    *xs[4].get_unchecked(i),
+                    *xs[5].get_unchecked(i),
+                    *xs[6].get_unchecked(i),
+                    *xs[7].get_unchecked(i),
+                );
+                let p = _mm256_mul_ps(wv, xv);
+                lo = _mm256_add_pd(lo, _mm256_cvtps_pd(_mm256_castps256_ps128(p)));
+                hi = _mm256_add_pd(hi, _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(p)));
+            }
+            let mut out = [0.0f32; 8];
+            _mm_storeu_ps(out.as_mut_ptr(), _mm256_cvtpd_ps(lo));
+            _mm_storeu_ps(out.as_mut_ptr().add(4), _mm256_cvtpd_ps(hi));
+            out
+        }
+    }
+
+    /// Rows r0..r0 + R of m against the eight tokens interleaved in xp (xp[i 8 + t] = token t's column i).
+    #[inline(always)]
+    unsafe fn rows_x8<const R: usize>(m: &[u16], r0: usize, cols: usize, xp: &[f32]) -> [[f32; 8]; R] {
+        unsafe {
+            let mut lo = [_mm256_setzero_pd(); R];
+            let mut hi = [_mm256_setzero_pd(); R];
+            let mp = m.as_ptr().add(r0 * cols);
+            let xpp = xp.as_ptr();
+            for i in 0..cols {
+                let xv = _mm256_loadu_ps(xpp.add(i * 8));
+                for r in 0..R {
+                    let w = _mm256_set1_ps(bf(*mp.add(r * cols + i)));
+                    let p = _mm256_mul_ps(w, xv);
+                    lo[r] = _mm256_add_pd(lo[r], _mm256_cvtps_pd(_mm256_castps256_ps128(p)));
+                    hi[r] = _mm256_add_pd(hi[r], _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(p)));
+                }
+            }
+            let mut out = [[0.0f32; 8]; R];
+            for r in 0..R {
+                _mm_storeu_ps(out[r].as_mut_ptr(), _mm256_cvtpd_ps(lo[r]));
+                _mm_storeu_ps(out[r].as_mut_ptr().add(4), _mm256_cvtpd_ps(hi[r]));
+            }
+            out
+        }
+    }
+
+    /// Rows r0..r0 + 8 of m against one token x.
+    #[inline(always)]
+    unsafe fn rows8_one(m: &[u16], r0: usize, cols: usize, x: &[f32]) -> [f32; 8] {
+        unsafe {
+            let (mut lo, mut hi) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+            let mp = m.as_ptr().add(r0 * cols);
+            for i in 0..cols {
+                let w = _mm256_setr_ps(
+                    bf(*mp.add(i)),
+                    bf(*mp.add(cols + i)),
+                    bf(*mp.add(2 * cols + i)),
+                    bf(*mp.add(3 * cols + i)),
+                    bf(*mp.add(4 * cols + i)),
+                    bf(*mp.add(5 * cols + i)),
+                    bf(*mp.add(6 * cols + i)),
+                    bf(*mp.add(7 * cols + i)),
+                );
+                let p = _mm256_mul_ps(w, _mm256_set1_ps(*x.get_unchecked(i)));
+                lo = _mm256_add_pd(lo, _mm256_cvtps_pd(_mm256_castps256_ps128(p)));
+                hi = _mm256_add_pd(hi, _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(p)));
+            }
+            let mut out = [0.0f32; 8];
+            _mm_storeu_ps(out.as_mut_ptr(), _mm256_cvtpd_ps(lo));
+            _mm_storeu_ps(out.as_mut_ptr().add(4), _mm256_cvtpd_ps(hi));
+            out
+        }
+    }
+
+    pub fn bf16_mm(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], n: usize) {
+        assert!(m.len() >= rows * cols && x.len() >= n * cols && y.len() >= n * rows);
+        let yp = SyncPtr::new(y);
+        let ng = n / 8;
+        if ng > 0 {
+            // the full groups of eight tokens, interleaved: group g's column i is xp[g][i 8..i 8 + 8]
+            let mut xp = crate::scratch::buf::<f32>("hc.x86xp", ng * cols * 8);
+            {
+                let pp = SyncPtr::new(&mut xp[..]);
+                crate::pool::par_for(ng, &|g| {
+                    // SAFETY: item g owns group g's slice
+                    let o = unsafe { pp.slice(g * cols * 8, cols * 8) };
+                    for t in 0..8 {
+                        let xr = &x[(g * 8 + t) * cols..(g * 8 + t + 1) * cols];
+                        for i in 0..cols {
+                            o[i * 8 + t] = xr[i];
+                        }
+                    }
+                });
+            }
+            let xp = &xp[..];
+            // items: four rows x one group; consecutive items share a group
+            let nq = rows.div_ceil(4);
+            crate::pool::par_for(ng * nq, &|it| {
+                let (g, q) = (it / nq, it % nq);
+                let (r0, nr) = (q * 4, (rows - q * 4).min(4));
+                let xg = &xp[g * cols * 8..(g + 1) * cols * 8];
+                macro_rules! put {
+                    ($R:literal) => {{
+                        // SAFETY: AVX2 and FMA are compiled in; rows r0..r0 + R exist
+                        let v = unsafe { rows_x8::<$R>(m, r0, cols, xg) };
+                        for r in 0..$R {
+                            for t in 0..8 {
+                                // SAFETY: item it owns rows r0..r0 + nr of group g's tokens
+                                unsafe { *yp.at((g * 8 + t) * rows + r0 + r) = v[r][t] };
+                            }
+                        }
+                    }};
+                }
+                match nr {
+                    4 => put!(4),
+                    3 => put!(3),
+                    2 => put!(2),
+                    _ => put!(1),
+                }
+            });
+        }
+        // the tokens left over (and a lone decode token): eight rows to a register, the last rows one by one
+        let j0 = ng * 8;
+        if j0 < n {
+            let n8 = rows / 8;
+            let items = n8 + (rows % 8 > 0) as usize;
+            crate::pool::par_for(items * (n - j0), &|it| {
+                let (j, c) = (j0 + it / items, it % items);
+                let xj = &x[j * cols..(j + 1) * cols];
+                if c < n8 {
+                    // SAFETY: AVX2 and FMA are compiled in; rows c 8..c 8 + 8 exist
+                    let v = unsafe { rows8_one(m, c * 8, cols, xj) };
+                    for (k, &v) in v.iter().enumerate() {
+                        // SAFETY: item it owns these rows of token j
+                        unsafe { *yp.at(j * rows + c * 8 + k) = v };
+                    }
+                } else {
+                    for r in n8 * 8..rows {
+                        // SAFETY: as above
+                        unsafe { *yp.at(j * rows + r) = dot_bf16_dbl(&m[r * cols..(r + 1) * cols], xj) };
+                    }
+                }
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The x86 bf16_mm gives every (row, token) the bits of dot_bf16_dbl, for blocks with and without leftover tokens,
+    /// lone tokens, row counts that are not multiples of 4 or 8, and the mixer shapes.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    #[test]
+    fn x86_bf16_mm_same_bits() {
+        let _one = crate::pool::one_caller();
+        let mut s = 0x77aa_2026_1205u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for &(rows, cols, n) in
+            &[(260, 8192, 19), (8192, 256, 16), (13, 100, 1), (7, 33, 9), (260, 8192, 1), (128, 2048, 8)]
+        {
+            let m: Vec<u16> = (0..rows * cols).map(|_| (to_bf16(rnd() * 0.05).to_bits() >> 16) as u16).collect();
+            let x: Vec<f32> = (0..n * cols).map(|_| to_bf16(rnd() * 3.0)).collect();
+            let mut y = vec![0.0f32; n * rows];
+            x86::bf16_mm(&m, rows, cols, &x, &mut y, n);
+            for j in 0..n {
+                for r in 0..rows {
+                    let want = dot_bf16_dbl(&m[r * cols..(r + 1) * cols], &x[j * cols..(j + 1) * cols]);
+                    assert_eq!(
+                        y[j * rows + r].to_bits(),
+                        want.to_bits(),
+                        "rows {rows} cols {cols} n {n}: row {r} token {j}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The x86 router dot (eight tokens to a register) gives each token dot_dbl_f16's bits.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    #[test]
+    fn x86_router_same_bits() {
+        let mut s = 0x5eed_2026_1205u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for n in [2048usize, 7, 1] {
+            for _ in 0..20 {
+                let w: Vec<u16> = (0..n).map(|_| kernels::ops::fp32_to_fp16(to_bf16(rnd() * 0.1))).collect();
+                let xs: Vec<Vec<f32>> = (0..8).map(|_| (0..n).map(|_| rnd() * 2.0).collect()).collect();
+                let got = x86::dot_dbl_f16_x8(&w, std::array::from_fn(|t| &xs[t][..]));
+                for t in 0..8 {
+                    assert_eq!(got[t].to_bits(), dot_dbl_f16(&w, &xs[t]).to_bits(), "n {n} token {t}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn bf16_rounding() {

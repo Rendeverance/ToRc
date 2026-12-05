@@ -1655,6 +1655,16 @@ fn moe_tokens_inner(
                         }
                         t0 += 4;
                     }
+                    // x86-64 with AVX2: eight tokens to a register, each lane dot_dbl_f16's own sum
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+                    while t0 + 8 <= n {
+                        let xs = std::array::from_fn(|i| &xn[(t0 + i) * dm..(t0 + i + 1) * dm]);
+                        for (i, v) in crate::hc::x86::dot_dbl_f16_x8(row, xs).into_iter().enumerate() {
+                            // SAFETY: item i owns column e of every token's logits
+                            unsafe { *lp.at((t0 + i) * ne + e) = v };
+                        }
+                        t0 += 8;
+                    }
                     for t in t0..n {
                         // SAFETY: item i owns column e of every token's logits
                         unsafe { *lp.at(t * ne + e) = crate::hc::dot_dbl_f16(row, &xn[t * dm..(t + 1) * dm]) };
