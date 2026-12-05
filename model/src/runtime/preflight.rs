@@ -80,7 +80,10 @@ pub fn check(f: &File) -> Result<Preflight> {
     } else {
         models::gptoss::gptoss::OssHp::from_meta(&f.metadata)?.n_layer as u32
     };
-    if let Some(l) = (0..layers).find(|&l| !has_experts(f, l)) {
+    // the qwen4exp MTP block shipped on its own (the release's mtp-*.gguf sidecar): it holds that one block, not
+    // the model, and loads through TORC_MTP_FILE - the per-layer experts check describes a model
+    let sidecar = f.tensors.iter().any(|t| t.name.ends_with("nextn.eh_proj.weight"));
+    if !sidecar && let Some(l) = (0..layers).find(|&l| !has_experts(f, l)) {
         let which =
             if arch == "gemma4" { " (of Gemma 4, ToRc runs the 26B-A4B, not the dense models yet)" } else { "" };
         return err(format!(

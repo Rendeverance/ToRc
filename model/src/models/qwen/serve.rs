@@ -392,10 +392,12 @@ impl Engine {
     }
 
     /// The prompt, in the chat format of the model loaded (Chat): each format is in its model's folder. `think` is
-    /// whether the reply reasons: only Ling's prompt says so itself, in its system turn.
-    fn prompt(msgs: &[Value], tools: &[Value], think: bool) -> String {
+    /// whether the reply reasons: only Ling's prompt says so itself, in its system turn. `effort` is the reasoning
+    /// effort the request named, only read by the formats that put it in the prompt (Qwen4's).
+    fn prompt(msgs: &[Value], tools: &[Value], think: bool, effort: Option<&str>) -> String {
         match chat() {
             Chat::Qwen => super::chat::prompt(msgs, tools),
+            Chat::Qwen4 => super::chat::prompt4(msgs, tools, think, effort),
             Chat::Glm => crate::models::glm::chat::prompt(msgs, tools),
             Chat::Ernie => crate::models::ernie::chat::prompt(msgs, tools),
             Chat::Kimi => crate::models::moonlight::chat::prompt(msgs, tools),
@@ -953,6 +955,9 @@ impl Engine {
 #[derive(Clone, Copy, PartialEq)]
 enum Chat {
     Qwen,
+    /// Qwen4-35B-A3B (qwen4exp): ChatML like Qwen's, but its first system block is always written and opens with
+    /// the reasoning-effort line the request picked
+    Qwen4,
     Ernie,
     Glm,
     /// LFM2 / LFM2.5: no reasoning opener (llama-server opens its turn with the plain assistant header, thinking on or
@@ -1094,6 +1099,7 @@ impl Engine {
             &defused(&c.msgs, d),
             &defused_tools(&c.tools, d),
             c.think.unwrap_or(self.think_default) && self.reasons,
+            c.effort.as_deref(),
         )
     }
 }
@@ -1163,7 +1169,7 @@ impl Serve for Engine {
         };
         let (prompt, output, reasoning, finish, calls) = self.run(&text, opener, c.max, think, &mut sp, emit)?;
         let calls = match chat() {
-            Chat::Qwen => super::chat::read(&calls, &c.tools),
+            Chat::Qwen | Chat::Qwen4 => super::chat::read(&calls, &c.tools),
             Chat::Glm => crate::models::glm::chat::read(&calls, &c.tools),
             Chat::Ling => crate::models::bailing::chat::read(&calls, &c.tools),
             Chat::Lfm2 => crate::models::lfm2::chat::read(&calls),
@@ -1280,6 +1286,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         Some((Some("deepseek2"), Some("kimi-k2"))) => Chat::Kimi,
         Some((Some("lfm2moe"), _)) => Chat::Lfm2,
         Some((Some("bailingmoe3"), _)) => Chat::Ling,
+        Some((Some("qwen4exp"), _)) => Chat::Qwen4,
         _ => Chat::Qwen,
     });
     // the turn ends: ChatML's end of message, GLM's next role tag, Ling's role end. The Qwen vocabularies have none
@@ -1380,7 +1387,14 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         timed: (0, 0.0, 0.0, 0, 0.0),
     };
     // MTP drafts are on by default for the qwen35moe and qwen3next blocks, and off for qwen4exp's (Flash Next)
-    e.mtp_d = if e.m.mtp_std() { crate::switches::num("TORC_MTP").unwrap_or(8).min(16) } else { 0 };
+    e.mtp_d = if e.m.mtp_std() {
+        crate::switches::num("TORC_MTP").unwrap_or(8).min(16)
+    } else if e.m.has_mtp_hc() {
+        // the qwen4exp sidecar head: off unless TORC_MTP names a width (its drafts ride the hc streams)
+        crate::switches::num("TORC_MTP").unwrap_or(0).min(16)
+    } else {
+        0
+    };
     eprintln!(
         "torc-server: MTP drafts {}",
         if e.mtp_d > 0 { format!("on (up to {} a pass, planned)", e.mtp_d) } else { "off".to_string() }

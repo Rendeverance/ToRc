@@ -424,7 +424,7 @@ impl Bpe {
         let pre = m.str("tokenizer.ggml.pre").unwrap_or("");
         let gpt4o = model == "gpt2" && (pre == "gpt-4o" || pre == "inkling2");
         let (gpt2, marks) = match (model, pre) {
-            ("gpt2", "qwen35") => (true, true),
+            ("gpt2", "qwen35") | ("gpt2", "qwen4") => (true, true),
             ("gpt2", "qwen2")
             | ("gpt2", "glm4")
             | ("gpt2", "lfm2")
@@ -503,7 +503,9 @@ impl Bpe {
             gpt2,
             marks,
             digits,
-            whole_words: llama3,
+            // qwen4 sets llama.cpp's ignore_merges: a word that is a whole vocabulary token is that token, no
+            // merging around it; every other word still merges by rank. Same as the lfm2 (llama3) whole-word path.
+            whole_words: llama3 || pre == "qwen4",
             kimi,
             gpt4o,
             text,
