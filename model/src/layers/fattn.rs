@@ -757,8 +757,17 @@ fn gather_on() -> bool {
 fn gather_block_on() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| !crate::switches::is("TORC_QSA_GATHER_BLOCK", "0"));
+    #[cfg(test)]
+    if TEST_DENSE.load(Ordering::Relaxed) {
+        return false;
+    }
     *ON
 }
+
+/// Tests only: keep prompt blocks on the dense path (the reference the gather is compared with), set while holding
+/// pool::one_caller, which every test that runs attention takes.
+#[cfg(test)]
+static TEST_DENSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The model's default for the tiled path when TORC_ATTN_TILE is unset (set_tile_default).
 static TILE_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3187,6 +3196,10 @@ mod tests {
             (16, 2, 256, true, 40, 1100, 0.8),
             (8, 2, 64, false, 33, 900, 0.5),
             (16, 2, 256, false, 70, 600, 0.1),
+            // a block straddling page boundaries, picks nearly everything (just past the budget), and a long block
+            // big enough for the f32 page copy on the dense side
+            (16, 2, 256, true, 300, 250, 0.98),
+            (16, 2, 128, true, 600, 1500, 0.4),
         ] {
             let m = n + 1;
             let kv = cache(&mut s, nkv, hd, pos0 + m + 3, kv_f16);
@@ -3201,12 +3214,23 @@ mod tests {
             let se = Sel { rows: &rows, nv: &nv, stride, kp };
             let mut gathered = vec![0.0f32; n * qd];
             f.run_block(&kv, &q, qd, n, pos0 as u32, &mut gathered, Some(&se));
+            // the same n tokens with the block gather switched off: every item dense, whatever its tiles
+            TEST_DENSE.store(true, Ordering::Relaxed);
+            let mut dense_all = vec![0.0f32; n * qd];
+            f.run_block(&kv, &q, qd, n, pos0 as u32, &mut dense_all, Some(&se));
+            TEST_DENSE.store(false, Ordering::Relaxed);
+            // and the longer block, kept dense by its token without a selection
             let mut dense = vec![0.0f32; m * qd];
             f.run_block(&kv, &q, qd, m, pos0 as u32, &mut dense, Some(&se));
             for t in 0..n {
+                let g = &gathered[t * qd..(t + 1) * qd];
                 assert!(
-                    gathered[t * qd..(t + 1) * qd].iter().zip(&dense[t * qd..(t + 1) * qd]).all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "nh {nh} hd {hd} n {n} f16 {kv_f16}: token {t} differs gathered v dense"
+                    g.iter().zip(&dense_all[t * qd..(t + 1) * qd]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "nh {nh} hd {hd} n {n} pos0 {pos0} f16 {kv_f16}: token {t} differs gathered v dense (switch)"
+                );
+                assert!(
+                    g.iter().zip(&dense[t * qd..(t + 1) * qd]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "nh {nh} hd {hd} n {n} pos0 {pos0} f16 {kv_f16}: token {t} differs gathered v dense (block)"
                 );
             }
             let r = reference_sel(&f, &kv, &q, n, pos0, Some(&se));
