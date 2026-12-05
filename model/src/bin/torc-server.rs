@@ -912,7 +912,7 @@ fn gone(s: &TcpStream) -> bool {
 /// every 8th piece of the reply (a look is a system call). False once it has gone, which ends the reply
 fn still_there(looks: &mut u32) -> bool {
     *looks += 1;
-    *looks % 8 != 0 || !model::chat::serve::client_gone()
+    !looks.is_multiple_of(8) || !model::chat::serve::client_gone()
 }
 
 /// A request on the model's thread: the routes that need the model, or that change what it starts with next.
