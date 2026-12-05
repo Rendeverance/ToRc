@@ -1440,7 +1440,7 @@ pub(crate) mod x86 {
         let j0 = ng * 8;
         if j0 < n {
             let n8 = rows / 8;
-            let items = n8 + (rows % 8 > 0) as usize;
+            let items = n8 + !rows.is_multiple_of(8) as usize;
             crate::pool::par_for(items * (n - j0), &|it| {
                 let (j, c) = (j0 + it / items, it % items);
                 let xj = &x[j * cols..(j + 1) * cols];
