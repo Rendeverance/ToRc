@@ -645,7 +645,12 @@ impl Serve for Noted<'_> {
         model::status::read_end();
         model::status::write_end();
         let (text, thinking) = model::status::snippet(&opening, &thinking);
-        let r = r?;
+        let mut r = r?;
+        // parallel_tool_calls false (disable_parallel_tool_use in the Messages API): one call at most, as OpenAI and
+        // llama-server answer. The shared engine already ends the reply at its first call; this holds for every engine
+        if !c.parallel {
+            r.calls.truncate(1);
+        }
         st.prompt += pn as u64;
         st.cached += kept as u64;
         st.prompt_s += ps;
@@ -903,6 +908,13 @@ fn gone(s: &TcpStream) -> bool {
     }
 }
 
+/// For a reply that is not streamed nothing is written until it ends, so a client that has gone is found by looking:
+/// every 8th piece of the reply (a look is a system call). False once it has gone, which ends the reply
+fn still_there(looks: &mut u32) -> bool {
+    *looks += 1;
+    *looks % 8 != 0 || !model::chat::serve::client_gone()
+}
+
 /// A request on the model's thread: the routes that need the model, or that change what it starts with next.
 fn run(e: &mut dyn Serve, j: Job) {
     let Job { method, path, body, mut s, waited, client, .. } = j;
@@ -949,7 +961,14 @@ fn run(e: &mut dyn Serve, j: Job) {
                 let n = e.count(&c);
                 return respond(s, "200 OK", "application/json", &json!({"input_tokens": n}).to_string());
             }
+            // while the reply runs, the engine looks at the connection between prompt blocks, and a non-streamed reply
+            // every few tokens, and stops once the client has gone (TORC_CANCEL_ON_CLOSE=0 turns this off). As
+            // llama-server does, a client that has only closed its sending side looks gone here too
+            if let Ok(look) = s.try_clone() {
+                model::chat::serve::set_client_check(Some(Box::new(move || gone(&look))));
+            }
             complete(e, s, a, c);
+            model::chat::serve::set_client_check(None);
         }
     }
 }
@@ -1024,14 +1043,14 @@ fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, c: api::Chat) {
                 }
                 send("data: [DONE]\n\n");
             } else {
-                let (mut reply, mut reasoning) = (String::new(), String::new());
+                let (mut reply, mut reasoning, mut looks) = (String::new(), String::new(), 0u32);
                 match e.reply(&c, &mut |rs, t| {
                     if rs {
                         reasoning.push_str(t)
                     } else {
                         reply.push_str(t)
                     }
-                    true
+                    still_there(&mut looks)
                 }) {
                     Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, calls }) => {
                         let mut msg = json!({"role": "assistant", "content": reply});
@@ -1068,14 +1087,14 @@ fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, c: api::Chat) {
                     }
                 }
             } else {
-                let (mut reply, mut reasoning) = (String::new(), String::new());
+                let (mut reply, mut reasoning, mut looks) = (String::new(), String::new(), 0u32);
                 match e.reply(&c, &mut |rs, t| {
                     if rs {
                         reasoning.push_str(t)
                     } else {
                         reply.push_str(t)
                     }
-                    true
+                    still_there(&mut looks)
                 }) {
                     Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, calls }) => {
                         let j = api::messages_reply(
@@ -1101,7 +1120,9 @@ fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, c: api::Chat) {
         Api::Responses => {
             let mut rs = api::ResponsesStream::new(&name, c.stream, c.show_reasoning);
             send(&rs.start());
-            let r = e.reply(&c, &mut |reasoning, t| send(&rs.delta(reasoning, t)));
+            let mut looks = 0u32;
+            let r =
+                e.reply(&c, &mut |reasoning, t| send(&rs.delta(reasoning, t)) && (c.stream || still_there(&mut looks)));
             match r {
                 Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, calls }) => {
                     let u = api::Usage { prompt: np, cached: e.kept(), output: nr, reasoning: nt };

@@ -78,6 +78,7 @@ pub fn from_responses(req: &Value) -> Chat {
         seed: None,
         presence_penalty: req["presence_penalty"].as_f64().unwrap_or(0.0) as f32,
         frequency_penalty: req["frequency_penalty"].as_f64().unwrap_or(0.0) as f32,
+        parallel: req["parallel_tool_calls"].as_bool().unwrap_or(true),
     }
 }
 

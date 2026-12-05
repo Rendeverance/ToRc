@@ -121,6 +121,7 @@ pub fn from_messages(req: &Value) -> Chat {
         seed: None,
         presence_penalty: 0.0,
         frequency_penalty: 0.0,
+        parallel: !req["tool_choice"]["disable_parallel_tool_use"].as_bool().unwrap_or(false),
     }
 }
 

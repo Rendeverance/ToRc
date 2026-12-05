@@ -40,6 +40,38 @@ pub fn is_bad_request(e: &format::Error) -> bool {
     e.0.starts_with(BAD_REQUEST)
 }
 
+const CLIENT_GONE: &str = "the client closed the connection";
+
+thread_local! {
+    /// The request in progress's look at its connection: true once its client has gone. The server sets it on the
+    /// model's thread before a reply and clears it after, and an engine calls client_gone() on that same thread between
+    /// prompt blocks, so no other thread touches the socket while a reply may be writing to it.
+    static CLIENT_CHECK: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Hands the model's thread the look at the request in progress's connection (None takes it away).
+/// TORC_CANCEL_ON_CLOSE=0 leaves none, and nothing is ever cut short.
+pub fn set_client_check(f: Option<Box<dyn Fn() -> bool>>) {
+    let f = if crate::switches::is("TORC_CANCEL_ON_CLOSE", "0") { None } else { f };
+    CLIENT_CHECK.with(|c| *c.borrow_mut() = f);
+}
+
+/// Whether the client of the request in progress has gone. False when the server has not said (torc-run, tests).
+pub fn client_gone() -> bool {
+    CLIENT_CHECK.with(|c| c.borrow().as_ref().is_some_and(|f| f()))
+}
+
+/// The error a reply ends with when its client left while the prompt was being read: nobody is there to be told, and
+/// the engine keeps what it read (see models/qwen/serve.rs).
+pub fn gone_error() -> format::Error {
+    format::Error(CLIENT_GONE.to_string())
+}
+
+/// Whether an error is a gone_error one.
+pub fn is_gone(e: &format::Error) -> bool {
+    e.0 == CLIENT_GONE
+}
+
 /// How a request's reply picks its tokens: its temperature, top_p, top_k (40 when not given), seed (the time when not
 /// given) and penalties. Temperature 0 with no penalty is greedy.
 pub fn sampling(c: &Chat) -> crate::models::qwen::sample::Sampling {

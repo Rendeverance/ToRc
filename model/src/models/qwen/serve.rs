@@ -84,6 +84,9 @@ struct Engine {
     /// the last reply's own timing: prompt tokens read and the seconds reading them, seconds to the first token going
     /// out, reply tokens and their seconds (the usage chunk's `timings`, as llama-server reports them, plus ttft_ms)
     timed: (usize, f64, f64, usize, f64),
+    /// the request in progress asked for one tool call at most (parallel_tool_calls false): the reply ends at the end
+    /// of its first call
+    one_call: bool,
 }
 
 /// A reply's MTP state: the next pass's first draft and its confidence, and the block's last hidden row; the tokens of
@@ -424,8 +427,10 @@ impl Engine {
     ) -> format::Result<(usize, usize, usize, &'static str, Vec<String>)> {
         self.touched = false;
         let r = self.run_seq(base, opener, max, think, sp, emit);
+        // a client that left while its prompt was read is not an error of the model's: run_seq kept what was read
         if let Err(e) = &r
             && self.touched
+            && !crate::chat::serve::is_gone(e)
         {
             // an error can leave the two machines out of step (a request's replies unread, the worker gone, a pass half
             // done), so the worker gets a new connection and the next request starts its sequence from zero
@@ -657,6 +662,8 @@ impl Engine {
         let ck_min = crate::switches::num::<usize>("TORC_CHECKPOINT_MIN").unwrap_or(512);
         // the last checkpoint both machines took: (position, state)
         let mut good: Option<(usize, crate::Mark)> = None;
+        // where the prompt's reading stopped when its client left (TORC_CANCEL_ON_CLOSE)
+        let mut gone_at = start;
         // the first prompt row whose MTP keys and values are still to fill
         let mut mtp_from = start;
         for &(a, b) in segs {
@@ -690,27 +697,50 @@ impl Engine {
                     Some((b, n)) if total >= n => b,
                     _ => self.block,
                 };
+                // a block read up to p1, `rows` of it: the progress line and TORC_METRICS
+                let mut progress = |p1: usize, rows: usize| {
+                    let (done, el) = (p1 - start, t0.elapsed().as_secs_f64());
+                    crate::status::read_done(done);
+                    let (now, avg) = (rows as f64 / tb.elapsed().as_secs_f64(), done as f64 / el);
+                    // a segment's last pass reads fewer rows than a block: it belongs to the progress line, but it is
+                    // not a block ended and must not become the point the after-the-first-block average starts from
+                    crate::status::read_rate(now, rows == bs);
+                    tb = std::time::Instant::now();
+                    put(
+                        mf,
+                        json!({"event": "progress", "reply": rn, "input_done": done, "input_tokens": total,
+                    "tokens_per_second": now, "tokens_per_second_avg": avg, "elapsed_seconds": el,
+                    "eta_seconds_estimate": (total - done) as f64 / avg}),
+                    );
+                };
                 let r = if let Some(e) = fail {
                     Err(e)
-                } else {
+                } else if self.m.piped() {
                     self.m.prefill_blocks_at(&ids[p..q], p as u32, bs, false, &mut |bi, _| {
                         let p1 = (p + (bi + 1) * bs).min(q);
-                        let (done, el) = (p1 - start, t0.elapsed().as_secs_f64());
-                        crate::status::read_done(done);
-                        let rows = p1 - (p + bi * bs);
-                        let (now, avg) = (rows as f64 / tb.elapsed().as_secs_f64(), done as f64 / el);
-                        // a segment's last pass reads fewer rows than a block: it belongs to the progress line, but
-                        // it is not a block ended and must not become the point the after-the-first-block average
-                        // starts from
-                        crate::status::read_rate(now, rows == bs);
-                        tb = std::time::Instant::now();
-                        put(
-                            mf,
-                            json!({"event": "progress", "reply": rn, "input_done": done, "input_tokens": total,
-                        "tokens_per_second": now, "tokens_per_second_avg": avg, "elapsed_seconds": el,
-                        "eta_seconds_estimate": (total - done) as f64 / avg}),
-                        );
+                        progress(p1, p1 - (p + bi * bs))
                     })
+                } else {
+                    // one machine: the stretch goes a block at a time (the blocks prefill_blocks_at cuts, so the same
+                    // bits), with a look between blocks at whether the client is still there (TORC_CANCEL_ON_CLOSE). A
+                    // client that has gone costs at most the block in progress
+                    let (mut r, mut p0) = (Ok(()), p);
+                    while p0 < q {
+                        if crate::chat::serve::client_gone() {
+                            gone_at = p0;
+                            r = Err(crate::chat::serve::gone_error());
+                            break;
+                        }
+                        let q0 = (p0 + bs).min(q);
+                        r = self
+                            .m
+                            .prefill_blocks_at(&ids[p0..q0], p0 as u32, bs, false, &mut |_, _| progress(q0, q0 - p0));
+                        if r.is_err() {
+                            break;
+                        }
+                        p0 = q0;
+                    }
+                    r
                 };
                 self.m.stream_pull = false;
                 match r {
@@ -718,6 +748,23 @@ impl Engine {
                     Ok(()) => {
                         p = q;
                         tries = 0;
+                    }
+                    // the client left while its prompt was read: the states hold the prompt up to gone_at, a block's
+                    // edge, and are kept as they are, so the same prompt sent again (an agent's retry) goes on from
+                    // there rather than from zero. Not an error to reset from (see run)
+                    Err(e) if crate::chat::serve::is_gone(&e) => {
+                        eprintln!(
+                            "torc-server: reply {rn}: the client closed the connection while the prompt was read; \
+                            stopped at token {gone_at} of {}",
+                            ids.len()
+                        );
+                        self.metric(json!({"event": "cancelled", "reply": rn, "at": gone_at}));
+                        // the MTP block's keys and values over what was read, as for a state about to be saved; if
+                        // that fails, the next request starts from zero instead
+                        let kept = !drafting || self.mtp_fill_to(&ids, start, gone_at).is_ok();
+                        let _ = self.m.take_hidden_log();
+                        self.seen = if kept { ids[..gone_at].to_vec() } else { Vec::new() };
+                        return Err(e);
                     }
                     Err(e) if good.is_some() && tries < 3 => {
                         tries += 1;
@@ -821,6 +868,12 @@ impl Engine {
             } else if Some(t) == self.tool_end && in_tool {
                 in_tool = false;
                 calls.push(String::from_utf8_lossy(&call).into_owned());
+                if self.one_call {
+                    // one call was asked for and it is complete: end here as at a stop token (t not run), so the
+                    // reply does not spend tokens on calls that would be dropped
+                    reason = "stop";
+                    break;
+                }
             } else if in_tool {
                 call.extend(self.tok.decode(t));
             } else if Some(t) == self.reason_start {
@@ -1161,6 +1214,7 @@ impl Serve for Engine {
         } else {
             "<think>\n\n</think>\n\n"
         };
+        self.one_call = !c.parallel;
         let (prompt, output, reasoning, finish, calls) = self.run(&text, opener, c.max, think, &mut sp, emit)?;
         let calls = match chat() {
             Chat::Qwen => super::chat::read(&calls, &c.tools),
@@ -1378,6 +1432,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         mtp_d: 0,
         pl: crate::plan::planner(),
         timed: (0, 0.0, 0.0, 0, 0.0),
+        one_call: false,
     };
     // MTP drafts are on by default for the qwen35moe and qwen3next blocks, and off for qwen4exp's (Flash Next)
     e.mtp_d = if e.m.mtp_std() { crate::switches::num("TORC_MTP").unwrap_or(8).min(16) } else { 0 };

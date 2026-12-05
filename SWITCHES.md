@@ -135,6 +135,7 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_STATUS_NAMES` | setting | names for addresses on the status page, as `192.0.2.10=desk, 192.0.2.11=laptop`; an address not listed is shown as it is |
 | `TORC_HOST` | setting | the address the server listens on (default: this machine only). Set `TORC_API_KEY` whenever it opens the server to a network |
 | `TORC_API_KEY` | setting | the key another machine's requests must carry, as `Authorization: Bearer` or `x-api-key`. This machine's requests never need it |
+| `TORC_CANCEL_ON_CLOSE` | setting | `0`: a request whose client closes the connection is served to the end anyway. By default the server looks between prompt blocks, and every few tokens of a reply, and stops once the client has gone (what is read of the prompt is kept for a request that comes back with it). As llama-server does, a client that closes only its sending side and waits for the reply looks gone too; such a client needs `0` |
 | `TORC_IDLE_SAVE`, `TORC_IDLE_SAVE_MIN` | setting | seconds without a request before the current chat's state is saved (default 60, `0` never); the fewest prompt tokens a one-message chat needs to be saved then (default 8192) |
 | `TORC_MARKS`, `TORC_MARK_DIR` | setting | saved conversation states kept per machine (default 16) |
 | `TORC_TOKENIZER`, `TORC_VOCAB_MAP`, `TORC_NGRAM_IDMAP` | setting | a vocabulary-sliced model's original tokenizer and id maps |
