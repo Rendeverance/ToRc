@@ -650,8 +650,9 @@ mod tests {
         }
     }
 
-    /// x86::dot gives dot_scalar's bits: both types, random blocks with the extremes (weights at -128 and 127, planes at
-    /// -128 and 127, zero and tiny scales), and the lengths the mixers use (2048 / 8192 columns, 256 rank) and odd ones.
+    /// x86::dot gives dot_scalar's bits: both types, random blocks with the extremes (weights at -128 and 127,
+    /// planes at -128 and 127, zero and tiny scales), and the mixers' lengths (2048 / 8192 columns, 256 rank) and
+    /// odd ones.
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
     #[test]
     fn x86_dot_same_bits_as_scalar() {
