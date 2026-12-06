@@ -67,7 +67,10 @@ with `torc convert-gguf`; the GGUF has no MTP block, so drafting uses one from a
 
 | | short | 1k | 4k | 8k | 16k | 32k |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|
-| CPU + NPU | 70.8 / 19 | 74.3 / 17.3 | 83.5 / 17.3 | 62.2 / 16.1 | 68.6 / 16.1 | 53.6 / 15.6 |
+| CPU + NPU | 61.8 / 17.3 | 78.7 / 18.0 | 90.2 / 18.1 | 67.0 / 16.2 | 83.9 / 11.7 | 77.9 / 15.3 |
+
+One measured request a size here (after a warm-up), so these move more between runs than the medians elsewhere in
+this file.
 
 **Workstation: Core i9-13900K (8P + 16E), 96 GB DDR5-6000, 16 threads**
 
