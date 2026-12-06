@@ -16,6 +16,50 @@ configured to take a share of a long prompt's attention only. The two-machine ta
 since llama.cpp's RPC is not a directly comparable setup. Write speed will depend on how predictable the reply is:
 code, prose and so on will produce different speeds.
 
+## Qwen4-35B-A3B (Q4_K_M)
+
+Qwen's Q4_K_M GGUF, converted with `torc convert-gguf`. Tuned with Auto-tune on each machine (where the defaults were
+already the best it found, the rows are the same as untuned).
+
+**One Snapdragon X mini PC: X1-26-100 (8 Oryon cores), 32 GB, Hexagon NPU, Adreno X1-45**
+
+| | short | 1k | 4k | 8k | 16k | 32k |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU | 89.5 / 24.9 | 90.8 / 24.8 | 86.3 / 23.8 | 84.1 / 23.7 | 80.1 / 23.1 | 74.7 / 21.8 |
+| CPU + NPU | 100 / 24.8 | 101 / 24.9 | 95.6 / 23.7 | 92.7 / 23.5 | 87.9 / 22.8 | 81.7 / 21.7 |
+| CPU + GPU (Adreno X1-45) | 90.0 / 24.3 | 91.8 / 24.6 | 86.6 / 24.2 | 84.5 / 23.9 | 80.2 / 23.3 | 75.1 / 21.9 |
+| CPU + NPU + GPU (Adreno X1-45) | 99.4 / 24.8 | 101 / 25.0 | 94.6 / 23.8 | 91.6 / 23.4 | 87.3 / 23.0 | 81.3 / 21.7 |
+| llama.cpp (CPU, 8 threads) | 79.0 / 18.9 | 87.7 / 19.8 | 88.2 / 19.3 | 84.0 / 18.0 | 76.0 / 16.5 | 63.6 / 17.1 |
+
+**Two Snapdragon X mini PCs over USB4: the same, 32 GB each**
+
+| | short | 1k | 4k | 8k | 16k | 32k |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU | 142 / 22.9 | 156 / 23.0 | 159 / 21.5 | 156 / 21.3 | 147 / 21.1 | 138 / 19.8 |
+| CPU + NPU | 153 / 23.1 | 165 / 22.6 | 174 / 22.2 | 169 / 21.9 | 160 / 21.0 | 149 / 20.2 |
+
+**Laptop: Ryzen 7 7840HS (8 cores), 32 GB DDR5-5600, Radeon 780M (integrated), RTX 4070 Laptop 8 GB**
+
+The model (about 33 GB) is bigger than this laptop's memory, so part of it is read from the SSD as it goes.
+
+| | short | 1k | 4k | 8k | 16k |
+|---|:-:|:-:|:-:|:-:|:-:|
+| CPU | 58.3 / 11.4 | 58.5 / 10.5 | 58.9 / 10.4 | 58.2 / 10.4 | 57.0 / 10.1 |
+| CPU + GPU (Radeon 780M, integrated) | 42.9 / 6.2 | 51.8 / 8.0 | 58.3 / 10.0 | 56.0 / 9.8 | 51.2 / 9.6 |
+
+**Workstation: Core i9-13900K (8P + 16E), 96 GB DDR5-6000**
+
+| | short | 1k | 4k | 8k | 16k | 32k |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU, 16 threads | 123 / 20.5 | 125 / 20.5 | 121 / 20.0 | 118 / 19.9 | 113 / 19.7 | 106 / 19.2 |
+| CPU + GPU (Radeon AI PRO R9700*), 16 threads | 122 / 20.5 | 125 / 20.5 | 120 / 20.1 | 119 / 20.0 | 115 / 19.7 | 109 / 19.2 |
+| CPU, 24 threads | 130 / 20.1 | - | - | - | 123 / 19.5 | - |
+| llama.cpp (CPU, 8 threads) | 108 / 18.5 | 111 / 18.2 | 107 / 17.7 | 101 / 17.2 | 90.6 / 16.7 | 75.4 / 16.5 |
+| llama.cpp (CPU, 16 threads) | 95.8 / 17.7 | - | - | - | 82.5 / 16.0 | - |
+| llama.cpp (CPU, 24 threads) | 124 / 18.3 | - | - | - | 98.6 / 16.5 | - |
+
+*The R9700 takes a share of attention only; the experts stay on the CPU.
+
 ## Qwen3.8 Flash Next on two boxes!!! (IQ4_NL)
 
 Read / write, tokens per second. A 107 GB model on two mini PCs with 64 GB of RAM between them: the experts that
@@ -27,6 +71,17 @@ with `torc convert-gguf`; the GGUF has no MTP block, so drafting uses one from a
 | | short | 1k | 4k | 8k | 16k | 32k |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|
 | CPU + NPU | 70.8 / 19 | 74.3 / 17.3 | 83.5 / 17.3 | 62.2 / 16.1 | 68.6 / 16.1 | 53.6 / 15.6 |
+
+**Workstation: Core i9-13900K (8P + 16E), 96 GB DDR5-6000, 16 threads**
+
+Without drafting (no MTP file). The experts that don't fit in memory are read from the SSD as they are needed.
+
+| | short | 1k | 4k | 8k | 16k | 32k |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU | 54.4 / 11.4 | 55.5 / 11.4 | 53.7 / 11.2 | 52.8 / 11.2 | 51.2 / 11.0 | 48.8 / 10.7 |
+| CPU + GPU (Radeon AI PRO R9700*) | 54.4 / 11.4 | 55.5 / 11.3 | 53.8 / 11.2 | 50.7 / 11.1 | 49.2 / 11.0 | 47.0 / 10.7 |
+
+*The R9700 takes a share of attention only; the experts stay on the CPU.
 
 ## Inkling 2 Mini (IQ4_NL)
 
