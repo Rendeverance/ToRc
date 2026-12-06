@@ -252,11 +252,11 @@ pub mod x86 {
     }
 
     /// Rows r0..r1 (row r at w[r * rb..]) against nv input vectors of nb blocks (BlockX x for the scales, xw = widen
-    /// of the same blocks), into y[j * ys + r]: every one dot's bits. A row's block is loaded and widened once for all
-    /// nv vectors, and a vector's planes come widened; the two integer sums of a block (q1's, and q2's times 256 plus
-    /// q3's, exact in i32 either way) go to their lanes with one horizontal add. With kb > 0 the blocks are walked kb at
-    /// a time with every (row, vector) accumulator carried between pieces (at most 256 pairs), so a piece of rows and
-    /// inputs stays in L1. The float steps per (row, vector) are dot's, in block order.
+    /// of the same blocks), into y[j * ys + r]: every one dot's bits. A row's block is loaded and widened once for
+    /// all nv vectors, and a vector's planes come widened; the two integer sums of a block (q1's, and q2's times 256
+    /// plus q3's, exact in i32 either way) go to their lanes with one horizontal add. With kb > 0 the blocks are
+    /// walked kb at a time with every (row, vector) accumulator carried between pieces (at most 256 pairs), so a
+    /// piece of rows and inputs stays in L1. The float steps per (row, vector) are dot's, in block order.
     ///
     /// # Safety
     /// AVX2 and FMA must be present (they are compiled in where this module exists); y must be valid for those
@@ -805,9 +805,9 @@ mod tests {
         }
     }
 
-    /// x86::rows gives every (row, vector) dot_scalar's bits: both types, extremes as in x86_dot_same_bits_as_scalar,
-    /// whole rows and pieces of 16 blocks (and a piece that doesn't divide the row), one vector and several, a row range
-    /// that starts past 0.
+    /// x86::rows gives every (row, vector) dot_scalar's bits: both types, extremes as in
+    /// x86_dot_same_bits_as_scalar, whole rows and pieces of 16 blocks (and a piece that doesn't divide the row), one
+    /// vector and several, a row range that starts past 0.
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
     #[test]
     fn x86_rows_same_bits_as_scalar() {
