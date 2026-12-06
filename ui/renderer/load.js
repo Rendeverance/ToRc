@@ -65,7 +65,7 @@ function openLoader() {
     if (hint) hint.textContent = text;
   };
   visionFor(s.lastModel);
-  const threadChoices = ['auto', 2, 4, 6, 8, 10, 12, 16].map((v) => [String(v), String(v)]);
+  const threadChoices = ['auto', 2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32].map((v) => [String(v), String(v)]);
   const threads = select(threadChoices, String(s.threads), (v) => setSettings({ threads: v }));
   body.append(
     group('Model', [
@@ -89,7 +89,7 @@ function openLoader() {
         'Auto uses every core of the fastest kind',
         threads,
         'Auto is usually right. On a CPU with fast and slow cores it uses the fast ones. Set a number to hold ' +
-        'some cores back for other work.',
+        'some cores back for other work, or to try the slow cores as well (more than this machine has uses them all).',
       ),
     ]),
   );
