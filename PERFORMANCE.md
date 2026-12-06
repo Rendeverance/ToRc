@@ -53,10 +53,7 @@ The model (about 33 GB) is bigger than this laptop's memory, so part of it is re
 |---|:-:|:-:|:-:|:-:|:-:|:-:|
 | CPU, 16 threads | 123 / 20.5 | 125 / 20.5 | 121 / 20.0 | 118 / 19.9 | 113 / 19.7 | 106 / 19.2 |
 | CPU + GPU (Radeon AI PRO R9700*), 16 threads | 122 / 20.5 | 125 / 20.5 | 120 / 20.1 | 119 / 20.0 | 115 / 19.7 | 109 / 19.2 |
-| CPU, 24 threads | 130 / 20.1 | - | - | - | 123 / 19.5 | - |
-| llama.cpp (CPU, 8 threads) | 108 / 18.5 | 111 / 18.2 | 107 / 17.7 | 101 / 17.2 | 90.6 / 16.7 | 75.4 / 16.5 |
 | llama.cpp (CPU, 16 threads) | 95.8 / 17.7 | - | - | - | 82.5 / 16.0 | - |
-| llama.cpp (CPU, 24 threads) | 124 / 18.3 | - | - | - | 98.6 / 16.5 | - |
 
 *The R9700 takes a share of attention only; the experts stay on the CPU.
 
