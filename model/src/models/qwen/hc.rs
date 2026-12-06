@@ -509,13 +509,13 @@ fn q_mm_on(
     // inputs stay close in cache instead of being re-read from L2 for every row. TORC_MIX_KB=0 turns it off
     static KB: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::switches::num("TORC_MIX_KB").unwrap_or(16));
-    // TORC_MIX_MM=1 (ARM with FEAT_I8MM): a prompt's products with SMMLA, two rows and two tokens at a time, with the
-    // same bits (kernels::mix::neon::rows_mm). The tokens are paired up once here, over the pool, for every task. Not
-    // for a matrix of a few rows (the inject's 4) or a short block (an MTP check of 2 tokens), where pairing the inputs
-    // would cost more than the products
+    // ARM with FEAT_I8MM (TORC_MIX_MM=0 turns it off): a prompt's products with SMMLA, two rows and two tokens at a
+    // time, with the same bits (kernels::mix::neon::rows_mm). The tokens are paired up once here, over the pool, for
+    // every task. Not for a matrix of a few rows (the inject's 4) or a short block (an MTP check of 2 tokens), where
+    // pairing the inputs would cost more than the products
     #[cfg(target_arch = "aarch64")]
     static MM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        crate::switches::on("TORC_MIX_MM") && std::arch::is_aarch64_feature_detected!("i8mm")
+        !crate::switches::is("TORC_MIX_MM", "0") && std::arch::is_aarch64_feature_detected!("i8mm")
     });
     #[cfg(target_arch = "aarch64")]
     let xi = (*MM && n >= 32 && rows >= 64).then(|| {

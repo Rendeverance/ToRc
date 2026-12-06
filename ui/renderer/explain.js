@@ -71,7 +71,7 @@ window.EXPLAIN = {
     'Fast attention: set 1 and long prompts read faster. It should stay accurate (its scores differ from the ' +
     'default by about 3e-5 of the largest), but I’m still testing it, so it’s off by default and replies ' +
     'can differ a little from the default’s.',
-  TORC_MIX_MM: 'For Flash Next models on ARM with i8mm. Set 1 and a prompt’s mixer products use SMMLA. Prompts only.',
+  TORC_MIX_MM: 'For Flash Next models on ARM with i8mm. On by default: a prompt’s mixer products use SMMLA, with the same results. Set 0 to turn it off.',
   TORC_X86_PF_BLOCKS: 'On x86, how far ahead the kernels prefetch, in blocks. 16 by default, 0 turns it off.',
   TORC_LARGE_PAGES:
     'Large pages for the expert cache. On by default on Windows, where your account needs the "Lock ' +
