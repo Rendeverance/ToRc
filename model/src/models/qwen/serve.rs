@@ -1374,8 +1374,8 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         _ => super::chat::CALL_TAGS,
     };
     let (e_tok_find_open, e_tok_find_close) = (tok.find(open_tag), tok.find(close_tag));
-    // on one machine the NPU's hot experts come from this machine's own usage of the model (npu.rs)
-    crate::npu::own_usage(!crate::switches::given("TORC_PIPE"));
+    // the NPU's hot experts come from this machine's own usage of the model (npu.rs), on one machine or two
+    crate::npu::own_usage(true);
     let m = crate::Model::load(path, ctx as u32).unwrap_or_else(|e| {
         eprintln!("torc-server: {e}");
         std::process::exit(1)

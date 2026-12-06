@@ -2140,8 +2140,9 @@ impl crate::pipe::Worker for Model {
         self.w.cache.as_ref().map(|c| c.stats())
     }
     fn usage_flush(&self) {
-        if let Some(c) = &self.w.cache {
-            c.usage_flush();
+        match &self.w.cache {
+            Some(c) => c.usage_flush(),
+            None => crate::npu::usage_flush(&self.w, self.h.n_layer, self.h.n_expert),
         }
     }
 }

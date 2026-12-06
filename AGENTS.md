@@ -103,9 +103,9 @@ Change one thing at a time and measure each change (section 7). In this order:
    Qwen3.6-35B and the other Qwen3.5 / 3.6 MoE models (arch `qwen35moe`) and off for the rest; try `1` on them.
    Any machine: `TORC_ATTN_FAST=1` (fast attention) reads long prompts faster. It should stay accurate (scores within
    about 3e-5 of the largest) but is still in testing: off by default, replies can differ a little.
-4. Snapdragon X NPU: `TORC_NPU=1` reads prompts faster. On one machine torc-server counts the experts in use and the NPU
-   takes the most used ones from the next load on (the first session is slower than later ones; `TORC_NPU_HOT=0` turns
-   that off). It is not bit-exact, so it only touches prompts, never replies. Run `npucheck` first. On one machine
+4. Snapdragon X NPU: `TORC_NPU=1` reads prompts faster. torc-server counts the experts in use and the NPU takes the most
+   used ones from the next load on (the first session is slower than later ones; `TORC_NPU_HOT=0` turns that off). On
+   two machines each one does this for its own layers. It is not bit-exact, so it only touches prompts, never replies. Run `npucheck` first. On one machine
    with a `qwen35moe` model held whole in memory, the NPU's defaults are blocks of 1024 and 32 hot experts a layer
    (16 without 8 GB to spare); other models keep 256 and 16.
 5. GPU (in the release zips, or built with the gpu feature): `TORC_GPU_ATTN=1` shares long prompts' attention between the GPU and the CPU,

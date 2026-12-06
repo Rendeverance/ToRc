@@ -69,6 +69,8 @@ fn main() {
     // (its machines take TORC_CACHE_LAYERS when they need a share, as one machine does)
     if args.iter().any(|a| a.starts_with("serve-pipe=")) && !inkling {
         model::pipe::set_worker();
+        // its NPU's hot experts come from this machine's usage of its own layers, as torc-server's do
+        model::npu::own_usage(true);
     }
     let raw = match pos.get(1) {
         Some(p) => std::fs::read(p).unwrap_or_else(|e| {

@@ -41,8 +41,8 @@ window.EXPLAIN = {
   TORC_NPU_DIR: 'Where the ggml build for the NPU is. The NPU path needs it, and GUIDE.md says how to get it.',
   TORC_GEMMA_NPU: 'Which parts of a Gemma model go to the NPU.',
   TORC_NPU_PROFILE:
-    'A usage file to take the NPU’s hot experts from. On one machine you don’t need it: the engine ' +
-    'learns which experts your work uses most and gives those to the NPU from the next time the model loads.',
+    'A usage file to take the NPU’s hot experts from. You don’t need it: the engine learns which experts ' +
+    'your work uses most and gives those to the NPU from the next time the model loads, on one machine or two.',
   TORC_NPU_HOT:
     'How many hot experts a layer the NPU gets. 16 by default (32 for the Qwen3.6-35B on one machine with ' +
     'memory to spare), 0 for none.',
