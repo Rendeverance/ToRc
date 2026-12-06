@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/Rendeverance/ToRc/actions/workflows/ci.yml/badge.svg)](https://github.com/Rendeverance/ToRc/actions/workflows/ci.yml) [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#licence) [![Release](https://img.shields.io/github/v/release/Rendeverance/ToRc)](https://github.com/Rendeverance/ToRc/releases/latest) [![Works with ToolFunnel](https://img.shields.io/badge/works%20with-ToolFunnel-8250df)](https://github.com/Rendeverance/toolfunnel)
 
-***Now supports Qwen3.6-35B vision, Inkling 2 Mini and Ling-3.0-tiny***
+***Now supports Qwen4-35B-A3B, Qwen3.6-35B vision, Inkling 2 Mini and Ling-3.0-tiny***
 
 *By Rendeverance.*
 
@@ -74,6 +74,7 @@ on your hardware.
 | Model | Architecture | Tool calls written in |
 |---|---|---|
 | Qwen3.6-35B-A3B (reads pictures too, with its mmproj file) | `qwen35moe` | Qwen3.5's format |
+| Qwen4-35B-A3B | `qwen4exp` | Qwen3.5's format |
 | Qwen3-30B-A3B | `qwen3moe` | Qwen3.5's format |
 | Qwen3.8 Flash Next (larger than RAM, two boxes) | `qwen4exp` | Qwen3.5's format |
 | Qwen3-Next 80B, Qwen3.5 122B | `qwen3next` | Qwen3.5's format |
@@ -138,6 +139,9 @@ Qwen3.6-35B-A3B Q4_0, **<ins>a 4k-token prompt</ins>** and a 128-token reply, in
 
 The top row is two machines working together. On one machine, expect the second row, a little lower if its clocks drop
 under a long load (thermals: we haven't seen that on the IdeaCentre mini PCs, but it can happen on a laptop).
+
+**New: Qwen4-35B-A3B (Q4_K_M), a 4k-token prompt: 174 tokens a second reading and 22 writing on the same two boxes
+with their NPUs, 96 and 24 on one of them, and 121 and 20 on a Core i9-13900K.**
 
 **Bigger than memory: Qwen3.8 Flash Next, a 107 GB file, on the same two boxes with 64 GB of RAM between them, the
 experts that don't fit read from the SSDs as they are needed. About 69 tokens a second reading a 16k-token prompt and
