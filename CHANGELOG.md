@@ -28,8 +28,8 @@
   found; on a laptop (Ryzen 7840HS) it doubles writing (5.6 to 11.2 tok/s) and on two boxes it reads about 3% faster.
 - Qwen4's MTP draft head comes as its own file (`mtp-Qwen4-35B-A3B-Q8_0.gguf`): point `TORC_MTP_FILE` at it and set
   `TORC_MTP`. It's off by default, as it didn't write any faster on the replies we tried.
-- PERFORMANCE.md now has Qwen4-35B-A3B tables (13900K, laptop, one and two Snapdragon X boxes) and Flash Next
-  figures for the 13900K.
+- PERFORMANCE.md now has Qwen4-35B-A3B tables (13900K, laptop, one and two Snapdragon X boxes) and new Flash Next
+  figures for the 13900K and two boxes.
 
 Known: pull mode (`TORC_PIPE_PULL=1`, the reply on one machine) isn't there yet for Qwen4 and Flash Next; on two
 machines they use both for the whole chat.
