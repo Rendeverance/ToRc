@@ -507,7 +507,6 @@ fn q_mm_on(
     let nt = n.div_ceil(TB);
     // and each task's rows are walked in pieces of KB blocks against its TB inputs (kernels::mix::neon::rows), so the
     // inputs stay close in cache instead of being re-read from L2 for every row. TORC_MIX_KB=0 turns it off
-    #[cfg(target_arch = "aarch64")]
     static KB: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::switches::num("TORC_MIX_KB").unwrap_or(16));
     // TORC_MIX_MM=1 (ARM with FEAT_I8MM): a prompt's products with SMMLA, two rows and two tokens at a time, with the
@@ -534,6 +533,30 @@ fn q_mm_on(
         });
         xi
     });
+    // x86-64 with AVX2: every input's planes widened to 16 bits once (kernels::mix::x86::widen), for x86::rows, which
+    // loads and widens each row's block once for all of a task's vectors. TORC_MIX_X86_ROWS=0 keeps one dot a (row,
+    // vector)
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    let xw = {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| !crate::switches::is("TORC_MIX_X86_ROWS", "0"));
+        ON.then(|| {
+            use kernels::mix::x86::WIDE;
+            let mut xw = crate::scratch::buf::<i16>("hc.mixwide", n * nb * WIDE);
+            let wp = SyncPtr::new(&mut xw[..]);
+            let one = |j: usize| {
+                // SAFETY: item j owns vector j's widened blocks
+                let o = unsafe { wp.slice(j * nb * WIDE, nb * WIDE) };
+                kernels::mix::x86::widen(&x[j * nb..(j + 1) * nb], o);
+            };
+            if n < 2 {
+                (0..n).for_each(one);
+            } else {
+                crate::pool::par_for(n, &one);
+            }
+            xw
+        })
+    };
     let yp = SyncPtr::new(y);
     let nrc = rows.div_ceil(chunk);
     let tm = token_major();
@@ -575,6 +598,27 @@ fn q_mm_on(
                     kb,
                 ),
             }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+        if let Some(xw) = &xw {
+            // SAFETY: AVX2 and FMA are compiled in; item i owns rows r0..r1 of vectors j0..j1's outputs
+            unsafe {
+                kernels::mix::x86::rows(
+                    ty,
+                    data,
+                    rb,
+                    r0,
+                    r1,
+                    &x[j0 * nb..j1 * nb],
+                    &xw[j0 * nb * kernels::mix::x86::WIDE..j1 * nb * kernels::mix::x86::WIDE],
+                    nb,
+                    j1 - j0,
+                    yp.at(j0 * rows),
+                    rows,
+                    if j1 - j0 > 1 { *KB } else { 0 },
+                )
+            };
+            return;
         }
         #[cfg(not(target_arch = "aarch64"))]
         for r in r0..r1 {

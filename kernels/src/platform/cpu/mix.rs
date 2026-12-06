@@ -234,6 +234,111 @@ pub mod x86 {
             (a[0] + a[1]) + (a[2] + a[3])
         }
     }
+
+    /// i16 values per input block in `widen`'s layout: the three planes, each as its first and second 16 values.
+    pub const WIDE: usize = 96;
+
+    /// Each input block's three planes widened to 16 bits once (q1 0-15, q1 16-31, q2 0-15, .., q3 16-31), so the
+    /// rows that read the same inputs don't widen them again. o holds x.len() * WIDE values.
+    pub fn widen(x: &[BlockX], o: &mut [i16]) {
+        assert!(o.len() >= x.len() * WIDE);
+        for (xb, ob) in x.iter().zip(o.chunks_exact_mut(WIDE)) {
+            for (p, q) in [&xb.q1, &xb.q2, &xb.q3].into_iter().enumerate() {
+                for i in 0..32 {
+                    ob[p * 32 + i] = q[i] as i16;
+                }
+            }
+        }
+    }
+
+    /// Rows r0..r1 (row r at w[r * rb..]) against nv input vectors of nb blocks (BlockX x for the scales, xw = widen
+    /// of the same blocks), into y[j * ys + r]: every one dot's bits. A row's block is loaded and widened once for all
+    /// nv vectors, and a vector's planes come widened; the two integer sums of a block (q1's, and q2's times 256 plus
+    /// q3's, exact in i32 either way) go to their lanes with one horizontal add. With kb > 0 the blocks are walked kb at
+    /// a time with every (row, vector) accumulator carried between pieces (at most 256 pairs), so a piece of rows and
+    /// inputs stays in L1. The float steps per (row, vector) are dot's, in block order.
+    ///
+    /// # Safety
+    /// AVX2 and FMA must be present (they are compiled in where this module exists); y must be valid for those
+    /// writes, with nothing else touching them in the meantime.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rows(
+        ty: u32,
+        w: &[u8],
+        rb: usize,
+        r0: usize,
+        r1: usize,
+        x: &[BlockX],
+        xw: &[i16],
+        nb: usize,
+        nv: usize,
+        y: *mut f32,
+        ys: usize,
+        kb: usize,
+    ) {
+        let bs = block_bytes(ty).expect("mixer type");
+        assert!(ty == Q8_0 || ty == IQ4_NL);
+        assert!(rb >= bs * nb && w.len() >= rb * r1 && x.len() >= nb * nv && xw.len() >= nb * nv * WIDE);
+        const MAXP: usize = 256;
+        assert!(nv <= MAXP);
+        let piece = if kb > 0 && (r1 - r0) * nv <= MAXP { kb.min(nb) } else { nb };
+        let split = piece < nb;
+        unsafe {
+            let tbl = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+            let mut accs = [_mm_setzero_ps(); MAXP];
+            let mut rr = r0;
+            // without pieces, a row at a time (its vectors' accumulators in the first nv slots)
+            while rr < r1 {
+                let (ra, rz) = if split { (r0, r1) } else { (rr, rr + 1) };
+                for a in accs[..(rz - ra) * nv].iter_mut() {
+                    *a = _mm_setzero_ps();
+                }
+                let mut b0 = 0;
+                while b0 < nb {
+                    let b1 = (b0 + piece).min(nb);
+                    for r in ra..rz {
+                        let wp = w.as_ptr().add(r * rb);
+                        let acc = &mut accs[(r - ra) * nv..(r - ra + 1) * nv];
+                        for b in b0..b1 {
+                            let (wv, d) = weights(ty, wp.add(b * bs), tbl);
+                            let wl = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(wv));
+                            let wh = _mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(wv));
+                            for (j, a) in acc.iter_mut().enumerate() {
+                                let xp = xw.as_ptr().add((j * nb + b) * WIDE) as *const __m256i;
+                                let pl = |p: usize| {
+                                    _mm256_add_epi32(
+                                        _mm256_madd_epi16(wl, _mm256_loadu_si256(xp.add(2 * p))),
+                                        _mm256_madd_epi16(wh, _mm256_loadu_si256(xp.add(2 * p + 1))),
+                                    )
+                                };
+                                let (s1, s2, s3) = (pl(0), pl(1), pl(2));
+                                let c = _mm256_add_epi32(_mm256_slli_epi32::<8>(s2), s3);
+                                // per half: [s1 pairs 0+1, 2+3 | c pairs 0+1, 2+3]; the halves' low and high 64 bits
+                                // give lanes 0-3 of q1's sums and of c's (lanes() for each)
+                                let h = _mm256_hadd_epi32(s1, c);
+                                let (lo, hi) = (_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h));
+                                let i1 = _mm_unpacklo_epi64(lo, hi);
+                                let ic = _mm_unpackhi_epi64(lo, hi);
+                                let sc = d * x[j * nb + b].c;
+                                let sc1 = sc * 65536.0;
+                                *a = _mm_fmadd_ps(_mm_cvtepi32_ps(i1), _mm_set1_ps(sc1), *a);
+                                *a = _mm_fmadd_ps(_mm_cvtepi32_ps(ic), _mm_set1_ps(sc), *a);
+                            }
+                        }
+                    }
+                    b0 = b1;
+                }
+                for r in ra..rz {
+                    for j in 0..nv {
+                        let mut a = [0.0f32; 4];
+                        _mm_storeu_ps(a.as_mut_ptr(), accs[(r - ra) * nv + j]);
+                        *y.add(j * ys + r) = (a[0] + a[1]) + (a[2] + a[3]);
+                    }
+                }
+                rr = rz;
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -695,6 +800,72 @@ mod tests {
                     // SAFETY: AVX2 and FMA are compiled in
                     let got = unsafe { x86::dot(ty, &w, &x) };
                     assert_eq!(got.to_bits(), dot_scalar(ty, &w, &x).to_bits(), "ty {ty} nb {nb} trial {trial}");
+                }
+            }
+        }
+    }
+
+    /// x86::rows gives every (row, vector) dot_scalar's bits: both types, extremes as in x86_dot_same_bits_as_scalar,
+    /// whole rows and pieces of 16 blocks (and a piece that doesn't divide the row), one vector and several, a row range
+    /// that starts past 0.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    #[test]
+    fn x86_rows_same_bits_as_scalar() {
+        let mut s = 0x7e57_2026_1206_u64;
+        for ty in [Q8_0, IQ4_NL] {
+            let bs = block_bytes(ty).unwrap();
+            for &(nb, nrows, nv, kb) in
+                &[(256usize, 7usize, 16usize, 16usize), (257, 5, 3, 16), (8, 9, 16, 16), (8, 4, 1, 0), (64, 3, 5, 0)]
+            {
+                for trial in 0..6 {
+                    let rb = nb * bs;
+                    let mut w = vec![0u8; nrows * rb];
+                    for blk in w.chunks_exact_mut(bs) {
+                        let f = (0.001 + 0.03 * lcg(&mut s).abs()).to_bits();
+                        let d = ((((f >> 23) & 0xff) + 15 - 127) << 10 | ((f >> 13) & 0x3ff)) as u16;
+                        blk[..2].copy_from_slice(&d.to_le_bytes());
+                        for v in &mut blk[2..] {
+                            *v = match trial % 4 {
+                                0 => 0x80,
+                                1 => 0x7f,
+                                _ => (lcg(&mut s) * 128.0) as i32 as i8 as u8,
+                            };
+                        }
+                    }
+                    let mut x = vec![BlockX::default(); nb * nv];
+                    for xb in x.iter_mut() {
+                        xb.c = match trial % 5 {
+                            0 => 0.0,
+                            1 => 1e-30,
+                            _ => lcg(&mut s).abs() * 1e-6,
+                        };
+                        for i in 0..32 {
+                            let pick = |s: &mut u64| match trial % 3 {
+                                0 => -128i8,
+                                1 => 127i8,
+                                _ => (lcg(s) * 128.0) as i32 as i8,
+                            };
+                            xb.q1[i] = pick(&mut s).max(-127);
+                            xb.q2[i] = pick(&mut s);
+                            xb.q3[i] = pick(&mut s);
+                        }
+                    }
+                    let mut xw = vec![0i16; nb * nv * x86::WIDE];
+                    x86::widen(&x, &mut xw);
+                    let r0 = 1.min(nrows - 1);
+                    let mut y = vec![f32::NAN; nv * nrows];
+                    // SAFETY: AVX2 and FMA are compiled in; y holds nv x nrows
+                    unsafe { x86::rows(ty, &w, rb, r0, nrows, &x, &xw, nb, nv, y.as_mut_ptr(), nrows, kb) };
+                    for j in 0..nv {
+                        for r in r0..nrows {
+                            let want = dot_scalar(ty, &w[r * rb..(r + 1) * rb], &x[j * nb..(j + 1) * nb]);
+                            assert_eq!(
+                                y[j * nrows + r].to_bits(),
+                                want.to_bits(),
+                                "ty {ty} nb {nb} rows {nrows} nv {nv} kb {kb} trial {trial}: row {r} vector {j}"
+                            );
+                        }
+                    }
                 }
             }
         }
