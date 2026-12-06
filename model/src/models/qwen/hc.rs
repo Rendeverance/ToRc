@@ -534,13 +534,13 @@ fn q_mm_on(
         xi
     });
     // x86-64 with AVX2: every input's planes widened to 16 bits once (kernels::mix::x86::widen), for x86::rows, which
-    // loads and widens each row's block once for all of a task's vectors. TORC_MIX_X86_ROWS=0 keeps one dot a (row,
-    // vector)
+    // loads and widens each row's block once for all of a task's vectors. A lone token (a written one) keeps one dot a
+    // row, which measured a little faster there. TORC_MIX_X86_ROWS=0 keeps one dot a (row, vector) for a block too
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
     let xw = {
         static ON: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| !crate::switches::is("TORC_MIX_X86_ROWS", "0"));
-        ON.then(|| {
+        (*ON && n > 1).then(|| {
             use kernels::mix::x86::WIDE;
             let mut xw = crate::scratch::buf::<i16>("hc.mixwide", n * nb * WIDE);
             let wp = SyncPtr::new(&mut xw[..]);
