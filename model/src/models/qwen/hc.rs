@@ -535,7 +535,7 @@ fn q_mm_on(
     });
     // x86-64 with AVX2: every input's planes widened to 16 bits once (kernels::mix::x86::widen), for x86::rows, which
     // loads and widens each row's block once for all of a task's vectors. A lone token (a written one) keeps one dot a
-    // row, which measured a little faster there. TORC_MIX_X86_ROWS=0 keeps one dot a (row, vector) for a block too
+    // row, where there is nothing to share. TORC_MIX_X86_ROWS=0 keeps one dot a (row, vector) for a block too
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
     let xw = {
         static ON: std::sync::LazyLock<bool> =
@@ -1814,54 +1814,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    /// Timing only (cargo test --release mixer_speed -- --ignored --nocapture): a 512-token prompt block through the
-    /// mixer products at Qwen4's shapes, Q8_0 (q_mm_on) and BF16 (bf16_mm), down (260 x 8192) and up (8192 x 256).
-    #[test]
-    #[ignore]
-    fn mixer_speed() {
-        let mut s = 0x1234_2026_1205u64;
-        let mut rnd = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        };
-        let n = 512;
-        eprintln!("threads {}", crate::pool::get().threads);
-        for &(rows, cols) in &[(260usize, 8192usize), (8192, 256)] {
-            let x: Vec<f32> = (0..n * cols).map(|_| to_bf16(rnd() * 3.0)).collect();
-            let mut y = vec![0.0f32; n * rows];
-            // BF16
-            let m: Vec<u16> = (0..rows * cols).map(|_| (to_bf16(rnd() * 0.05).to_bits() >> 16) as u16).collect();
-            bf16_mm(&m, rows, cols, &x, &mut y, n);
-            let t = std::time::Instant::now();
-            for _ in 0..5 {
-                bf16_mm(&m, rows, cols, &x, &mut y, n);
-            }
-            let ms = t.elapsed().as_secs_f64() * 1e3 / 5.0;
-            eprintln!("bf16 {rows}x{cols} n {n}: {ms:.2} ms, {:.1} GMAC/s", (rows * cols * n) as f64 / ms / 1e6);
-            // Q8_0
-            let nb = cols / 32;
-            let rb = nb * 34;
-            let mut w = vec![0u8; rows * rb];
-            for b in w.chunks_exact_mut(34) {
-                b[..2].copy_from_slice(&kernels::ops::fp32_to_fp16(0.002 + rnd().abs() * 0.001).to_le_bytes());
-                for v in &mut b[2..] {
-                    *v = (rnd() * 127.0) as i8 as u8;
-                }
-            }
-            let mut xb = vec![kernels::mix::BlockX::default(); n * nb];
-            kernels::mix::quantize(&x, &mut xb);
-            q_mm_on(&w, kernels::mix::Q8_0, rows, cols, rb, &xb, &mut y, n);
-            let t = std::time::Instant::now();
-            for _ in 0..5 {
-                q_mm_on(&w, kernels::mix::Q8_0, rows, cols, rb, &xb, &mut y, n);
-            }
-            let ms = t.elapsed().as_secs_f64() * 1e3 / 5.0;
-            eprintln!("q8_0 {rows}x{cols} n {n}: {ms:.2} ms, {:.1} GMAC/s", (rows * cols * n) as f64 / ms / 1e6);
         }
     }
 
