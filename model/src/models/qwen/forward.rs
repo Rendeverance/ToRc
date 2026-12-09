@@ -120,6 +120,12 @@ pub struct Model {
     /// the next prefill_blocks_at is the prompt's last stretch before a pull: its last block brings the worker's layer
     /// states back as they are done (pipe::WANT_STATES), and the pull then has nothing left to do
     pub stream_pull: bool,
+    /// TORC_SLOTS over the pipe: asked before each block of a piped prompt after its first; true (another slot is
+    /// waiting for the turn) ends the read after the blocks already sent, so the server can give the turn and go on
+    /// from there (prefill_blocks_at; how far it got is in blocks_read)
+    pub yield_to: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// The blocks the last prefill_blocks_at read: all of them, unless yield_to ended it early
+    pub blocks_read: usize,
     /// this sequence's split (0 until it is chosen). It is fixed from the sequence's first pass until the next
     /// clear_states, since each machine holds the state of its own layers (the saved split that a prompt rewrites
     /// steers the next sequence)
@@ -348,6 +354,8 @@ impl Model {
             pos_shift: 0,
             pipe_off: false,
             stream_pull: false,
+            yield_to: None,
+            blocks_read: 0,
             psplit: std::cell::Cell::new(0),
             half_t0: None,
             half_topk: crate::switches::num("TORC_PIPE_TOPK").unwrap_or(0),
@@ -1134,6 +1142,7 @@ impl Model {
                     self.prefill(ch, pos0 + (b * block) as u32, &mut lg)?;
                     f(b, &lg);
                 }
+                self.blocks_read = chunks.len();
                 return Ok(());
             }
         };
@@ -1164,7 +1173,9 @@ impl Model {
             && pos0 as usize + tokens.len() <= self.n_ctx as usize;
         let last_b = chunks.len().saturating_sub(1);
         let mut hrow = Vec::new();
-        std::thread::scope(|sc| -> Result<()> {
+        // the blocks sent to the worker (fewer than chunks.len() when yield_to ended the read early)
+        let mut sent = 0usize;
+        let r = std::thread::scope(|sc| -> Result<()> {
             let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
             let sender = sc.spawn(move || -> std::io::Result<()> {
                 for b in rx {
@@ -1175,6 +1186,10 @@ impl Model {
             let mut lg = Vec::new();
             let mut ours = 0.0f64;
             for (b, ch) in chunks.iter().enumerate() {
+                // TORC_SLOTS: another slot is waiting, so the read stops here and the server gives it the turn
+                if b > 0 && self.yield_to.as_ref().is_some_and(|y| y()) {
+                    break;
+                }
                 let pos = pos0 + (b * block) as u32;
                 let t = std::time::Instant::now();
                 let st: &[f32] = if self.hcm.is_some() {
@@ -1192,6 +1207,7 @@ impl Model {
                 if tx.send(rq).is_err() {
                     break;
                 }
+                sent = b + 1;
                 if b > 0 {
                     lg.resize(if rows { chunks[b - 1].len() * nv } else { 0 }, 0.0);
                     if hlog {
@@ -1205,10 +1221,13 @@ impl Model {
                 }
             }
             drop(tx);
-            if let Some(last) = chunks.last() {
+            // the state frames come only with the prompt's real last block
+            let streamed = stream && sent == chunks.len();
+            if sent > 0 {
+                let last = chunks[sent - 1];
                 // the worker's layer states, one early frame a layer, come before the last block's reply
                 let mut sb: Vec<u8> = Vec::new();
-                if stream {
+                if streamed {
                     use std::io::Read;
                     for _ in s..self.layers.len() {
                         let mut lb = [0u8; 4];
@@ -1232,7 +1251,7 @@ impl Model {
                 } else {
                     crate::pipe::recv(&mut rs, &mut lg)?;
                 }
-                if stream {
+                if streamed {
                     let (nl, npos) = (self.layers.len(), pos0 as usize + tokens.len());
                     if self.set_layer_states(s, nl, npos, &sb)? != sb.len() {
                         return err("two boxes (pipeline): the worker's layer states do not fit this machine's layers");
@@ -1244,14 +1263,20 @@ impl Model {
                         sb.len() as f64 / 1e6
                     );
                 }
-                f(chunks.len() - 1, &lg);
+                f(sent - 1, &lg);
             }
             // a prompt of several blocks: keep the split that balances the two machines for the next run
-            if chunks.len() >= 4 {
+            if sent == chunks.len() && chunks.len() >= 4 {
                 crate::pipe::save_split(self.layers.len(), s, ours);
             }
             sender.join().unwrap().map_err(io)
-        })
+        });
+        self.blocks_read = sent;
+        if sent < chunks.len() {
+            // the rest of the prompt is still to come: its last stretch keeps the pull's request
+            self.stream_pull = stream;
+        }
+        r
     }
 
     /// qwen4exp's forward pass for n tokens at positions pos0... The streams start as the embedding. Layer by layer:

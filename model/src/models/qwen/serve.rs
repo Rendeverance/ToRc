@@ -759,10 +759,24 @@ impl Engine {
                 let r = if let Some(e) = fail {
                     Err(e)
                 } else if self.m.piped() {
-                    self.m.prefill_blocks_at(&ids[p..q], p as u32, bs, false, &mut |bi, _| {
-                        let p1 = (p + (bi + 1) * bs).min(q);
-                        progress(p1, p1 - (p + bi * bs))
-                    })
+                    // overlapped across the two machines; with TORC_SLOTS the read stops early when another slot is
+                    // waiting (Model::yield_to), gives it the turn, and goes on from the block it reached
+                    let (mut r, mut p0) = (Ok(()), p);
+                    while p0 < q {
+                        if p0 > p {
+                            Self::pause_at(&self.slot, &mut self.saved);
+                        }
+                        let base = p0;
+                        r = self.m.prefill_blocks_at(&ids[p0..q], p0 as u32, bs, false, &mut |bi, _| {
+                            let p1 = (base + (bi + 1) * bs).min(q);
+                            progress(p1, p1 - (base + bi * bs))
+                        });
+                        if r.is_err() {
+                            break;
+                        }
+                        p0 = (p0 + self.m.blocks_read.max(1) * bs).min(q);
+                    }
+                    r
                 } else {
                     // one machine: the stretch goes a block at a time (the blocks prefill_blocks_at cuts, so the same
                     // bits), with a look between blocks at whether the client is still there (TORC_CANCEL_ON_CLOSE). A
@@ -1441,6 +1455,10 @@ pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n: usize) -> Vec
     // SAFETY: no slot runs yet; p is the model just loaded
     let parked = std::iter::once(None).chain((1..n).map(|_| Some(unsafe { &*p }.seq_dup()))).collect();
     let turn = Arc::new(Turn::new(p, parked, std::mem::take(&mut lead.saved)));
+    // a piped prompt gives way between its blocks when another slot is waiting (Model::yield_to)
+    let waiting = turn.clone();
+    // SAFETY: no slot runs yet; p is the model just loaded
+    unsafe { &mut *p }.yield_to = Some(Arc::new(move || waiting.wanted()));
     lead.m = Mref::Shared(p);
     lead.slot = Some((turn.clone(), 0));
     let mut v: Vec<Box<dyn Serve + Send>> = Vec::with_capacity(n);
