@@ -1467,7 +1467,7 @@ fn listen_slots(engines: Vec<Box<dyn Serve + Send>>, port: u16, ctx: usize) {
     for (i, mut eng) in engines.into_iter().enumerate() {
         let (tx, rx) = std::sync::mpsc::channel::<Work>();
         let done = done_tx.clone();
-        let t = std::thread::Builder::new().name(format!("slot {i}")).spawn(move || {
+        let t = std::thread::Builder::new().name(format!("slot {i}")).stack_size(8 << 20).spawn(move || {
             model::pool::adopt_caller();
             // over two machines, this slot's own connection to the worker (protocol 12)
             model::pipe::set_lane(i);

@@ -825,6 +825,19 @@ unsafe impl<M> Send for Mp<M> {}
 struct Lanes {
     st: Mutex<LanesIn>,
     cv: std::sync::Condvar,
+    /// the lanes a connection holds (claim), and a signal when one is let go
+    live: Mutex<std::collections::HashSet<usize>>,
+    freed: std::sync::Condvar,
+}
+
+/// A connection's hold on its lane (Lanes::claim), let go when dropped.
+struct LaneClaim<'a>(&'a Lanes, usize);
+
+impl Drop for LaneClaim<'_> {
+    fn drop(&mut self) {
+        self.0.live.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
+        self.0.freed.notify_all();
+    }
 }
 
 struct LanesIn {
@@ -842,7 +855,22 @@ impl Lanes {
         Lanes {
             st: Mutex::new(LanesIn { next: 0, serving: 0, owner: 0, parked: Default::default() }),
             cv: Default::default(),
+            live: Default::default(),
+            freed: Default::default(),
         }
+    }
+
+    /// Holds `lane` for this connection, waiting up to 30 s for another connection on it to end (a main machine that
+    /// reconnects shuts its old one first); None if it is still held then.
+    fn claim(&self, lane: usize) -> Option<LaneClaim<'_>> {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        while live.contains(&lane) {
+            let left = end.checked_duration_since(std::time::Instant::now())?;
+            live = self.freed.wait_timeout(live, left).unwrap_or_else(|p| p.into_inner()).0;
+        }
+        live.insert(lane);
+        Some(LaneClaim(self, lane))
     }
 
     /// Waits for this connection's turn; with Some(lane), that lane's sequence goes into the model first.
@@ -926,7 +954,12 @@ fn serve_on<M: Worker>(m: &mut M, l: TcpListener) -> Result<()> {
                     std::thread::Builder::new().name("lane".into()).stack_size(8 << 20).spawn_scoped(sc, move || {
                         // the compute pool's caller share, as the main thread had it
                         crate::pool::adopt_caller();
-                        serve_conn(p, s, own, npu, machine, Some(ln))
+                        // a panic stops the worker, as it did when connections were served on the main thread:
+                        // carrying on could leave the model half way through a pass for the next lane
+                        let go = std::panic::AssertUnwindSafe(|| serve_conn(p, s, own, npu, machine, Some(ln)));
+                        if std::panic::catch_unwind(go).is_err() {
+                            std::process::exit(101);
+                        }
                     });
                 if let Err(e) = r {
                     eprintln!("two boxes (pipeline): cannot serve a connection: {e}");
@@ -979,8 +1012,9 @@ fn serve_conn<M: Worker>(
         // hold the worker while the real main machine waits. After that a quiet link is a main machine between chats
         let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(30)));
         let mut first = true;
-        // protocol 12: this connection's lane, from its hello
+        // protocol 12: this connection's lane, from its hello, and its hold on that lane (Lanes::claim)
         let mut lane = 0usize;
+        let mut _claim: Option<LaneClaim> = None;
         loop {
             let mut h = [0u8; 20];
             match s.read_exact(&mut h) {
@@ -999,8 +1033,21 @@ fn serve_conn<M: Worker>(
             if fresh && g(0) == HELLO {
                 lane = (g(1) >> LANE_SHIFT & LANE_MASK) as usize;
             }
-            // with lanes, every request runs in the worker's turn, on this lane's sequence (Lanes)
-            let _turn = lanes.map(|ln| ln.take(Some(lane), &mut m));
+            // a lane is served on one connection at a time: a second one waits for the first to end (at most 30 s,
+            // as a worker serving one connection at a time made it wait), else it is refused
+            if fresh && let Some(ln) = lanes {
+                match ln.claim(lane) {
+                    Some(c) => _claim = Some(c),
+                    None => {
+                        eprintln!("two boxes (pipeline): lane {lane} is busy with another connection: refused");
+                        break;
+                    }
+                }
+            }
+            // with lanes, every request runs in the worker's turn, on this lane's sequence (Lanes). The turn is given
+            // back before the reply is written: the main machine may read it only after a turn of its own (half_step),
+            // and a reply bigger than the socket's buffers would hold the worker's turn meanwhile
+            let turn = lanes.map(|ln| ln.take(Some(lane), &mut m));
             if fresh {
                 // a connection starts with the hello, which checks the model and the protocol
                 if g(0) != HELLO {
@@ -1024,8 +1071,9 @@ fn serve_conn<M: Worker>(
                     && (lanes.is_some() || lane == 0)
                     && IDENT.get().is_none_or(|&(me, _, _)| me == id);
                 let mut b = Vec::with_capacity(20);
+                let nctx = m.n_ctx();
                 b.extend((!ok as u32).to_le_bytes());
-                b.extend((m.n_ctx() as u32).to_le_bytes());
+                b.extend((nctx as u32).to_le_bytes());
                 if ok {
                     // protocol 11: this machine and its NPU state, so the main machine only sends the values a tune
                     // measured with this worker
@@ -1033,12 +1081,13 @@ fn serve_conn<M: Worker>(
                         b.extend(v.to_le_bytes());
                     }
                 }
+                drop(turn);
                 let _ = s.write_all(&b).and_then(|_| s.flush());
                 if !ok {
                     eprintln!("two boxes (pipeline): the main box runs another model (or protocol {}): refused", g(1));
                     break;
                 }
-                eprintln!("two boxes (pipeline): main box runs this model (context {ctx}, ours {})", m.n_ctx());
+                eprintln!("two boxes (pipeline): main box runs this model (context {ctx}, ours {nctx})");
                 continue;
             }
             if g(0) == KEYOP {
@@ -1056,6 +1105,7 @@ fn serve_conn<M: Worker>(
                 b.extend(((t.elapsed().as_secs_f64() * 1e6) as u32).to_le_bytes());
                 b.extend(1u32.to_le_bytes());
                 b.extend((ok as u32 as f32).to_le_bytes());
+                drop(turn);
                 if let Err(e) = s.write_all(&b).and_then(|_| s.flush()) {
                     eprintln!("two boxes (pipeline): {e}");
                     break;
@@ -1071,6 +1121,7 @@ fn serve_conn<M: Worker>(
                 b.extend(0u32.to_le_bytes());
                 b.extend(1u32.to_le_bytes());
                 b.extend(1.0f32.to_le_bytes());
+                drop(turn);
                 if let Err(e) = s.write_all(&b).and_then(|_| s.flush()) {
                     eprintln!("two boxes (pipeline): {e}");
                     break;
@@ -1103,6 +1154,7 @@ fn serve_conn<M: Worker>(
                 b.extend((y.len() as u32).to_le_bytes());
                 // SAFETY: the f32s viewed as bytes
                 b.extend_from_slice(unsafe { std::slice::from_raw_parts(y.as_ptr() as *const u8, y.len() * 4) });
+                drop(turn);
                 if let Err(e) = s.write_all(&b).and_then(|_| s.flush()) {
                     eprintln!("two boxes (pipeline): {e}");
                     break;
@@ -1260,6 +1312,7 @@ fn serve_conn<M: Worker>(
             b.extend((out.len() as u32).to_le_bytes());
             // SAFETY: the f32s viewed as bytes
             b.extend_from_slice(unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 4) });
+            drop(turn);
             if let Err(e) = s.write_all(&b).and_then(|_| s.flush()) {
                 eprintln!("two boxes (pipeline): {e}");
                 break;
@@ -1416,7 +1469,7 @@ mod settings_tests {
         std::thread::spawn(move || {
             let _ = serve_on(&mut Stub, l);
         });
-        let mut s = connect(&a, false).expect("the worker answers the hello");
+        let mut s = connect(&a, false, 0).expect("the worker answers the hello");
         let me = u64::from_str_radix(&crate::tune::machine(), 16).unwrap();
         assert_eq!(worker_hw(), Some((me, false)));
         let own = crate::moe::guided();

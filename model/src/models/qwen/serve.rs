@@ -767,10 +767,12 @@ impl Engine {
                             Self::pause_at(&self.slot, &mut self.saved);
                         }
                         let base = p0;
+                        self.m.may_yield = true;
                         r = self.m.prefill_blocks_at(&ids[p0..q], p0 as u32, bs, false, &mut |bi, _| {
                             let p1 = (base + (bi + 1) * bs).min(q);
                             progress(p1, p1 - (base + bi * bs))
                         });
+                        self.m.may_yield = false;
                         if r.is_err() {
                             break;
                         }

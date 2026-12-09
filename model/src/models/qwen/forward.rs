@@ -124,6 +124,9 @@ pub struct Model {
     /// waiting for the turn) ends the read after the blocks already sent, so the server can give the turn and go on
     /// from there (prefill_blocks_at; how far it got is in blocks_read)
     pub yield_to: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Set by the one caller that goes on from blocks_read (the server's prompt loop) around its call: no other
+    /// prefill_blocks_at stops early
+    pub may_yield: bool,
     /// The blocks the last prefill_blocks_at read: all of them, unless yield_to ended it early
     pub blocks_read: usize,
     /// this sequence's split (0 until it is chosen). It is fixed from the sequence's first pass until the next
@@ -355,6 +358,7 @@ impl Model {
             pipe_off: false,
             stream_pull: false,
             yield_to: None,
+            may_yield: false,
             blocks_read: 0,
             psplit: std::cell::Cell::new(0),
             half_t0: None,
@@ -1187,7 +1191,7 @@ impl Model {
             let mut ours = 0.0f64;
             for (b, ch) in chunks.iter().enumerate() {
                 // TORC_SLOTS: another slot is waiting, so the read stops here and the server gives it the turn
-                if b > 0 && self.yield_to.as_ref().is_some_and(|y| y()) {
+                if b > 0 && self.may_yield && self.yield_to.as_ref().is_some_and(|y| y()) {
                     break;
                 }
                 let pos = pos0 + (b * block) as u32;
