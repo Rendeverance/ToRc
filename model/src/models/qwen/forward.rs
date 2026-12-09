@@ -1177,6 +1177,12 @@ impl Model {
             && pos0 as usize + tokens.len() <= self.n_ctx as usize;
         let last_b = chunks.len().saturating_sub(1);
         let mut hrow = Vec::new();
+        // TORC_SLOT_SLICE (ms, default 1000): the least reading a piped prompt does before it gives way to a waiting
+        // slot. Each hand-over empties the two machines' overlap (the last block's reply is read first), so giving way
+        // after every block halves a long prompt's reading while another chat is active
+        static SLICE: std::sync::LazyLock<f64> =
+            std::sync::LazyLock::new(|| crate::switches::num::<f64>("TORC_SLOT_SLICE").unwrap_or(1000.0) / 1e3);
+        let t_call = std::time::Instant::now();
         // the blocks sent to the worker (fewer than chunks.len() when yield_to ended the read early)
         let mut sent = 0usize;
         let r = std::thread::scope(|sc| -> Result<()> {
@@ -1191,7 +1197,11 @@ impl Model {
             let mut ours = 0.0f64;
             for (b, ch) in chunks.iter().enumerate() {
                 // TORC_SLOTS: another slot is waiting, so the read stops here and the server gives it the turn
-                if b > 0 && self.may_yield && self.yield_to.as_ref().is_some_and(|y| y()) {
+                if b > 0
+                    && self.may_yield
+                    && t_call.elapsed().as_secs_f64() >= *SLICE
+                    && self.yield_to.as_ref().is_some_and(|y| y())
+                {
                     break;
                 }
                 let pos = pos0 + (b * block) as u32;
