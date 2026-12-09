@@ -377,8 +377,8 @@ fn reconnect_with(resume: bool) -> Result<()> {
         LANES.lock().unwrap_or_else(|p| p.into_inner()).get(n).copied().flatten()
     };
     let Some(l) = l else { return Ok(()) };
-    // the old connection is shut first, because the worker serves one connection at a time and only answers the new
-    // hello once the old one has ended
+    // the old connection is shut first, because the worker serves a lane on one connection at a time and only answers
+    // the new hello once the old one has ended
     let _ = l.s.lock().unwrap_or_else(|p| p.into_inner()).shutdown(std::net::Shutdown::Both);
     // a link that drops usually comes back within seconds to a minute, so keep trying for about a minute; a refusal
     // (another model or protocol) is final
@@ -795,6 +795,10 @@ pub trait Worker {
     }
     /// Swaps the live sequence state with `s` (one that seq_dup_any gave).
     fn seq_swap_any(&mut self, _s: &mut Box<dyn std::any::Any + Send>) {}
+    /// Whether seq_dup_any gives a sequence (a cheap check, without copying one).
+    fn has_seqs(&self) -> bool {
+        false
+    }
 }
 
 /// The worker's model as its connections' threads reach it (serve_on): a fresh reference at each use, and with lanes
@@ -825,7 +829,8 @@ const REPLY_IN_TURN: usize = 64 * 1024;
 
 /// The worker's turn between its connections (protocol 12): a request runs only in its turn, given in the order the
 /// requests came. The model holds the sequence of the lane that ran last (`owner`); the other lanes' wait here, and a
-/// lane's first turn starts from a copy of the live one, which its hello then clears.
+/// lane's first turn starts from a copy of the live one, cleared at once (its states and marks), so a lane never
+/// sees another lane's chat, even when its hello asks to resume.
 struct Lanes {
     st: Mutex<LanesIn>,
     cv: std::sync::Condvar,
@@ -888,11 +893,15 @@ impl Lanes {
         if let Some(lane) = lane
             && lane != g.owner
         {
-            let mut s = match g.parked.remove(&lane) {
-                Some(s) => s,
-                None => m.seq_dup_any().expect("a model with sequences"),
+            let (mut s, new) = match g.parked.remove(&lane) {
+                Some(s) => (s, false),
+                None => (m.seq_dup_any().expect("a model with sequences"), true),
             };
             m.seq_swap_any(&mut s);
+            if new {
+                m.clear_states();
+                m.clear_marks();
+            }
             let old = std::mem::replace(&mut g.owner, lane);
             g.parked.insert(old, s);
         }
@@ -942,7 +951,7 @@ fn serve_on<M: Worker>(m: &mut M, l: TcpListener) -> Result<()> {
     let mp = Mp(m as *mut M);
     // a model that keeps its state as a sequence serves each lane (protocol 12) on a thread of its own, taking turns;
     // any other serves one connection at a time
-    let lanes = mp.seq_dup_any().is_some().then(Lanes::new);
+    let lanes = mp.has_seqs().then(Lanes::new);
     match &lanes {
         None => {
             for conn in l.incoming() {
@@ -1012,8 +1021,8 @@ fn serve_conn<M: Worker>(
             }
             c0 = m.cache_stats();
         }
-        // the worker serves one connection at a time: one that says nothing in its first 30 s is dropped, so it can't
-        // hold the worker while the real main machine waits. After that a quiet link is a main machine between chats
+        // a connection that says nothing in its first 30 s is dropped, so it can't hold the worker (or its lane) while
+        // the real main machine waits. After that a quiet link is a main machine between chats
         let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(30)));
         let mut first = true;
         // protocol 12: this connection's lane, from its hello, and its hold on that lane (Lanes::claim)

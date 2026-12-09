@@ -495,7 +495,7 @@ fn slots() -> Value {
             let max = sl.params["n_predict"].as_i64().unwrap_or(-1);
             let remain = if sl.busy && max >= 0 { (max - sl.decoded as i64).max(0) } else { -1 };
             json!({"id": i, "id_task": sl.task, "n_ctx": ctx, "is_processing": sl.busy, "params": sl.params,
-                "n_prompt_tokens": reading, "n_prompt_tokens_processed": read,
+                "n_prompt_tokens": if sl.busy { reading } else { 0 }, "n_prompt_tokens_processed": if sl.busy { read } else { 0 },
                 "next_token": {"has_next_token": sl.busy, "n_remain": remain, "n_decoded": sl.decoded}})
         })
         .collect();
@@ -524,7 +524,8 @@ fn status_json() -> Value {
         "n_ctx": ctx,
         "engine": env!("CARGO_PKG_VERSION"),
         "layout": model::tune::layout(),
-        // what is happening in the one slot, right now: all zeros and false between replies
+        // what is happening in the slots right now (with several, the prompt being read is the last one started):
+        // all zeros and false between replies
         "live": {
             "busy": st.busy() > 0,
             "task": st.task,
@@ -1471,6 +1472,9 @@ fn listen_slots(engines: Vec<Box<dyn Serve + Send>>, port: u16, ctx: usize) {
             model::pool::adopt_caller();
             // over two machines, this slot's own connection to the worker (protocol 12)
             model::pipe::set_lane(i);
+            // its connection is made now, as lane 0's is: a worker that refuses it stops the server at start, not
+            // at this slot's first request
+            let _ = model::pipe::client();
             let mut e = Noted(&mut *eng, i);
             while let Ok(w) = rx.recv() {
                 match w {

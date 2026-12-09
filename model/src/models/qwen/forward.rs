@@ -1558,9 +1558,9 @@ impl Model {
         self.psplit.set(0);
     }
 
-    /// A copy of the sequence state the model holds now, as a new slot's own (TORC_SLOTS). Taken once, right after the
-    /// model loads, so every slot starts as a fresh model would; a slot's first request clears it as any new
-    /// sequence does.
+    /// A copy of the sequence state the model holds now, as a new slot's own (TORC_SLOTS): taken right after the model
+    /// loads, so every slot starts as a fresh model would, and by a pipeline worker for a lane it has not seen, which it
+    /// clears at once (pipe.rs, Lanes::take).
     pub fn seq_dup(&self) -> Seq {
         let mut ng = None;
         if let Some(n) = self.hcm.as_ref().and_then(|h| h.ng.as_ref()) {
@@ -2254,6 +2254,9 @@ impl crate::pipe::Worker for Model {
     }
     fn seq_swap_any(&mut self, s: &mut Box<dyn std::any::Any + Send>) {
         self.seq_swap(s.downcast_mut::<Seq>().expect("a sequence of this model"))
+    }
+    fn has_seqs(&self) -> bool {
+        true
     }
     fn res_len(&self, _l0: usize, n: usize) -> usize {
         n * self.stream_width()

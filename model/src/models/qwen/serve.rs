@@ -142,7 +142,11 @@ impl Engine {
         }
     }
 
-    fn metric(&mut self, v: Value) {
+    fn metric(&mut self, mut v: Value) {
+        // with several slots in one metrics file, each event says whose it is
+        if let Some((_, i)) = &self.slot {
+            v["slot"] = json!(i);
+        }
         put(&mut self.metrics, v);
     }
 }
