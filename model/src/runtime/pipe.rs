@@ -312,9 +312,9 @@ pub fn client() -> Option<&'static Mutex<TcpStream>> {
                     eprintln!("two boxes (pipeline): {e}");
                     std::process::exit(3)
                 }
-                // an unreachable worker stops the process too: with a per-machine file this machine holds zeros where the
-                // worker's layers are, so carrying on alone would produce garbage. TORC_PIPE_FALLBACK=1 runs on one machine
-                // instead, for a file that holds every layer
+                // an unreachable worker stops the process too: with a per-machine file this machine holds zeros where
+                // the worker's layers are, so carrying on alone would produce garbage. TORC_PIPE_FALLBACK=1 runs on one
+                // machine instead, for a file that holds every layer
                 Err((false, e)) if crate::switches::on("TORC_PIPE_FALLBACK") => {
                     eprintln!("two boxes (pipeline): {e}; one box (TORC_PIPE_FALLBACK=1)");
                     None
@@ -788,8 +788,8 @@ pub trait Worker {
     }
     /// Writes the experts this run used into the machine's usage file.
     fn usage_flush(&self) {}
-    /// Protocol 12 (lanes): the live sequence state (the qwen engine's Seq), boxed, so the worker can keep one per lane.
-    /// None (the default) for a model without one, which then serves one connection at a time.
+    /// Protocol 12 (lanes): the live sequence state (the qwen engine's Seq), boxed, so the worker can keep one per
+    /// lane. None (the default) for a model without one, which then serves one connection at a time.
     fn seq_dup_any(&self) -> Option<Box<dyn std::any::Any + Send>> {
         None
     }

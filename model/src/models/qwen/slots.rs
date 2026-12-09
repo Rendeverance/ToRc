@@ -7,10 +7,10 @@
 //! slot whose sequence is not the one the model holds swaps it in as it takes the turn (Model::seq_swap: the buffers
 //! move, nothing is copied), so every reply is computed exactly as it would be alone.
 //!
-//! A slot gives the turn up at its pauses (after each token it writes, and between the blocks of a prompt it reads: every
-//! block on one machine, at most once a TORC_SLOT_SLICE over two) when
-//! another slot is waiting for it, and queues again behind it: two replies written at once go a token each in turn. With
-//! nobody waiting, a pause costs a lock and a comparison.
+//! A slot gives the turn up at its pauses (after each token it writes, and between the blocks of a prompt it reads:
+//! every block on one machine, at most once a TORC_SLOT_SLICE over two) when another slot is waiting for it, and
+//! queues again behind it: two replies written at once go a token each in turn. With nobody waiting, a pause costs a
+//! lock and a comparison.
 
 use crate::Model;
 use crate::forward::Seq;

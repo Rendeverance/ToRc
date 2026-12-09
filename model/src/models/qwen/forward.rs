@@ -1558,9 +1558,9 @@ impl Model {
         self.psplit.set(0);
     }
 
-    /// A copy of the sequence state the model holds now, as a new slot's own (TORC_SLOTS): taken right after the model
-    /// loads, so every slot starts as a fresh model would, and by a pipeline worker for a lane it has not seen, which it
-    /// clears at once (pipe.rs, Lanes::take).
+    /// A copy of the sequence state the model holds now, as a new slot's own (TORC_SLOTS): taken right after the
+    /// model loads, so every slot starts as a fresh model would, and by a pipeline worker for a lane it has not seen,
+    /// which it clears at once (pipe.rs, Lanes::take).
     pub fn seq_dup(&self) -> Seq {
         let mut ng = None;
         if let Some(n) = self.hcm.as_ref().and_then(|h| h.ng.as_ref()) {
