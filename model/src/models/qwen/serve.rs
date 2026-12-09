@@ -1433,25 +1433,16 @@ fn tokenizer(path: &str) -> crate::tok::Tokenizer {
     })
 }
 
-/// Why this server can't hold several conversations at once (TORC_SLOTS), if it can't: the GPU tier keeps a copy of
-/// one sequence's keys and values on the card. The NPU tier holds weights only, and the slot holding the turn is the
-/// only one calling it, as the main thread was. Over two machines each slot has a connection of its own to the worker,
-/// which keeps a sequence per connection (pipe.rs, protocol 12).
-fn slots_refused() -> Option<&'static str> {
-    if cfg!(feature = "gpu") { Some("a build with the GPU tier") } else { None }
-}
-
 /// TORC_SLOTS=n: n conversations held at once on one model, each in a slot of its own that the server runs on a thread
 /// of its own (slots.rs). The first is the engine open() makes; the others share its model, each with a state of its
-/// own (a copy of the loaded model's, taken now: a slot costs one context's keys and values). With n below 2, or where
-/// slots_refused says why not, one slot: the server as it always was.
+/// own (a copy of the loaded model's, taken now: a slot costs one context's keys and values). With n below 2, one slot:
+/// the server as it always was. Only the slot holding the turn calls the NPU or the GPU, as the main thread did; the
+/// GPU keeps its copy of each cache on the card by the cache's address, so each slot has its own there too (gpu.rs).
+/// Over two machines each slot has a connection of its own to the worker, which keeps a sequence per connection
+/// (pipe.rs, protocol 12).
 pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n: usize) -> Vec<Box<dyn Serve + Send>> {
     let mut lead = build(path, ctx, name);
     if n < 2 {
-        return vec![Box::new(lead)];
-    }
-    if let Some(why) = slots_refused() {
-        eprintln!("torc-server: TORC_SLOTS={n} is not for {why} yet: one slot");
         return vec![Box::new(lead)];
     }
     let Mref::Own(model) = std::mem::replace(&mut lead.m, Mref::Shared(std::ptr::null_mut())) else {
