@@ -279,6 +279,11 @@ picked up from a saved state can differ where the model's choice is a near tie.
 
 `usage.prompt_tokens_details.cached_tokens` says how much of a prompt was not read.
 
+Several chats at once: `TORC_SLOTS=N` holds N chats on one loaded model, each with its own state, taking turns a token
+or a prompt block at a time; a new request goes to the slot that already holds its chat. On one machine two chats share
+its speed; with Qwen4 over two machines ([TWO-BOX.md](TWO-BOX.md)) two chats write about 1.8 times as fast as one, between them.
+On the CPU every reply is the same text as that chat alone. `/slots` shows each slot. Not with the GPU tier yet.
+
 Gemma 4 and gpt-oss go through the same server and the same three APIs, with tool calls in each model's own format
 and chats saved by the same rules. Their whole state is the attention cache, so a saved chat can be picked up at any
 point and there is no system-prompt mark. They sample as every other model does, and Gemma 4 always answers without

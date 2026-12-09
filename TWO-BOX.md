@@ -47,6 +47,19 @@ a time and resets between runs.
 | `TORC_PIPE_PULL=1` | off | gen mode: after the prompt, pull the worker's layer states back and reply on this machine alone |
 | `TORC_CACHE_LAYERS=a-b` | this machine's half | the layers a machine loads ahead: its expert cache's warm set and its NPU's hot experts. By default the main machine takes 0 to S + 2 and the worker S - 2 to the end (S from `TORC_PIPE_SPLIT`, else half), so a split learned a layer or two off S is still covered; for two machines that differ, set `TORC_PIPE_SPLIT`. With `TORC_PIPE_PULL` or `TORC_PIPE_FALLBACK` the main machine loads every layer |
 | `TORC_PIPE_TUNED=1` (main) | off | tune and run the pair as one: see below |
+| `TORC_SLOTS=N` (main) | 1 | several chats at once: see below |
+| `TORC_SLOT_SLICE=ms` (main) | 1000 | with slots, the least time a prompt is read before it gives way to a waiting chat |
+
+## Several chats at once
+
+With `TORC_SLOTS=N` the server holds N chats, each with its own state, and they take turns on the model. Over two
+machines each chat has its own connection to the worker, which keeps a state for each, so while the worker runs one
+chat's half of a token the main machine runs another's. Qwen3.6-like models (one pass a token on the block path) take
+plain turns; Qwen4 overlaps the two halves. Measured on two Snapdragon X boxes over USB4 with Qwen4-35B-A3B (Q4_K_M):
+one chat writes 23.5 tokens a second, two at once about 43 between them, and three or four still about 43 shared out.
+A long prompt gives way to a waiting chat at most once a second (`TORC_SLOT_SLICE`), so a new chat starts within about
+a second instead of waiting for the whole prompt. On the CPU every reply is the same text as that chat alone. The worker needs a
+build of the same protocol (12); an older one is refused at the hello.
 
 ## Tuning the pair
 
