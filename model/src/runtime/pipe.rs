@@ -819,6 +819,10 @@ impl<M> std::ops::DerefMut for Mp<M> {
 // SAFETY: a connection's thread uses the model only in its turn (Lanes)
 unsafe impl<M> Send for Mp<M> {}
 
+/// The largest reply the worker writes while still holding its turn (Lanes): far below a socket's buffers, so the
+/// write cannot block. A bigger one (a whole logits row, a head split's rows) is written after the turn goes back.
+const REPLY_IN_TURN: usize = 64 * 1024;
+
 /// The worker's turn between its connections (protocol 12): a request runs only in its turn, given in the order the
 /// requests came. The model holds the sequence of the lane that ran last (`owner`); the other lanes' wait here, and a
 /// lane's first turn starts from a copy of the live one, which its hello then clears.
@@ -1081,7 +1085,6 @@ fn serve_conn<M: Worker>(
                         b.extend(v.to_le_bytes());
                     }
                 }
-                drop(turn);
                 let _ = s.write_all(&b).and_then(|_| s.flush());
                 if !ok {
                     eprintln!("two boxes (pipeline): the main box runs another model (or protocol {}): refused", g(1));
@@ -1105,7 +1108,6 @@ fn serve_conn<M: Worker>(
                 b.extend(((t.elapsed().as_secs_f64() * 1e6) as u32).to_le_bytes());
                 b.extend(1u32.to_le_bytes());
                 b.extend((ok as u32 as f32).to_le_bytes());
-                drop(turn);
                 if let Err(e) = s.write_all(&b).and_then(|_| s.flush()) {
                     eprintln!("two boxes (pipeline): {e}");
                     break;
@@ -1121,7 +1123,6 @@ fn serve_conn<M: Worker>(
                 b.extend(0u32.to_le_bytes());
                 b.extend(1u32.to_le_bytes());
                 b.extend(1.0f32.to_le_bytes());
-                drop(turn);
                 if let Err(e) = s.write_all(&b).and_then(|_| s.flush()) {
                     eprintln!("two boxes (pipeline): {e}");
                     break;
@@ -1154,7 +1155,9 @@ fn serve_conn<M: Worker>(
                 b.extend((y.len() as u32).to_le_bytes());
                 // SAFETY: the f32s viewed as bytes
                 b.extend_from_slice(unsafe { std::slice::from_raw_parts(y.as_ptr() as *const u8, y.len() * 4) });
-                drop(turn);
+                if b.len() > REPLY_IN_TURN {
+                    drop(turn);
+                }
                 if let Err(e) = s.write_all(&b).and_then(|_| s.flush()) {
                     eprintln!("two boxes (pipeline): {e}");
                     break;
@@ -1312,7 +1315,13 @@ fn serve_conn<M: Worker>(
             b.extend((out.len() as u32).to_le_bytes());
             // SAFETY: the f32s viewed as bytes
             b.extend_from_slice(unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 4) });
-            drop(turn);
+            // a reply too big for the socket's buffers could block until the main machine reads it, which it may
+            // do only after a turn of its own (half_step): the turn goes back first. A small one goes out at once,
+            // and inside the turn, so the next lane's pass does not start ahead of it (measured: two chats' writing
+            // fell from 43 to 29-34 when every reply waited behind the next pass)
+            if b.len() > REPLY_IN_TURN {
+                drop(turn);
+            }
             if let Err(e) = s.write_all(&b).and_then(|_| s.flush()) {
                 eprintln!("two boxes (pipeline): {e}");
                 break;
