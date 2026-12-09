@@ -280,7 +280,7 @@ picked up from a saved state can differ where the model's choice is a near tie.
 `usage.prompt_tokens_details.cached_tokens` says how much of a prompt was not read.
 
 Several chats at once: `TORC_SLOTS=N` holds N chats on one loaded model, each with its own state, taking turns a token
-or a prompt block at a time; a new request goes to the slot that already holds its chat. On one machine two chats share
+or a prompt block at a time (over two machines, a prompt reads for up to a second before giving way); a new request goes to the slot that already holds its chat. On one machine two chats share
 its speed; with Qwen4 over two machines ([TWO-BOX.md](TWO-BOX.md)) two chats write about 1.8 times as fast as one, between them.
 On the CPU every reply is the same text as that chat alone. `/slots` shows each slot. Not with the GPU tier yet.
 
