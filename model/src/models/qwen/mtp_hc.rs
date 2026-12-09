@@ -48,6 +48,11 @@ impl MtpHc {
         &mut self.kv
     }
 
+    /// The same cache, read only (a server slot's copy, Model::seq_dup).
+    pub(crate) fn kv_ref(&self) -> &KvCache {
+        &self.kv
+    }
+
     /// The block from TORC_MTP_FILE, if it is set, checked against the main model (the same architecture, the model's
     /// experts and d_model, and eh_proj of 2 d_model x d_model).
     pub fn load(w: &Weights, h: &Hparams, n_ctx: usize) -> Result<Option<MtpHc>> {

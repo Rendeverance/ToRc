@@ -52,6 +52,11 @@ impl MtpBlock {
         &mut self.kv
     }
 
+    /// The same cache, read only (a server slot's copy, Model::seq_dup).
+    pub(crate) fn kv_ref(&self) -> &KvCache {
+        &self.kv
+    }
+
     /// The block, if there is one: layer h.n_layer of the model's own file when it has `nextn.eh_proj`, else the file
     /// TORC_MTP_FILE names, if set.
     pub fn load(w: &Weights, h: &Hparams, n_ctx: usize) -> Result<Option<MtpBlock>> {

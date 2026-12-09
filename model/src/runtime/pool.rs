@@ -306,6 +306,28 @@ pub fn set_pin(pin: bool) -> bool {
     true
 }
 
+/// Gives the calling thread what the pool gave the thread that made it (its thread 0, which takes a share of every
+/// job): the same CPU when the pool is pinned, and on macOS the same class. A server's slot threads (TORC_SLOTS) call
+/// the pool in the main thread's place, so their share of each job runs where the main thread's always did.
+pub fn adopt_caller() {
+    let p = get();
+    if p.own.is_none() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    user_initiated();
+    if !pinned() {
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(m) = mask(p.cpus[0]) {
+        // SAFETY: the calling thread's own mask, inside the process's set (the pool pinned to the same CPU)
+        unsafe { SetThreadAffinityMask(GetCurrentThread(), m) };
+    }
+    #[cfg(target_os = "linux")]
+    pin_linux(p.cpus[0]);
+}
+
 /// Whether the pool's threads are pinned now.
 pub fn pinned() -> bool {
     get().pinned.load(Ordering::Relaxed)

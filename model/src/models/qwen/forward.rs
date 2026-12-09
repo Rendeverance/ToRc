@@ -144,6 +144,32 @@ pub struct Model {
 /// states, and whether it was taken through a pipeline worker (whose half is then in its slot of the same number).
 pub type Mark = (usize, Vec<(Vec<f32>, Vec<u16>)>, bool);
 
+/// One sequence's state held outside the model, for a server with several slots (TORC_SLOTS): what seq_swap exchanges
+/// with the state the model holds. It is everything state_bytes says a sequence carries (each layer's keys and values
+/// or DeltaNet state, the n-gram rings, the MTP block's cache) plus what a request leaves in the model for its own
+/// reply (the hidden rows and their log, a picture's rows and rope planes), and its pipeline fields (the split, whether
+/// it was pulled back, a pass in flight's numbers, a worker's marks of it).
+pub struct Seq {
+    kv: Vec<Option<KvCache>>,
+    rec: Vec<Option<RecState>>,
+    ng: Option<(Vec<f32>, Vec<i32>)>,
+    mtp_kv: Option<KvCache>,
+    mtp_hc_kv: Option<KvCache>,
+    hidden: Vec<f32>,
+    hidden_log: Option<(u32, Vec<f32>)>,
+    vision_rows: Vec<(u32, Vec<f32>)>,
+    vision_deep: Vec<Vec<(u32, Vec<f32>)>>,
+    pos4: Option<Vec<[u32; 4]>>,
+    pos_shift: i64,
+    psplit: usize,
+    stream_pull: bool,
+    pipe_off: bool,
+    half_t0: Option<std::time::Instant>,
+    half_topk: usize,
+    half_rows: usize,
+    wmark: [Option<Vec<(Vec<f32>, Vec<u16>)>>; crate::pipe::MARK_SLOTS],
+}
+
 /// Read-ahead on single tokens: the next layer's gate applied to this layer's state guesses which experts it will
 /// want, since each layer only adds to the residual stream (Eliseev and Mazur, "Fast Inference of Mixture-of-Experts
 /// Language Models with Offloading", 2023). TORC_READ_AHEAD=rank,reads: the `rank` best guesses are asked for, and at
@@ -1486,6 +1512,81 @@ impl Model {
         }
         // the next sequence takes the split saved by then
         self.psplit.set(0);
+    }
+
+    /// A copy of the sequence state the model holds now, as a new slot's own (TORC_SLOTS). Taken once, right after the
+    /// model loads, so every slot starts as a fresh model would; a slot's first request clears it as any new
+    /// sequence does.
+    pub fn seq_dup(&self) -> Seq {
+        let mut ng = None;
+        if let Some(n) = self.hcm.as_ref().and_then(|h| h.ng.as_ref()) {
+            let (h, t) = n.ring();
+            ng = Some((h, t.chunks_exact(2).map(|c| (c[0] as u32 | (c[1] as u32) << 16) as i32).collect()));
+        }
+        Seq {
+            kv: self
+                .layers
+                .iter()
+                .map(|ly| if let Mixer::Attn(_, kv) = &ly.mixer { Some(kv.clone()) } else { None })
+                .collect(),
+            rec: self
+                .layers
+                .iter()
+                .map(|ly| if let Mixer::Rec(_, st) = &ly.mixer { Some(st.clone()) } else { None })
+                .collect(),
+            ng,
+            mtp_kv: self.mtp.as_ref().map(|m| m.kv_ref().clone()),
+            mtp_hc_kv: self.mtp_hc.as_ref().map(|m| m.kv_ref().clone()),
+            hidden: self.hidden.clone(),
+            hidden_log: self.hidden_log.clone(),
+            vision_rows: self.vision_rows.clone(),
+            vision_deep: self.vision_deep.clone(),
+            pos4: self.pos4.clone(),
+            pos_shift: self.pos_shift,
+            psplit: self.psplit.get(),
+            stream_pull: self.stream_pull,
+            pipe_off: self.pipe_off,
+            half_t0: self.half_t0,
+            half_topk: self.half_topk,
+            half_rows: self.half_rows,
+            wmark: self.wmark.clone(),
+        }
+    }
+
+    /// Exchanges the sequence state the model holds with `s` (TORC_SLOTS): afterwards the model runs s's sequence and
+    /// s holds the one that was running. Buffers move; nothing is copied, so every number stays as it was.
+    pub fn seq_swap(&mut self, s: &mut Seq) {
+        use std::mem::swap;
+        for (i, ly) in self.layers.iter_mut().enumerate() {
+            match &mut ly.mixer {
+                Mixer::Attn(_, kv) => swap(kv, s.kv[i].as_mut().expect("a slot's cache per attention layer")),
+                Mixer::Rec(_, st) => swap(st, s.rec[i].as_mut().expect("a slot's state per DeltaNet layer")),
+            }
+        }
+        if let (Some(n), Some((h, t))) = (self.hcm.as_mut().and_then(|h| h.ng.as_mut()), s.ng.as_mut()) {
+            let (mh, mt) = n.rings_mut();
+            swap(mh, h);
+            swap(mt, t);
+        }
+        if let (Some(m), Some(kv)) = (self.mtp.as_mut(), s.mtp_kv.as_mut()) {
+            swap(m.kv(), kv);
+        }
+        if let (Some(m), Some(kv)) = (self.mtp_hc.as_mut(), s.mtp_hc_kv.as_mut()) {
+            swap(m.kv(), kv);
+        }
+        swap(&mut self.hidden, &mut s.hidden);
+        swap(&mut self.hidden_log, &mut s.hidden_log);
+        swap(&mut self.vision_rows, &mut s.vision_rows);
+        swap(&mut self.vision_deep, &mut s.vision_deep);
+        swap(&mut self.pos4, &mut s.pos4);
+        swap(&mut self.pos_shift, &mut s.pos_shift);
+        s.psplit = self.psplit.replace(s.psplit);
+        swap(&mut self.stream_pull, &mut s.stream_pull);
+        swap(&mut self.pipe_off, &mut s.pipe_off);
+        swap(&mut self.half_t0, &mut s.half_t0);
+        swap(&mut self.half_topk, &mut s.half_topk);
+        swap(&mut self.half_rows, &mut s.half_rows);
+        swap(&mut self.wmark, &mut s.wmark);
     }
 
     /// The pipeline split of the current sequence (see psplit).

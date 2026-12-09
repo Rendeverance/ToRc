@@ -415,21 +415,12 @@ static VISION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 /// threads read it.
 #[derive(Default)]
 struct Status {
-    /// a reply is being written (a token count or a settings request doesn't count)
-    busy: bool,
-    /// the number of the reply being written, or of the last one
+    /// each slot's reply in progress (one slot unless TORC_SLOTS gives more)
+    slots: Vec<SlotNow>,
+    /// the number of the last reply started
     task: u64,
     /// requests let in and waiting for the model
     waiting: usize,
-    /// the current reply's sampling settings, in llama-server's names
-    params: Value,
-    /// the address the current request came from, filled in on the model's thread when its turn starts so that it
-    /// belongs to the reply actually running and not to one that queued behind it. Only the page's client column uses
-    /// it, and only with `TORC_STATUS_CLIENT` on: a connection's port is not kept, because it changes per request and
-    /// identifies nothing a reader would recognise.
-    client: String,
-    /// the current reply's pieces of text sent so far (about one a token)
-    decoded: u64,
     /// since the server started: the prompt tokens read, those kept from before, and the seconds reading; the reply
     /// tokens and their seconds; the longest prompt and reply together
     prompt: u64,
@@ -442,25 +433,73 @@ struct Status {
     window: (u64, f64, u64, f64),
 }
 
+/// What one slot is doing (Status::slots).
+#[derive(Default, Clone)]
+struct SlotNow {
+    /// a reply is being written (a token count or a settings request doesn't count)
+    busy: bool,
+    /// the number of the reply being written, or of the slot's last one
+    task: u64,
+    /// the current reply's sampling settings, in llama-server's names
+    params: Value,
+    /// the address the current request came from, filled in on the slot's thread when its turn starts so that it
+    /// belongs to the reply actually running and not to one that queued behind it. Only the page's client column uses
+    /// it, and only with `TORC_STATUS_CLIENT` on: a connection's port is not kept, because it changes per request and
+    /// identifies nothing a reader would recognise.
+    client: String,
+    /// the current reply's pieces of text sent so far (about one a token)
+    decoded: u64,
+}
+
+impl Status {
+    /// Slot i's line, made when first asked for.
+    fn slot(&mut self, i: usize) -> &mut SlotNow {
+        if self.slots.len() <= i {
+            self.slots.resize(i + 1, SlotNow::default());
+        }
+        &mut self.slots[i]
+    }
+
+    /// How many slots are writing a reply.
+    fn busy(&self) -> usize {
+        self.slots.iter().filter(|s| s.busy).count()
+    }
+
+    /// How many slots are free (there is always at least one slot).
+    fn free(&self) -> usize {
+        self.slots.len().max(1) - self.busy()
+    }
+}
+
 static STATUS: std::sync::LazyLock<std::sync::Mutex<Status>> = std::sync::LazyLock::new(Default::default);
 
 fn state() -> std::sync::MutexGuard<'static, Status> {
     STATUS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// GET /slots, in llama-server's shape: one slot, since one reply is written at a time.
+/// GET /slots, in llama-server's shape: an entry a slot (one, unless TORC_SLOTS holds several conversations).
 fn slots() -> Value {
-    let st = state();
+    let mut st = state();
+    let _ = st.slot(0);
     let ctx = SERVED.get().map_or(0, |s| s.1);
-    let max = st.params["n_predict"].as_i64().unwrap_or(-1);
-    let remain = if st.busy && max >= 0 { (max - st.decoded as i64).max(0) } else { -1 };
     // how far the prompt being read has got, under the names llama-server uses for the same thing: a monitor that has
     // watched a llama-server asks this server the same question. Until a model reports its progress the two are zero,
-    // which is also what a llama-server answers between tasks
+    // which is also what a llama-server answers between tasks. With several slots it is the last prompt's reading,
+    // whichever slot that is in
     let (reading, read, _) = model::status::reading();
-    json!([{"id": 0, "id_task": st.task, "n_ctx": ctx, "is_processing": st.busy, "params": st.params,
-        "n_prompt_tokens": reading, "n_prompt_tokens_processed": read,
-        "next_token": {"has_next_token": st.busy, "n_remain": remain, "n_decoded": st.decoded}}])
+    let all: Vec<Value> = st
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(i, sl)| {
+            let max = sl.params["n_predict"].as_i64().unwrap_or(-1);
+            let remain = if sl.busy && max >= 0 { (max - sl.decoded as i64).max(0) } else { -1 };
+            json!({"id": i, "id_task": sl.task, "n_ctx": ctx, "is_processing": sl.busy, "params": sl.params,
+                "n_prompt_tokens": reading, "n_prompt_tokens_processed": read,
+                "next_token": {"has_next_token": sl.busy, "n_remain": remain, "n_decoded": sl.decoded}})
+        })
+        .collect();
+    Value::Array(all)
 }
 
 /// GET /torc/status: what the page at / draws. The model, what is being read and written at this moment, the totals
@@ -487,10 +526,10 @@ fn status_json() -> Value {
         "layout": model::tune::layout(),
         // what is happening in the one slot, right now: all zeros and false between replies
         "live": {
-            "busy": st.busy,
+            "busy": st.busy() > 0,
             "task": st.task,
             "waiting": st.waiting,
-            "decoded": st.decoded,
+            "decoded": st.slots.iter().filter(|s| s.busy).map(|s| s.decoded).sum::<u64>(),
             "prompt_tokens": tokens,
             "prompt_done": done,
             "prompt_seconds": prompt_s,
@@ -572,7 +611,7 @@ fn metrics() -> String {
     let gauges = [
         ("prompt_tokens_seconds", "Average prompt throughput in tokens/s", per(pn, ps)),
         ("predicted_tokens_seconds", "Average generation throughput in tokens/s", per(wn, ws)),
-        ("requests_processing", "Number of requests processing", if st.busy { 1.0 } else { 0.0 }),
+        ("requests_processing", "Number of requests processing", st.busy() as f64),
         ("requests_deferred", "Number of requests deferred", st.waiting as f64),
     ];
     let mut out = String::new();
@@ -590,8 +629,8 @@ fn has_param(path: &str, name: &str) -> bool {
     query.split('&').any(|p| p.split_once('=').is_some_and(|(k, v)| k == name && !v.is_empty()))
 }
 
-/// The model, with what it does noted in STATUS as it goes.
-struct Noted<'a>(&'a mut dyn Serve);
+/// The model (one slot's engine, and the slot's number), with what it does noted in STATUS as it goes.
+struct Noted<'a>(&'a mut dyn Serve, usize);
 
 impl Serve for Noted<'_> {
     fn name(&self) -> &str {
@@ -603,17 +642,21 @@ impl Serve for Noted<'_> {
     }
 
     fn reply(&mut self, c: &api::Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
+        let me = self.1;
         let (task, asked, client) = {
             let mut st = state();
-            st.busy = true;
             st.task += 1;
-            st.decoded = 0;
-            st.params = json!({"n_predict": c.max, "max_tokens": c.max, "seed": c.seed, "temperature": c.temperature,
+            let task = st.task;
+            let sl = st.slot(me);
+            sl.busy = true;
+            sl.task = task;
+            sl.decoded = 0;
+            sl.params = json!({"n_predict": c.max, "max_tokens": c.max, "seed": c.seed, "temperature": c.temperature,
                 "top_k": c.top_k.unwrap_or(40), "top_p": c.top_p, "presence_penalty": c.presence_penalty,
                 "frequency_penalty": c.frequency_penalty, "stream": c.stream});
             // what was asked, for the page, which drops it again unless TORC_STATUS_TEXT is on, and who asked it,
             // which TORC_STATUS_CLIENT decides in the same way
-            (st.task, model::status::asked(&c.msgs), st.client.clone())
+            (task, model::status::asked(&c.msgs), sl.client.clone())
         };
         let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         // the start of the answer, for the same page and the same switch. Held only as long as a snippet is: a reply
@@ -622,7 +665,7 @@ impl Serve for Noted<'_> {
         let mut thinking = String::new();
         let r = self.0.reply(c, &mut |reasoning, t| {
             if !t.is_empty() {
-                state().decoded += 1;
+                state().slot(me).decoded += 1;
                 if model::status::note_token() {
                     // the first token of a reply: the prompt is read, and the interval that matters from here is the
                     // writing of the answer
@@ -639,7 +682,7 @@ impl Serve for Noted<'_> {
         let (pn, ps, first, wn, ws) = self.0.timed();
         let kept = self.0.kept();
         let mut st = state();
-        st.busy = false;
+        st.slot(me).busy = false;
         // whatever the reply was, nothing of it is "in progress" now: a monitor that watches for a counter to drop
         // learns the run ended, and a model that reports no progress leaves nothing standing either
         model::status::read_end();
@@ -865,7 +908,7 @@ fn handle(mut s: TcpStream, jobs: &std::sync::mpsc::Sender<Job>, open: Open, por
         }
         // what the server is doing, for monitors: as llama-server answers, ?fail_on_no_slot=1 makes a busy server a 503
         ("GET", "/v1/slots") => {
-            if has_param(&raw, "fail_on_no_slot") && state().busy {
+            if has_param(&raw, "fail_on_no_slot") && state().free() == 0 {
                 let j = json!({"error": {"code": 503, "message": "no slot available", "type": "unavailable_error"}});
                 respond(&mut s, "503 Service Unavailable", "application/json", &j.to_string());
             } else {
@@ -879,7 +922,7 @@ fn handle(mut s: TcpStream, jobs: &std::sync::mpsc::Sender<Job>, open: Open, por
             let waited = {
                 let mut st = state();
                 st.waiting += 1;
-                st.busy || st.waiting > 1
+                st.free() == 0 || st.waiting > st.free()
             };
             if jobs.send(Job { method, path, body, s, waited, client, _open: open, _held: held }).is_err() {
                 state().waiting -= 1;
@@ -916,12 +959,12 @@ fn still_there(looks: &mut u32) -> bool {
 }
 
 /// A request on the model's thread: the routes that need the model, or that change what it starts with next.
-fn run(e: &mut dyn Serve, j: Job) {
+fn run(e: &mut Noted, j: Job) {
     let Job { method, path, body, mut s, waited, client, .. } = j;
     let s = &mut s;
-    // whose request this is, for the status page: set here rather than where it was read, because the model's thread
+    // whose request this is, for the status page: set here rather than where it was read, because a slot's thread
     // takes one request at a time and the address has to belong to the one actually running
-    state().client = client;
+    state().slot(e.1).client = client;
     match (method.as_str(), path.as_str()) {
         ("GET", "/torc/settings") => {
             respond(s, "200 OK", "application/json", &model::profile::export(e.name()).to_string());
@@ -967,7 +1010,7 @@ fn run(e: &mut dyn Serve, j: Job) {
             if let Ok(look) = s.try_clone() {
                 model::chat::serve::set_client_check(Some(Box::new(move || gone(&look))));
             }
-            complete(e, s, a, c);
+            complete(&mut *e, s, a, c);
             model::chat::serve::set_client_check(None);
         }
     }
@@ -1164,7 +1207,8 @@ fn main() {
         {
             let _ = writeln!(f, "{t} {name}: {info}\n{bt}");
         }
-        if name == "main" {
+        // a slot's thread (TORC_SLOTS) may hold the model's turn, and the other slots would wait for it for ever
+        if name == "main" || name.starts_with("slot ") {
             std::process::exit(101);
         }
     }));
@@ -1226,11 +1270,25 @@ fn main() {
     let written = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let since = written.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let _ = CREATED.set(since);
-    let mut e = match arch.as_deref() {
+    // TORC_SLOTS=n: n conversations held at once (the shared engine only; the others hold one)
+    let n_slots = model::switches::num::<usize>("TORC_SLOTS").unwrap_or(1).max(1);
+    let shared = !matches!(arch.as_deref(), Some("gemma4" | "gpt-oss" | "inkling2_loop"));
+    if n_slots > 1 && !shared {
+        eprintln!("torc-server: TORC_SLOTS={n_slots}: this model's engine holds one conversation; one slot");
+    }
+    let mut e: Box<dyn Serve> = match arch.as_deref() {
         Some("gemma4") => model::models::gemma::serve::open(path, ctx, name),
         Some("gpt-oss") => model::models::gptoss::serve::open(path, ctx, name),
         Some("inkling2_loop") => model::models::inkling::serve::open(path, ctx, name),
         // every other architecture is one of Model's (models/qwen), which refuses a file it can't run
+        _ if n_slots > 1 => {
+            let mut v = model::models::qwen::serve::open_slots(path, ctx, name, n_slots);
+            if v.len() > 1 {
+                model::pool::apply_tuned_pin();
+                return listen_slots(v, port, ctx);
+            }
+            v.remove(0)
+        }
         _ => model::models::qwen::serve::open(path, ctx, name),
     };
     // the pinning torc-tune chose for this model on this machine, now that its tune file can be found
@@ -1242,14 +1300,51 @@ fn main() {
 /// its own thread (handle), and the model works on one request at a time here, on the main thread, in the order their
 /// requests arrive in full.
 fn listen(e: &mut dyn Serve, port: u16, ctx: usize) {
+    let queue = open_ports(e.name(), e.sees(), port, ctx);
+    // between requests: after TORC_IDLE_SAVE seconds without one (default 60, 0 = never) the current chat goes to disk
+    // as well (save_leaving), so a reload or a restart comes back to it warm
+    let idle = model::switches::num::<u64>("TORC_IDLE_SAVE").unwrap_or(60);
+    let mut e = Noted(e, 0);
+    let mut last = std::time::Instant::now();
+    loop {
+        match queue.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(job) => {
+                {
+                    let mut st = state();
+                    st.waiting = st.waiting.saturating_sub(1);
+                }
+                // only a reply counts: a client's model polls between chats do not keep the chat off the disk
+                let n = e.replies();
+                run(&mut e, job);
+                if e.replies() != n {
+                    last = std::time::Instant::now();
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if idle > 0 && last.elapsed().as_secs() >= idle {
+                    e.idle();
+                    last = std::time::Instant::now() + std::time::Duration::from_secs(86400 * 365);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                eprintln!("torc-server: no longer taking connections");
+                std::process::exit(1)
+            }
+        }
+    }
+}
+
+/// Opens the API's port (and the status page's, when it has its own) and starts taking connections on threads of their
+/// own; returns the queue the requests that need the model arrive on, in the order they arrived in full.
+fn open_ports(served: &str, sees: bool, port: u16, ctx: usize) -> std::sync::mpsc::Receiver<Job> {
     // this machine only, unless TORC_HOST says otherwise; then TORC_API_KEY, when set, is what another machine's
     // requests must carry (this machine's never need it)
     let host = model::switches::get("TORC_HOST").unwrap_or_else(|| "127.0.0.1".into());
     let key = model::switches::get("TORC_API_KEY").map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     let keyed = key.is_some();
     let _ = KEY.set(key);
-    let _ = SERVED.set((e.name().to_string(), ctx));
-    let _ = VISION.set(e.sees());
+    let _ = SERVED.set((served.to_string(), ctx));
+    let _ = VISION.set(sees);
     let l = TcpListener::bind((host.as_str(), port)).unwrap_or_else(|err| {
         eprintln!("torc-server: cannot listen on {host}:{port}: {err}");
         std::process::exit(1)
@@ -1257,7 +1352,7 @@ fn listen(e: &mut dyn Serve, port: u16, ctx: usize) {
     let mut open = !(host.eq_ignore_ascii_case("localhost") || host.parse().is_ok_and(local_peer));
     // the key is only news when other machines can reach the API: a key set for the status page alone is said with it
     let needs = if keyed && open { ", other machines need the API key" } else { "" };
-    eprintln!("torc-server: {} on {host}:{port}{needs}", e.name());
+    eprintln!("torc-server: {served} on {host}:{port}{needs}");
     if model::switches::get("TORC_STATUS_PORT").is_some() && model::status::port().is_none() {
         eprintln!("torc-server: TORC_STATUS_PORT is not a port (1 to 65535): the status page stays on the API's port");
     }
@@ -1307,34 +1402,150 @@ fn listen(e: &mut dyn Serve, port: u16, ctx: usize) {
         eprintln!("torc-server: cannot start taking connections: {err}");
         std::process::exit(1)
     }
-    // between requests: after TORC_IDLE_SAVE seconds without one (default 60, 0 = never) the current chat goes to disk
-    // as well (save_leaving), so a reload or a restart comes back to it warm
+    queue
+}
+
+/// A slot's thread's work: a request, or a save after the slot has been idle a while (TORC_IDLE_SAVE).
+enum Work {
+    Job(Job),
+    Idle,
+}
+
+/// What the dispatcher knows of a slot.
+struct SlotRun {
+    tx: std::sync::mpsc::Sender<Work>,
+    busy: bool,
+    /// the messages of the slot's last chat request (its conversation: the next turn starts with them)
+    last: Vec<Value>,
+    /// when its last request ended, and whether the idle save went since
+    done: std::time::Instant,
+    saved_idle: bool,
+    used: bool,
+}
+
+/// The messages of a chat request (what decides which slot holds its conversation), or None for a request that is
+/// not a reply (a token count, the settings).
+fn chat_msgs(j: &Job) -> Option<Vec<Value>> {
+    if j.method != "POST" || j.path == "/v1/messages/count_tokens" || j.path == "/torc/settings" {
+        return None;
+    }
+    let req = serde_json::from_slice::<Value>(&j.body).ok()?;
+    let c = match j.path.as_str() {
+        "/v1/chat/completions" => api::from_chat_completions(&req),
+        "/v1/responses" => api::from_responses(&req),
+        _ => api::from_messages(&req),
+    };
+    Some(c.msgs)
+}
+
+/// The slot a request goes to now, or None to wait for one. A chat goes to the free slot that holds its conversation
+/// (its last request's messages begin this one), the longest such; if a busy slot holds it, it waits for that slot.
+/// Otherwise a slot never used, else the free slot idle the longest: its chat then goes to disk as the request starts
+/// (save_leaving, as a single slot does when a new chat comes). Anything else goes to any free slot.
+fn pick(msgs: &Option<Vec<Value>>, slots: &[SlotRun]) -> Option<usize> {
+    let free = |i: &usize| !slots[*i].busy;
+    let Some(m) = msgs else { return (0..slots.len()).find(free) };
+    let holds = |sl: &SlotRun| !sl.last.is_empty() && sl.last.len() <= m.len() && m[..sl.last.len()] == sl.last[..];
+    if let Some(i) =
+        (0..slots.len()).filter(|&i| holds(&slots[i])).max_by_key(|&i| (slots[i].last.len(), !slots[i].busy))
+    {
+        return (!slots[i].busy).then_some(i);
+    }
+    (0..slots.len()).filter(free).min_by_key(|&i| (slots[i].used, slots[i].done))
+}
+
+/// TORC_SLOTS: serves several conversations at once. Each slot's engine runs on a thread of its own, in the place the
+/// main thread's pool share used to run (pool::adopt_caller), and the slots take turns on the one model (slots.rs);
+/// this thread hands each request to a slot (pick) and keeps the others waiting in order.
+fn listen_slots(engines: Vec<Box<dyn Serve + Send>>, port: u16, ctx: usize) {
+    let n = engines.len();
+    let queue = open_ports(engines[0].name(), engines[0].sees(), port, ctx);
+    let _ = state().slot(n - 1);
     let idle = model::switches::num::<u64>("TORC_IDLE_SAVE").unwrap_or(60);
-    let mut e = Noted(e);
-    let mut last = std::time::Instant::now();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
+    let mut slots: Vec<SlotRun> = Vec::with_capacity(n);
+    for (i, mut eng) in engines.into_iter().enumerate() {
+        let (tx, rx) = std::sync::mpsc::channel::<Work>();
+        let done = done_tx.clone();
+        let t = std::thread::Builder::new().name(format!("slot {i}")).spawn(move || {
+            model::pool::adopt_caller();
+            let mut e = Noted(&mut *eng, i);
+            while let Ok(w) = rx.recv() {
+                match w {
+                    Work::Job(j) => run(&mut e, j),
+                    Work::Idle => e.idle(),
+                }
+                if done.send(i).is_err() {
+                    return;
+                }
+            }
+        });
+        if let Err(err) = t {
+            eprintln!("torc-server: cannot start slot {i}: {err}");
+            std::process::exit(1)
+        }
+        slots.push(SlotRun {
+            tx,
+            busy: false,
+            last: Vec::new(),
+            done: std::time::Instant::now(),
+            saved_idle: true,
+            used: false,
+        });
+    }
+    // requests taken off the queue that wait for a slot, in their order of arrival
+    let mut waiting: std::collections::VecDeque<(Job, Option<Vec<Value>>)> = std::collections::VecDeque::new();
     loop {
-        match queue.recv_timeout(std::time::Duration::from_millis(50)) {
+        let wait = if waiting.is_empty() { 50 } else { 5 };
+        match queue.recv_timeout(std::time::Duration::from_millis(wait)) {
             Ok(job) => {
-                {
-                    let mut st = state();
-                    st.waiting = st.waiting.saturating_sub(1);
-                }
-                // only a reply counts: a client's model polls between chats do not keep the chat off the disk
-                let n = e.replies();
-                run(&mut e, job);
-                if e.replies() != n {
-                    last = std::time::Instant::now();
-                }
+                let m = chat_msgs(&job);
+                waiting.push_back((job, m));
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if idle > 0 && last.elapsed().as_secs() >= idle {
-                    e.idle();
-                    last = std::time::Instant::now() + std::time::Duration::from_secs(86400 * 365);
-                }
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 eprintln!("torc-server: no longer taking connections");
                 std::process::exit(1)
+            }
+        }
+        while let Ok(i) = done_rx.try_recv() {
+            slots[i].busy = false;
+            slots[i].done = std::time::Instant::now();
+        }
+        // each waiting request in order, to a slot if one is right for it now; one that waits for a busy slot does
+        // not hold up those behind it
+        let mut k = 0;
+        while k < waiting.len() {
+            match pick(&waiting[k].1, &slots) {
+                Some(i) => {
+                    let (job, m) = waiting.remove(k).expect("k is inside the queue");
+                    {
+                        let mut st = state();
+                        st.waiting = st.waiting.saturating_sub(1);
+                    }
+                    if let Some(m) = m {
+                        slots[i].last = m;
+                        slots[i].used = true;
+                        slots[i].saved_idle = false;
+                    }
+                    slots[i].busy = true;
+                    if slots[i].tx.send(Work::Job(job)).is_err() {
+                        eprintln!("torc-server: slot {i} has stopped");
+                        std::process::exit(1)
+                    }
+                }
+                None => k += 1,
+            }
+        }
+        // a slot idle for TORC_IDLE_SAVE seconds saves its chat to disk, once
+        for (i, sl) in slots.iter_mut().enumerate() {
+            if idle > 0 && !sl.busy && !sl.saved_idle && sl.done.elapsed().as_secs() >= idle {
+                sl.saved_idle = true;
+                sl.busy = true;
+                if sl.tx.send(Work::Idle).is_err() {
+                    eprintln!("torc-server: slot {i} has stopped");
+                    std::process::exit(1)
+                }
             }
         }
     }

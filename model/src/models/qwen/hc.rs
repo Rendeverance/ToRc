@@ -1019,6 +1019,12 @@ impl Ngram {
         }
     }
 
+    /// The rings themselves (values, tokens): a server's slots (TORC_SLOTS) swap them in and out with the rest of a
+    /// sequence's state.
+    pub(crate) fn rings_mut(&mut self) -> (&mut Vec<f32>, &mut Vec<i32>) {
+        (&mut self.hist, &mut self.tok)
+    }
+
     /// Returns None when the file has no n-gram embeddings.
     pub fn load(w: &Weights, h: &Hparams) -> Result<Option<Ngram>> {
         let m = Meta::parse(&w.file.metadata)?;

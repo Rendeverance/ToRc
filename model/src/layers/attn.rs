@@ -86,7 +86,9 @@ pub fn kv_switch() -> Result<Option<KvFmt>> {
 /// One layer's cache: n_head_kv x n_ctx x head_dim bytes, with a scale per (KV head, position). For qwen4exp (kv_f16)
 /// the numbers are held at sixteen bits in k16 / v16 instead, and k and v are empty; in the f32 format (KvFmt::F32)
 /// in k32 / v32, with every scale 1. With `ring`, position p is kept at slot p % cap (a sliding-window layer that keeps
-/// only its last cap positions; fattn reads it so when the window and the block fit in cap).
+/// only its last cap positions; fattn reads it so when the window and the block fit in cap). Clone: a server's slots
+/// (TORC_SLOTS) start from copies of the cache as the model loaded it.
+#[derive(Clone)]
 pub struct KvCache {
     pub k: Vec<i8>,
     pub v: Vec<i8>,

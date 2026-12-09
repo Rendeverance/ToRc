@@ -96,7 +96,8 @@ pub struct RecLayer {
 /// The recurrent state of one layer: the convolution's last d_conv - 1 inputs, the fp16 DeltaNet state (for qwen4exp it
 /// is f32, held as pairs of u16 in the same buffer, twice as long and 4-aligned: see rec_core), and the log that makes
 /// a block revertible (for MTP verification). During a revertible block, `conv` and `ssm` stay as the state before it
-/// (the base), and the block's state is the log's tip.
+/// (the base), and the block's state is the log's tip. Clone: a server's slots (TORC_SLOTS) start from copies.
+#[derive(Clone)]
 pub struct RecState {
     pub conv: Vec<f32>,
     pub ssm: Vec<u16>,
@@ -109,7 +110,7 @@ pub struct RecState {
 /// place. If everything is kept, the tip becomes the state (a swap). Rolling back to the first `kept` tokens means
 /// taking the base, untouched, and running those tokens' convolution and recurrence again from the log, with the same
 /// kernels in the same order, which gives the same bits as a block of `kept` tokens. The buffers are kept between uses.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct RecLog {
     active: bool,
     /// whether the tip holds the block's state (a call has run since begin)

@@ -18,6 +18,7 @@
 //! drafts, sampled or greedy.
 
 use super::sample::Sampling;
+use super::slots::{Mref, Turn};
 use crate::api;
 use crate::chat::format::{b64, images_of};
 use crate::chat::json_calls;
@@ -26,9 +27,10 @@ use crate::serve::{Reply, Serve, bad_request, defused, defused_tools};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::Arc;
 
 struct Engine {
-    m: crate::Model,
+    m: Mref,
     tok: crate::tok::Tokenizer,
     nv: usize,
     stops: Vec<u32>,
@@ -61,7 +63,7 @@ struct Engine {
     kept: usize,
     /// the vision tower, when TORC_MMPROJ names a projector file: it turns a request's picture into the rows that
     /// stand where the prompt's `<|image_pad|>` tokens would otherwise be read
-    tower: Option<crate::vision::mmproj::Tower>,
+    tower: Option<Arc<crate::vision::mmproj::Tower>>,
     /// `<|vision_start|>`, `<|image_pad|>`, `<|vision_end|>` as token ids, when this vocabulary has all three
     marks: Option<[u32; 3]>,
     /// the pictures of the request being served, decoded, in the order the prompt's markers appear in
@@ -87,6 +89,9 @@ struct Engine {
     /// the request in progress asked for one tool call at most (parallel_tool_calls false): the reply ends at the end
     /// of its first call
     one_call: bool,
+    /// TORC_SLOTS: the turn on the model this slot shares with the others, and the slot's number (None: one slot, the
+    /// model its own)
+    slot: Option<(Arc<Turn>, usize)>,
 }
 
 /// A reply's MTP state: the next pass's first draft and its confidence, and the block's last hidden row; the tokens of
@@ -115,6 +120,28 @@ struct PipeSpec {
 }
 
 impl Engine {
+    /// TORC_SLOTS: takes the turn on the shared model (its sequence is then this slot's), with the list of states
+    /// saved on disk that every slot shares. Nothing with one slot.
+    fn take_turn(&mut self) {
+        if let Some((t, i)) = &self.slot {
+            t.take(*i, &mut self.saved);
+        }
+    }
+
+    fn give_turn(&mut self) {
+        if let Some((t, _)) = &self.slot {
+            t.give(&mut self.saved);
+        }
+    }
+
+    /// A pause in a reply: another slot waiting for the model gets a turn first. The fields it needs, apart from the
+    /// rest, so it can sit inside a loop that holds other fields of the engine.
+    fn pause_at(slot: &Option<(Arc<Turn>, usize)>, saved: &mut Vec<Vec<u32>>) {
+        if let Some((t, i)) = slot {
+            t.pause(*i, saved);
+        }
+    }
+
     fn metric(&mut self, v: Value) {
         put(&mut self.metrics, v);
     }
@@ -728,6 +755,8 @@ impl Engine {
                     // client that has gone costs at most the block in progress
                     let (mut r, mut p0) = (Ok(()), p);
                     while p0 < q {
+                        // TORC_SLOTS: another slot's reply goes on between this prompt's blocks
+                        Self::pause_at(&self.slot, &mut self.saved);
                         if crate::chat::serve::client_gone() {
                             gone_at = p0;
                             r = Err(crate::chat::serve::gone_error());
@@ -911,6 +940,8 @@ impl Engine {
                 }
                 pending.drain(..ok);
             }
+            // TORC_SLOTS: another slot's reply writes its token here
+            Self::pause_at(&self.slot, &mut self.saved);
             if dr_due {
                 dr = self.mtp_start(&ids, mtp_tail.take(), t1)?;
                 dr_due = false;
@@ -1157,41 +1188,9 @@ impl Engine {
     }
 }
 
-impl Serve for Engine {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// The prompt's length in tokens: what a request's usage reports, and what `/v1/messages/count_tokens`
-    /// answers. A picture counts as the grid the tower would give it (its own three marker tokens, plus one token
-    /// per merged block) rather than as the three markers alone, so the number a client is told matches the prompt
-    /// the request would cost. Decoding and resizing decide that grid, and both are cheap next to the tower pass
-    /// they stand in for.
-    fn count(&self, c: &api::Chat) -> usize {
-        let marks = self.prompt_of(c).matches(crate::chat::format::VISION_MARK).count();
-        let base = self.tok.encode(&self.prompt_of(c), true).map_or(0, |v| v.len());
-        if marks == 0 {
-            return base;
-        }
-        // a picture this server cannot read counts as its markers alone: the request would be refused, and a number is
-        // being asked for, not an error
-        let Some(tower) = self.tower.as_ref() else { return base };
-        let extra = match take_pictures(&c.msgs) {
-            Ok(pics) => pics
-                .iter()
-                .filter_map(|b| crate::vision::pixel::decode(b).ok())
-                .map(|img| {
-                    let (tw, th) = crate::vision::fit(&tower.hp, img.w, img.h);
-                    crate::vision::tokens_for(tower, tw, th)
-                })
-                .sum(),
-            // the pictures cannot be read: they would fail the request, and their markers are already in `base`
-            Err(_) => 0,
-        };
-        base + extra
-    }
-
-    fn reply(&mut self, c: &api::Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
+impl Engine {
+    /// The reply (Serve::reply), with the turn held when the model is shared.
+    fn answer(&mut self, c: &api::Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
         // the request's pictures, in the order their markers appear in the prompt: content_text wrote one marker per
         // picture part, and both walk the messages in the same order
         self.pictures = take_pictures(&c.msgs).map_err(bad_request)?;
@@ -1239,6 +1238,49 @@ impl Serve for Engine {
         let finish = if finish == "tool_calls" && calls.is_empty() { "stop" } else { finish };
         Ok(Reply { prompt, output, reasoning, finish, calls })
     }
+}
+
+impl Serve for Engine {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The prompt's length in tokens: what a request's usage reports, and what `/v1/messages/count_tokens`
+    /// answers. A picture counts as the grid the tower would give it (its own three marker tokens, plus one token
+    /// per merged block) rather than as the three markers alone, so the number a client is told matches the prompt
+    /// the request would cost. Decoding and resizing decide that grid, and both are cheap next to the tower pass
+    /// they stand in for.
+    fn count(&self, c: &api::Chat) -> usize {
+        let marks = self.prompt_of(c).matches(crate::chat::format::VISION_MARK).count();
+        let base = self.tok.encode(&self.prompt_of(c), true).map_or(0, |v| v.len());
+        if marks == 0 {
+            return base;
+        }
+        // a picture this server cannot read counts as its markers alone: the request would be refused, and a number is
+        // being asked for, not an error
+        let Some(tower) = self.tower.as_ref() else { return base };
+        let extra = match take_pictures(&c.msgs) {
+            Ok(pics) => pics
+                .iter()
+                .filter_map(|b| crate::vision::pixel::decode(b).ok())
+                .map(|img| {
+                    let (tw, th) = crate::vision::fit(&tower.hp, img.w, img.h);
+                    crate::vision::tokens_for(tower, tw, th)
+                })
+                .sum(),
+            // the pictures cannot be read: they would fail the request, and their markers are already in `base`
+            Err(_) => 0,
+        };
+        base + extra
+    }
+
+    fn reply(&mut self, c: &api::Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
+        // with slots, the model runs this slot's sequence from here to the end of the reply (pausing for the others)
+        self.take_turn();
+        let r = self.answer(c, emit);
+        self.give_turn();
+        r
+    }
 
     fn kept(&self) -> usize {
         self.kept
@@ -1257,7 +1299,9 @@ impl Serve for Engine {
     }
 
     fn idle(&mut self) {
+        self.take_turn();
         self.save_idle();
+        self.give_turn();
     }
 }
 
@@ -1328,16 +1372,102 @@ fn take_pictures(msgs: &[Value]) -> Result<Vec<Vec<u8>>, String> {
 }
 
 pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
-    // TORC_TOKENIZER=<original model> with TORC_VOCAB_MAP=<a u32 per model id: the original's id> runs a
-    // vocabulary-sliced model (an English-only Flash Next, for example) through the original model's tokenizer
-    let tok = match (crate::switches::get("TORC_TOKENIZER"), crate::switches::get("TORC_VOCAB_MAP")) {
+    Box::new(build(path, ctx, name))
+}
+
+/// The model's tokenizer. TORC_TOKENIZER=<original model> with TORC_VOCAB_MAP=<a u32 per model id: the original's id>
+/// runs a vocabulary-sliced model (an English-only Flash Next, for example) through the original model's tokenizer.
+fn tokenizer(path: &str) -> crate::tok::Tokenizer {
+    match (crate::switches::get("TORC_TOKENIZER"), crate::switches::get("TORC_VOCAB_MAP")) {
         (Some(t), Some(m)) => crate::tok::Tokenizer::mapped(&t, &m),
         _ => crate::tok::Tokenizer::open(path),
     }
     .unwrap_or_else(|e| {
         eprintln!("torc-server: {e}");
         std::process::exit(1)
-    });
+    })
+}
+
+/// Why this server can't hold several conversations at once (TORC_SLOTS), if it can't. A pipeline worker holds one
+/// sequence, and the GPU tier keeps a copy of one sequence's keys and values on the card. The NPU tier holds weights
+/// only, and the slot holding the turn is the only one calling it, as the main thread was.
+fn slots_refused() -> Option<&'static str> {
+    if crate::switches::given("TORC_PIPE") {
+        Some("two machines (TORC_PIPE)")
+    } else if cfg!(feature = "gpu") {
+        Some("a build with the GPU tier")
+    } else {
+        None
+    }
+}
+
+/// TORC_SLOTS=n: n conversations held at once on one model, each in a slot of its own that the server runs on a thread
+/// of its own (slots.rs). The first is the engine open() makes; the others share its model, each with a state of its
+/// own (a copy of the loaded model's, taken now: a slot costs one context's keys and values). With n below 2, or where
+/// slots_refused says why not, one slot: the server as it always was.
+pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n: usize) -> Vec<Box<dyn Serve + Send>> {
+    let mut lead = build(path, ctx, name);
+    if n < 2 {
+        return vec![Box::new(lead)];
+    }
+    if let Some(why) = slots_refused() {
+        eprintln!("torc-server: TORC_SLOTS={n} is for one machine without the GPU tier, not {why}: one slot");
+        return vec![Box::new(lead)];
+    }
+    let Mref::Own(model) = std::mem::replace(&mut lead.m, Mref::Shared(std::ptr::null_mut())) else {
+        unreachable!("a new engine owns its model")
+    };
+    // the model lives as long as the server, shared by the slots through the turn
+    let p: *mut crate::Model = Box::into_raw(model);
+    // SAFETY: no slot runs yet; p is the model just loaded
+    let parked = std::iter::once(None).chain((1..n).map(|_| Some(unsafe { &*p }.seq_dup()))).collect();
+    let turn = Arc::new(Turn::new(p, parked, std::mem::take(&mut lead.saved)));
+    lead.m = Mref::Shared(p);
+    lead.slot = Some((turn.clone(), 0));
+    let mut v: Vec<Box<dyn Serve + Send>> = Vec::with_capacity(n);
+    for i in 1..n {
+        v.push(Box::new(Engine {
+            m: Mref::Shared(p),
+            tok: tokenizer(path),
+            nv: lead.nv,
+            stops: lead.stops.clone(),
+            seen: Vec::new(),
+            name: lead.name.clone(),
+            reason_start: lead.reason_start,
+            reason_end: lead.reason_end,
+            reasons: lead.reasons,
+            think_default: lead.think_default,
+            tool_start: lead.tool_start,
+            tool_end: lead.tool_end,
+            ctx: lead.ctx,
+            metrics: lead.metrics.as_ref().and_then(|f| f.try_clone().ok()),
+            replies: 0,
+            mark: None,
+            sysmark: None,
+            kept: 0,
+            tower: lead.tower.clone(),
+            marks: lead.marks,
+            pictures: Vec::new(),
+            saved: Vec::new(),
+            turns: 0,
+            touched: false,
+            pull: lead.pull,
+            block: lead.block,
+            mtp_d: lead.mtp_d,
+            pl: crate::plan::planner(),
+            timed: (0, 0.0, 0.0, 0, 0.0),
+            one_call: false,
+            slot: Some((turn.clone(), i)),
+        }));
+    }
+    v.insert(0, Box::new(lead));
+    eprintln!("torc-server: {n} slots: {n} conversations held at once, taking turns on the model");
+    v
+}
+
+/// The shared engine for one model file (open, open_slots).
+fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
+    let tok = tokenizer(path);
     // the chat template family (Engine::prompt), from the file's metadata
     let meta = format::read::Model::open(path).ok().and_then(|f| format::meta::Meta::parse(&f.metadata).ok());
     let _ = CHAT.set(match meta.as_ref().map(|mm| (mm.str("general.architecture"), mm.str("tokenizer.ggml.pre"))) {
@@ -1417,7 +1547,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         .filter(|p| !p.is_empty())
         .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let mut e = Engine {
-        m,
+        m: Mref::Own(Box::new(m)),
         tok,
         nv,
         stops,
@@ -1435,7 +1565,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         mark: None,
         sysmark: None,
         kept: 0,
-        tower,
+        tower: tower.map(Arc::new),
         marks,
         pictures: Vec::new(),
         saved: Vec::new(),
@@ -1447,6 +1577,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         pl: crate::plan::planner(),
         timed: (0, 0.0, 0.0, 0, 0.0),
         one_call: false,
+        slot: None,
     };
     // MTP drafts are on by default for the qwen35moe and qwen3next blocks, and off for qwen4exp's (Flash Next)
     e.mtp_d = if e.m.mtp_std() {
@@ -1476,7 +1607,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     if !e.saved.is_empty() {
         eprintln!("torc-server: {} saved state(s) on disk", e.saved.len());
     }
-    Box::new(e)
+    e
 }
 
 // Whatever a model writes, every call reader this engine uses ends, and doesn't panic: each good call cut at every
