@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.13 (9 December 2026)
+
+**Several chats at once!** :)
+
+- **Several chats at once (`TORC_SLOTS=N`).** The server holds N chats on one loaded model, each with its own state,
+  and they take turns a token or a prompt block at a time. A new request goes to the slot that already holds its chat.
+  On the CPU every reply is the same text as that chat on its own. `/slots` shows each slot.
+- **Faster than one chat over two boxes.** Each chat has its own connection to the worker, so while the worker runs
+  one chat's half of a token, the main box runs another's. With Qwen4-35B-A3B on two Snapdragon X boxes over USB4, one
+  chat writes 23.5 tok/s and two at once write 43 between them. Three or four share about the same 43.
+- **A new chat doesn't wait for someone else's long prompt.** A prompt being read over two boxes gives way to a
+  waiting chat at most once a second (`TORC_SLOT_SLICE`, in ms, default 1000). A short question sent while a long
+  prompt is being read starts answering in about a second; the long prompt reads a bit slower while that happens.
+- One chat on its own runs exactly as in 0.1.12: same text, same speed.
+- Two boxes: update the worker and the main box together.
+
 ## 0.1.12 (6 December 2026)
 
 **Qwen4-35B-A3B now supported!!!** + speed increases for Flash Next :)
