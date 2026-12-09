@@ -378,6 +378,20 @@ impl Engine {
         Ok(())
     }
 
+    /// TORC_SLOTS over the pipe: t's pass in two halves, with the turn given up while the worker runs its half, so
+    /// another slot's half runs here meanwhile. It picks as decode does: the worker's top K (half_topk) holds the
+    /// sampler's choice (half_recv).
+    fn half_step(&mut self, t: u32, one: &mut [f32]) -> format::Result<()> {
+        let p = self.seen.len() as u32;
+        let st = {
+            let _w = crate::pool::Width::decode();
+            self.m.half(t, p)?
+        };
+        self.m.half_send(t, p, &st)?;
+        Self::pause_at(&self.slot, &mut self.saved);
+        self.m.half_recv(one)
+    }
+
     /// After a link error in the middle of a reply: reconnects with the worker keeping its states and marks
     /// (reconnect_resume), takes both machines back to the mark at the end of this prompt's base (slot 0) and reads
     /// again what followed it: the rest of the prompt and the reply so far as a block, then t (the token whose step
@@ -940,8 +954,12 @@ impl Engine {
                 }
                 pending.drain(..ok);
             }
-            // TORC_SLOTS: another slot's reply writes its token here
-            Self::pause_at(&self.slot, &mut self.saved);
+            // TORC_SLOTS: another slot's reply writes its token here; over the pipe, while the worker has this one
+            // (half_step)
+            let halves = self.slot.is_some() && dr.is_none() && ps.is_none() && !dr_due && self.m.can_half();
+            if !halves {
+                Self::pause_at(&self.slot, &mut self.saved);
+            }
             if dr_due {
                 dr = self.mtp_start(&ids, mtp_tail.take(), t1)?;
                 dr_due = false;
@@ -950,6 +968,13 @@ impl Engine {
             let r = match (dr.as_mut(), ps.as_mut()) {
                 (Some(d), _) => self.mtp_next(t, d, sp),
                 (None, Some(q)) => self.ps_next(t, q, sp),
+                (None, None) if halves => match self.half_step(t, &mut one) {
+                    Ok(()) => {
+                        self.seen.push(t);
+                        Ok(sp.pick(&one))
+                    }
+                    Err(e) => Err(e),
+                },
                 (None, None) => match self.m.decode(t, self.seen.len() as u32, &mut one) {
                     Ok(()) => {
                         self.seen.push(t);
@@ -1392,13 +1417,7 @@ fn tokenizer(path: &str) -> crate::tok::Tokenizer {
 /// sequence, and the GPU tier keeps a copy of one sequence's keys and values on the card. The NPU tier holds weights
 /// only, and the slot holding the turn is the only one calling it, as the main thread was.
 fn slots_refused() -> Option<&'static str> {
-    if crate::switches::given("TORC_PIPE") {
-        Some("two machines (TORC_PIPE)")
-    } else if cfg!(feature = "gpu") {
-        Some("a build with the GPU tier")
-    } else {
-        None
-    }
+    if cfg!(feature = "gpu") { Some("a build with the GPU tier") } else { None }
 }
 
 /// TORC_SLOTS=n: n conversations held at once on one model, each in a slot of its own that the server runs on a thread
@@ -1411,7 +1430,7 @@ pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n: usize) -> Vec
         return vec![Box::new(lead)];
     }
     if let Some(why) = slots_refused() {
-        eprintln!("torc-server: TORC_SLOTS={n} is for one machine without the GPU tier, not {why}: one slot");
+        eprintln!("torc-server: TORC_SLOTS={n} is not for {why} yet: one slot");
         return vec![Box::new(lead)];
     }
     let Mref::Own(model) = std::mem::replace(&mut lead.m, Mref::Shared(std::ptr::null_mut())) else {

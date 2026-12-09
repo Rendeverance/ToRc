@@ -29,6 +29,13 @@
 //! value or NONE for "your own"), so a two-machine tune can try each candidate on both halves and a server can run
 //! the worker with the values that tune chose (TORC_PIPE_TUNED, tune.rs pair_value). A new connection that is not a
 //! resume puts the worker back on its own values.
+//!
+//! Protocol 12: lanes, for a server holding several conversations (TORC_SLOTS). Each slot's thread talks to the worker
+//! on a connection of its own (its lane, set_lane), and the hello's version word carries the lane in bits 16..24. A
+//! worker whose model keeps its state as a sequence (Worker::seq_dup_any) serves each connection on a thread of its
+//! own, keeps a sequence per lane and runs one request at a time, in the order they came (Lanes), so one slot's half
+//! of a token runs on the worker while another slot's runs on the main machine. Any other worker serves one connection
+//! at a time, lane 0 only.
 
 use format::{Result, err};
 use std::io::{Read, Write};
@@ -58,7 +65,12 @@ pub const NONE: u32 = u32::MAX;
 /// The pipe protocol version. Both machines must run the same one: any change to what goes over the wire (a new op,
 /// field or frame, or a different layout of the bytes) moves it on, so a mismatched pair refuses at the hello instead
 /// of misreading each other.
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
+/// The version's own bits in the hello's version word (above them: the lane, and RESUME).
+const VERSION_MASK: u32 = 0xffff;
+/// Protocol 12: the main machine's lane (TORC_SLOTS: its slot), in the hello's version word.
+const LANE_SHIFT: u32 = 16;
+const LANE_MASK: u32 = 0xff;
 /// In the hello's version word: the main machine is coming back after a broken connection, and the worker keeps its
 /// layers' state and marks (so a cut prompt resumes from a checkpoint, see reconnect_resume). Without it, a connection
 /// starts clean.
@@ -100,6 +112,24 @@ struct Link {
 }
 
 static LINK: OnceLock<Option<Link>> = OnceLock::new();
+
+/// Lanes 1.. (protocol 12): each made on first use by the thread that asks for it, and kept for the process's life.
+static LANES: Mutex<Vec<Option<&'static Link>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// The lane this thread's requests go on (set_lane; 0 unless set).
+    static LANE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// TORC_SLOTS: this thread's requests go to the worker on lane `i`'s connection (slot i's own; lane 0 is the one a
+/// server without slots uses).
+pub fn set_lane(i: usize) {
+    LANE.with(|l| l.set(i.min(LANE_MASK as usize)));
+}
+
+fn lane() -> usize {
+    LANE.with(|l| l.get())
+}
 
 /// The connected worker's machine (tune::machine) and whether its NPU tier is on, from its answer to the hello.
 static WORKER_HW: Mutex<Option<(u64, bool)>> = Mutex::new(None);
@@ -172,13 +202,14 @@ fn keepalive(_s: &TcpStream) {}
 
 /// A connection to the worker at `a`, with its hello answered. Err((true, ..)) means the worker refused it (another
 /// model, or an older torc-run); Err((false, ..)) means there is no connection.
-fn connect(a: &str, resume: bool) -> std::result::Result<TcpStream, (bool, String)> {
+fn connect(a: &str, resume: bool, lane: usize) -> std::result::Result<TcpStream, (bool, String)> {
     let mut s = TcpStream::connect(a).map_err(|e| (false, format!("cannot reach {a}: {e}")))?;
     let _ = s.set_nodelay(true);
     keepalive(&s);
     let Some(&(id, ctx, _)) = IDENT.get() else { return Ok(s) };
     let mut b = Vec::with_capacity(20);
-    for v in [HELLO, VERSION | if resume { RESUME } else { 0 }, id as u32, (id >> 32) as u32, ctx] {
+    let word = VERSION | (lane as u32) << LANE_SHIFT | if resume { RESUME } else { 0 };
+    for v in [HELLO, word, id as u32, (id >> 32) as u32, ctx] {
         b.extend(v.to_le_bytes());
     }
     let refused = |e: String| {
@@ -269,32 +300,60 @@ pub fn send_pair(v: [u32; 3]) -> Result<bool> {
 /// because half a model run against another file's other half gives garbage, and one machine may not hold the whole
 /// model.
 pub fn client() -> Option<&'static Mutex<TcpStream>> {
-    LINK.get_or_init(|| {
-        let a = crate::switches::get("TORC_PIPE")?;
-        match connect(&a, false) {
-            Ok(s) => {
-                eprintln!("two boxes (pipeline): worker at {a}");
-                Some(Link { addr: a, s: Mutex::new(s) })
+    let first = LINK
+        .get_or_init(|| {
+            let a = crate::switches::get("TORC_PIPE")?;
+            match connect(&a, false, 0) {
+                Ok(s) => {
+                    eprintln!("two boxes (pipeline): worker at {a}");
+                    Some(Link { addr: a, s: Mutex::new(s) })
+                }
+                Err((true, e)) => {
+                    eprintln!("two boxes (pipeline): {e}");
+                    std::process::exit(3)
+                }
+                // an unreachable worker stops the process too: with a per-machine file this machine holds zeros where the
+                // worker's layers are, so carrying on alone would produce garbage. TORC_PIPE_FALLBACK=1 runs on one machine
+                // instead, for a file that holds every layer
+                Err((false, e)) if crate::switches::on("TORC_PIPE_FALLBACK") => {
+                    eprintln!("two boxes (pipeline): {e}; one box (TORC_PIPE_FALLBACK=1)");
+                    None
+                }
+                Err((false, e)) => {
+                    eprintln!("two boxes (pipeline): {e}; stopping (TORC_PIPE_FALLBACK=1 runs one box)");
+                    std::process::exit(3)
+                }
             }
-            Err((true, e)) => {
-                eprintln!("two boxes (pipeline): {e}");
-                std::process::exit(3)
-            }
-            // an unreachable worker stops the process too: with a per-machine file this machine holds zeros where the
-            // worker's layers are, so carrying on alone would produce garbage. TORC_PIPE_FALLBACK=1 runs on one machine
-            // instead, for a file that holds every layer
-            Err((false, e)) if crate::switches::on("TORC_PIPE_FALLBACK") => {
-                eprintln!("two boxes (pipeline): {e}; one box (TORC_PIPE_FALLBACK=1)");
-                None
-            }
-            Err((false, e)) => {
-                eprintln!("two boxes (pipeline): {e}; stopping (TORC_PIPE_FALLBACK=1 runs one box)");
-                std::process::exit(3)
-            }
+        })
+        .as_ref()?;
+    match lane() {
+        0 => Some(&first.s),
+        n => Some(&lane_link(n, &first.addr).s),
+    }
+}
+
+/// Lane n's connection (n >= 1), made on first use. As for lane 0, a worker that refuses it or does not answer stops
+/// the process.
+fn lane_link(n: usize, addr: &str) -> &'static Link {
+    let mut v = LANES.lock().unwrap_or_else(|p| p.into_inner());
+    if v.len() <= n {
+        v.resize(n + 1, None);
+    }
+    if let Some(l) = v[n] {
+        return l;
+    }
+    match connect(addr, false, n) {
+        Ok(s) => {
+            eprintln!("two boxes (pipeline): lane {n} to the worker at {addr}");
+            let l: &'static Link = Box::leak(Box::new(Link { addr: addr.to_string(), s: Mutex::new(s) }));
+            v[n] = Some(l);
+            l
         }
-    })
-    .as_ref()
-    .map(|l| &l.s)
+        Err((_, e)) => {
+            eprintln!("two boxes (pipeline): lane {n}: {e}");
+            std::process::exit(3)
+        }
+    }
 }
 
 /// A new connection to the worker after an error on the old one: no replies from an abandoned request are left to read,
@@ -311,7 +370,13 @@ pub fn reconnect_resume() -> Result<()> {
 }
 
 fn reconnect_with(resume: bool) -> Result<()> {
-    let Some(l) = LINK.get().and_then(|o| o.as_ref()) else { return Ok(()) };
+    let n = lane();
+    let l = if n == 0 {
+        LINK.get().and_then(|o| o.as_ref())
+    } else {
+        LANES.lock().unwrap_or_else(|p| p.into_inner()).get(n).copied().flatten()
+    };
+    let Some(l) = l else { return Ok(()) };
     // the old connection is shut first, because the worker serves one connection at a time and only answers the new
     // hello once the old one has ended
     let _ = l.s.lock().unwrap_or_else(|p| p.into_inner()).shutdown(std::net::Shutdown::Both);
@@ -319,7 +384,7 @@ fn reconnect_with(resume: bool) -> Result<()> {
     // (another model or protocol) is final
     let mut tries = 0;
     let s = loop {
-        match connect(&l.addr, resume) {
+        match connect(&l.addr, resume, n) {
             Ok(s) => break s,
             Err((false, e)) if tries < 12 => {
                 tries += 1;
@@ -723,6 +788,92 @@ pub trait Worker {
     }
     /// Writes the experts this run used into the machine's usage file.
     fn usage_flush(&self) {}
+    /// Protocol 12 (lanes): the live sequence state (the qwen engine's Seq), boxed, so the worker can keep one per lane.
+    /// None (the default) for a model without one, which then serves one connection at a time.
+    fn seq_dup_any(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
+    /// Swaps the live sequence state with `s` (one that seq_dup_any gave).
+    fn seq_swap_any(&mut self, _s: &mut Box<dyn std::any::Any + Send>) {}
+}
+
+/// The worker's model as its connections' threads reach it (serve_on): a fresh reference at each use, and with lanes
+/// only inside a turn (Lanes), so no two threads use it at once.
+struct Mp<M>(*mut M);
+
+impl<M> std::ops::Deref for Mp<M> {
+    type Target = M;
+    fn deref(&self) -> &M {
+        // SAFETY: the model outlives serve_on, and is used by one connection at a time (Lanes, or one connection)
+        unsafe { &*self.0 }
+    }
+}
+
+impl<M> std::ops::DerefMut for Mp<M> {
+    fn deref_mut(&mut self) -> &mut M {
+        // SAFETY: as deref
+        unsafe { &mut *self.0 }
+    }
+}
+
+// SAFETY: a connection's thread uses the model only in its turn (Lanes)
+unsafe impl<M> Send for Mp<M> {}
+
+/// The worker's turn between its connections (protocol 12): a request runs only in its turn, given in the order the
+/// requests came. The model holds the sequence of the lane that ran last (`owner`); the other lanes' wait here, and a
+/// lane's first turn starts from a copy of the live one, which its hello then clears.
+struct Lanes {
+    st: Mutex<LanesIn>,
+    cv: std::sync::Condvar,
+}
+
+struct LanesIn {
+    next: u64,
+    serving: u64,
+    owner: usize,
+    parked: std::collections::HashMap<usize, Box<dyn std::any::Any + Send>>,
+}
+
+/// A turn held (Lanes::take): the next in line goes when it is dropped.
+struct LaneTurn<'a>(&'a Lanes);
+
+impl Lanes {
+    fn new() -> Lanes {
+        Lanes {
+            st: Mutex::new(LanesIn { next: 0, serving: 0, owner: 0, parked: Default::default() }),
+            cv: Default::default(),
+        }
+    }
+
+    /// Waits for this connection's turn; with Some(lane), that lane's sequence goes into the model first.
+    fn take<M: Worker>(&self, lane: Option<usize>, m: &mut Mp<M>) -> LaneTurn<'_> {
+        let mut g = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        let t = g.next;
+        g.next += 1;
+        while g.serving != t {
+            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        if let Some(lane) = lane
+            && lane != g.owner
+        {
+            let mut s = match g.parked.remove(&lane) {
+                Some(s) => s,
+                None => m.seq_dup_any().expect("a model with sequences"),
+            };
+            m.seq_swap_any(&mut s);
+            let old = std::mem::replace(&mut g.owner, lane);
+            g.parked.insert(old, s);
+        }
+        LaneTurn(self)
+    }
+}
+
+impl Drop for LaneTurn<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.st.lock().unwrap_or_else(|p| p.into_inner());
+        g.serving += 1;
+        self.0.cv.notify_all();
+    }
 }
 
 /// The worker's settings from a main machine (SETOP): guided, pinning and the reply's threads, each NONE for this
@@ -756,8 +907,47 @@ fn serve_on<M: Worker>(m: &mut M, l: TcpListener) -> Result<()> {
     let own = (crate::moe::guided(), crate::pool::pinned());
     let npu = crate::switches::on("TORC_NPU");
     let machine = u64::from_str_radix(&crate::tune::machine(), 16).unwrap_or(0);
-    for conn in l.incoming() {
-        let Ok(mut s) = conn else { continue };
+    let mp = Mp(m as *mut M);
+    // a model that keeps its state as a sequence serves each lane (protocol 12) on a thread of its own, taking turns;
+    // any other serves one connection at a time
+    let lanes = mp.seq_dup_any().is_some().then(Lanes::new);
+    match &lanes {
+        None => {
+            for conn in l.incoming() {
+                let Ok(s) = conn else { continue };
+                serve_conn(Mp(mp.0), s, own, npu, machine, None);
+            }
+        }
+        Some(ln) => std::thread::scope(|sc| {
+            for conn in l.incoming() {
+                let Ok(s) = conn else { continue };
+                let p = Mp(mp.0);
+                let r =
+                    std::thread::Builder::new().name("lane".into()).stack_size(8 << 20).spawn_scoped(sc, move || {
+                        // the compute pool's caller share, as the main thread had it
+                        crate::pool::adopt_caller();
+                        serve_conn(p, s, own, npu, machine, Some(ln))
+                    });
+                if let Err(e) = r {
+                    eprintln!("two boxes (pipeline): cannot serve a connection: {e}");
+                }
+            }
+        }),
+    }
+    Ok(())
+}
+
+/// One main machine's connection (serve_on): its requests in order until it hangs up. With lanes, each request takes
+/// the worker's turn first, with this connection's lane's sequence in the model.
+fn serve_conn<M: Worker>(
+    mut m: Mp<M>,
+    mut s: TcpStream,
+    own: (bool, bool),
+    npu: bool,
+    machine: u64,
+    lanes: Option<&Lanes>,
+) {
+    {
         let _ = s.set_nodelay(true);
         keepalive(&s);
         eprintln!("two boxes (pipeline): main box connected");
@@ -775,6 +965,7 @@ fn serve_on<M: Worker>(m: &mut M, l: TcpListener) -> Result<()> {
         // the prompt rows this connection carried (a prompt-only run's profile is per prompt token)
         let mut nrows = 0usize;
         if prof {
+            let _turn = lanes.map(|ln| ln.take(None, &mut m));
             // this connection's own profile (the decode one resets again at its first pass)
             m.prof_reset();
             for (_, _, table) in crate::phase_tables() {
@@ -788,6 +979,8 @@ fn serve_on<M: Worker>(m: &mut M, l: TcpListener) -> Result<()> {
         // hold the worker while the real main machine waits. After that a quiet link is a main machine between chats
         let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(30)));
         let mut first = true;
+        // protocol 12: this connection's lane, from its hello
+        let mut lane = 0usize;
         loop {
             let mut h = [0u8; 20];
             match s.read_exact(&mut h) {
@@ -803,6 +996,11 @@ fn serve_on<M: Worker>(m: &mut M, l: TcpListener) -> Result<()> {
                 }
             }
             let g = |i: usize| u32::from_le_bytes(h[4 * i..4 * i + 4].try_into().unwrap());
+            if fresh && g(0) == HELLO {
+                lane = (g(1) >> LANE_SHIFT & LANE_MASK) as usize;
+            }
+            // with lanes, every request runs in the worker's turn, on this lane's sequence (Lanes)
+            let _turn = lanes.map(|ln| ln.take(Some(lane), &mut m));
             if fresh {
                 // a connection starts with the hello, which checks the model and the protocol
                 if g(0) != HELLO {
@@ -821,7 +1019,10 @@ fn serve_on<M: Worker>(m: &mut M, l: TcpListener) -> Result<()> {
             }
             if g(0) == HELLO {
                 let (id, ctx) = (g(2) as u64 | (g(3) as u64) << 32, g(4));
-                let ok = g(1) & !RESUME == VERSION && IDENT.get().is_none_or(|&(me, _, _)| me == id);
+                // a lane past 0 needs a worker that keeps a sequence per lane
+                let ok = g(1) & VERSION_MASK == VERSION
+                    && (lanes.is_some() || lane == 0)
+                    && IDENT.get().is_none_or(|&(me, _, _)| me == id);
                 let mut b = Vec::with_capacity(20);
                 b.extend((!ok as u32).to_le_bytes());
                 b.extend((m.n_ctx() as u32).to_le_bytes());
@@ -1064,7 +1265,8 @@ fn serve_on<M: Worker>(m: &mut M, l: TcpListener) -> Result<()> {
                 break;
             }
         }
-        eprintln!("two boxes (pipeline): main box gone after {nreq} requests, {comp:.2} s computing");
+        let _turn = lanes.map(|ln| ln.take(None, &mut m));
+        eprintln!("two boxes (pipeline): main box gone (lane {lane}) after {nreq} requests, {comp:.2} s computing");
         // the experts this run used go into the machine's usage file (a worker is stopped rather than exiting)
         m.usage_flush();
         if prof && ndec == 0 && nrows > 0 {
@@ -1141,7 +1343,6 @@ fn serve_on<M: Worker>(m: &mut M, l: TcpListener) -> Result<()> {
             }
         }
     }
-    Ok(())
 }
 
 /// The process's page faults so far (Windows; 0 elsewhere). The worker prints them per prompt (TORC_PROF).

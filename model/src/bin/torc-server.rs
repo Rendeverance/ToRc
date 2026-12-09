@@ -1469,6 +1469,8 @@ fn listen_slots(engines: Vec<Box<dyn Serve + Send>>, port: u16, ctx: usize) {
         let done = done_tx.clone();
         let t = std::thread::Builder::new().name(format!("slot {i}")).spawn(move || {
             model::pool::adopt_caller();
+            // over two machines, this slot's own connection to the worker (protocol 12)
+            model::pipe::set_lane(i);
             let mut e = Noted(&mut *eng, i);
             while let Ok(w) = rx.recv() {
                 match w {

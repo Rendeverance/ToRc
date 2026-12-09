@@ -522,6 +522,11 @@ impl Model {
         }
     }
 
+    /// Whether a token can run in two halves over the pipe (half / half_send / half_recv): an hc model with its worker.
+    pub fn can_half(&self) -> bool {
+        self.hcm.is_some() && self.pipe().is_some()
+    }
+
     /// Whether this file carries qwen4exp's MTP block (TORC_MTP_FILE on an hc model).
     pub fn has_mtp_hc(&self) -> bool {
         self.mtp_hc.is_some()
@@ -2204,6 +2209,12 @@ fn head_split_at(rows: usize) -> Option<usize> {
 impl crate::pipe::Worker for Model {
     fn n_ctx(&self) -> usize {
         Model::n_ctx(self)
+    }
+    fn seq_dup_any(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(Box::new(self.seq_dup()))
+    }
+    fn seq_swap_any(&mut self, s: &mut Box<dyn std::any::Any + Send>) {
+        self.seq_swap(s.downcast_mut::<Seq>().expect("a sequence of this model"))
     }
     fn res_len(&self, _l0: usize, n: usize) -> usize {
         n * self.stream_width()
