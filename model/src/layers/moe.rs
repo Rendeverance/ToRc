@@ -184,6 +184,10 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             // IQ3_S SAFETY: as above
             return unsafe { kernels::neon::iq3s_matmul(w, rb, y.len(), x.k, 1, y.as_mut_ptr(), y.len()) };
         }
+        if kernels::iqg_covers(ty) && *KQ {
+            // IQ2_XXS / IQ2_XS / IQ3_XXS / IQ2_S, bit-identical to the portable kernels (parity test) SAFETY: as above
+            return unsafe { kernels::neon::iqg_matmul(ty, w, rb, y.len(), x.k, 1, y.as_mut_ptr(), y.len()) };
+        }
     }
     // x86-64 Q4_0: kernels::x86dot::q4_0_rows (the same bits)
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
@@ -192,9 +196,9 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             // SAFETY: AVX2, FMA and F16C are the build's target (x86-64-v3); the kernel asserts the sizes
             return unsafe { kernels::x86dot::q4_0_rows(w, rb, y.len(), x.g, y) };
         }
-        // Q8_0 (and Q5_0, whose weights go Q8_0's way), Q4_1, Q5_1, Q6_K, IQ4_NL, MXFP4, Q3_K, Q4_K, Q5_K, IQ3_S and
-        // IQ4_XS: kernels::x86mm over one vector, bit-identical (parity test)
-        if matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 21 | 23 | 39) {
+        // Q8_0 (and Q5_0, whose weights go Q8_0's way), Q4_1, Q5_1, Q6_K, IQ4_NL, MXFP4, Q3_K, Q4_K, Q5_K, IQ3_S, IQ4_XS
+        // and the grid types IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S: kernels::x86mm over one vector, bit-identical (parity test)
+        if kernels::x86mm::covers(ty) {
             // SAFETY: as above; y holds y.len() rows (one vector)
             return unsafe { kernels::x86mm::matmul(ty, w, rb, y.len(), x, 1, y.as_mut_ptr(), y.len()) };
         }
@@ -752,7 +756,7 @@ unsafe fn dot_multi_rows(
         if matches!(ty, 11..=14) && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) } {
             return;
         }
-        if *MODE == 1 && matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 21 | 23) {
+        if *MODE == 1 && matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 20 | 21 | 22 | 23) {
             // SAFETY: FEAT_DotProd was checked; the kernels assert the sizes; y is as this function's contract says
             unsafe {
                 match ty {
@@ -765,6 +769,7 @@ unsafe fn dot_multi_rows(
                     11 => kernels::neon::q3k_matmul(wr, row_bytes, rows, x.k, nv, y, y_stride),
                     23 => kernels::neon::iq4xs_matmul(wr, row_bytes, rows, x.k, nv, y, y_stride),
                     21 => kernels::neon::iq3s_matmul(wr, row_bytes, rows, x.k, nv, y, y_stride),
+                    16 | 17 | 18 | 22 => kernels::neon::iqg_matmul(ty, wr, row_bytes, rows, x.k, nv, y, y_stride),
                     _ => kernels::neon::iq4nl_matmul(wr, row_bytes, rows, x.g, nv, y, y_stride),
                 }
             }
@@ -849,8 +854,9 @@ unsafe fn native_multi(
     y_stride: usize,
 ) -> bool {
     let wr = &w[..rows * row_bytes];
-    // Q2_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S, IQ1_M and Q2_0 have no vector kernel on either CPU yet, so they run
-    // through this crate's portable ones - the same definitions the parity tests check the vector kernels against.
+    // Q2_K, IQ1_M and Q2_0 have no vector kernel on either CPU yet, so they run through this crate's portable ones -
+    // the same definitions the parity tests check the vector kernels against. IQ2_XXS, IQ2_XS, IQ3_XXS and IQ2_S have
+    // one on both (taken before this point); they come here only on a CPU without it, or with TORC_MULTI=pervec.
     if matches!(ty, 10 | 16 | 17 | 18 | 22 | 29 | 42) {
         // SAFETY: y[v * y_stride + r] is writable for v < nv and r < rows (this function's contract), so the slice
         // up to the last of them is

@@ -176,6 +176,7 @@ fn matmul(ty: u32, w: &[u8], rb: usize, rows: usize, xq: Q8s, nv: usize) -> Vec<
             39 => neon::mxfp4_matmul(w, rb, rows, xq.g, nv, p, rows),
             21 => neon::iq3s_matmul(w, rb, rows, xq.k, nv, p, rows),
             23 => neon::iq4xs_matmul(w, rb, rows, xq.k, nv, p, rows),
+            16 | 17 | 18 | 22 => neon::iqg_matmul(ty, w, rb, rows, xq.k, nv, p, rows),
             _ => unreachable!(),
         }
     }
@@ -207,7 +208,7 @@ fn matmul(ty: u32, w: &[u8], rb: usize, rows: usize, xq: Q8s, nv: usize) -> Vec<
     all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c")
 ))]
 fn is_portable(ty: u32) -> bool {
-    matches!(ty, 10 | 16 | 17 | 18 | 22 | 29 | 42)
+    matches!(ty, 10 | 29 | 42)
 }
 
 #[cfg(any(
@@ -264,6 +265,32 @@ fn multi_vector_consistent_and_correct() {
                         "type {ty} nb {nb} rows {rows}: vector {v} of {nv} differs from it alone"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// The grid IQ types (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S): the vector kernel gives exactly the portable kernel's bits,
+/// for one vector and for many.
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c")
+))]
+#[test]
+fn iq_grid_vector_matches_portable() {
+    if !native() {
+        return;
+    }
+    let mut rng = Rng(0x51ed_270b_9a3c_4e1f);
+    for ty in [16u32, 17, 18, 22] {
+        for (nb, rows) in [(1usize, 7usize), (3, 64), (8, 33)] {
+            let (w, rb) = weights(&mut rng, ty, rows, nb);
+            for nv in [1usize, 2, 3, 4, 5, 8, 9, 17] {
+                let xq = quantized(&mut rng, nv, nb);
+                let fast = matmul(ty, &w, rb, rows, xq.view(), nv);
+                let mut slow = vec![0f32; nv * rows];
+                portable(ty, &w, rb, rows, xq.view(), nv, &mut slow);
+                assert_eq!(bits(&fast), bits(&slow), "type {ty} nb {nb} rows {rows} nv {nv}");
             }
         }
     }

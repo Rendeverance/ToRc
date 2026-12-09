@@ -2451,6 +2451,102 @@ unsafe fn iq3s_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize
     }
 }
 
+/// Rows of a grid IQ type (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18 or IQ2_S 22: crate::iqgrid) against nv vectors, a row a
+/// pass, each block unpacked once (levels, sign bytes and the scale of each run of 16) for up to 4 vectors. For each
+/// vector and block it forms the portable kernels' exact sum (each run's dot by its scale), then acc = fma(d x d8,
+/// sum, acc), and the type's final factor at the end. The bits are the same (parity test).
+///
+/// # Safety
+/// FEAT_DotProd; y[v * y_stride + r] must be writable for v < nv and r < rows. (The sizes are asserted.)
+#[target_feature(enable = "dotprod")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn iqg_matmul(
+    ty: u32,
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: &[BlockQ8K],
+    nv: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    let nb = x.len() / nv.max(1);
+    assert!(crate::iqg_covers(ty));
+    assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * crate::iqg_block_bytes(ty) && w.len() >= rows * row_bytes);
+    unsafe {
+        for r in 0..rows {
+            let wr = w.as_ptr().add(r * row_bytes);
+            let mut v0 = 0;
+            while v0 < nv {
+                let (xs, yr) = (x.as_ptr().add(v0 * nb), y.add(v0 * y_stride + r));
+                macro_rules! go {
+                    ($t:literal) => {
+                        match nv - v0 {
+                            1 => iqg_dotv::<1, $t>(wr, xs, nb, yr, y_stride),
+                            2 => iqg_dotv::<2, $t>(wr, xs, nb, yr, y_stride),
+                            3 => iqg_dotv::<3, $t>(wr, xs, nb, yr, y_stride),
+                            _ => iqg_dotv::<4, $t>(wr, xs, nb, yr, y_stride),
+                        }
+                    };
+                }
+                match ty {
+                    16 => go!(16),
+                    17 => go!(17),
+                    18 => go!(18),
+                    _ => go!(22),
+                }
+                v0 += 4;
+            }
+        }
+    }
+}
+
+/// iqg_matmul's pass: one row (w) of type T against NV vectors (x, nb blocks each) into y[v * y_stride].
+#[inline]
+#[target_feature(enable = "dotprod")]
+unsafe fn iqg_dotv<const NV: usize, const T: u32>(
+    w: *const u8,
+    x: *const BlockQ8K,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    unsafe {
+        // a sign byte spread over its 8 weights: byte l takes byte l / 8 and tests bit l % 8 (as in iq3s_dotv)
+        const SPREAD: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+        const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let (sp, bit) = (vld1q_u8(SPREAD.as_ptr()), vld1q_u8(BIT.as_ptr()));
+        let bb = crate::iqg_block_bytes(T);
+        let (mut lv, mut sb, mut sc) = ([0u8; 256], [0u8; 32], [0i16; 16]);
+        let mut acc = [0f32; NV];
+        for b in 0..nb {
+            let blk = w.add(b * bb);
+            crate::iqg_unpack::<T>(core::slice::from_raw_parts(blk, bb), &mut lv, &mut sb, &mut sc);
+            // the signed levels, 16 a register: (level ^ m) - m, with m all ones where the sign bit is set
+            let mut q = [vdupq_n_s8(0); 16];
+            for (h, qh) in q.iter_mut().enumerate() {
+                let sv = vreinterpretq_u8_u16(vdupq_n_u16(u16::from_le_bytes([sb[2 * h], sb[2 * h + 1]])));
+                let m = vtstq_u8(vqtbl1q_u8(sv, sp), bit);
+                let l = vld1q_u8(lv.as_ptr().add(16 * h));
+                *qh = vreinterpretq_s8_u8(vsubq_u8(veorq_u8(l, m), m));
+            }
+            let fd = crate::f16_to_f32(core::ptr::read_unaligned(blk as *const u16));
+            for v in 0..NV {
+                let xb = &*x.add(v * nb + b);
+                let mut si = vdupq_n_s32(0);
+                for h in 0..16 {
+                    let p = sdot(vdupq_n_s32(0), q[h], vld1q_s8(xb.qs.as_ptr().add(16 * h)));
+                    si = vmlaq_n_s32(si, p, sc[h] as i32);
+                }
+                acc[v] = (fd * xb.d).mul_add(vaddvq_s32(si) as f32, acc[v]);
+            }
+        }
+        for v in 0..NV {
+            *y.add(v * y_stride) = acc[v] * crate::iqg_final(T);
+        }
+    }
+}
+
 /// Rows of Q6_K against nv vectors (x is nv x nb blocks, and vector v's outputs go to y[v * y_stride + r]), a row a
 /// pass, each block unpacked once for up to 8 vectors. Each vector follows q6k_dot_rows' steps (an exact integer sum
 /// per block, then acc = fma(d_w * d_x, float(sum), acc)), so the bits are the same (parity test).

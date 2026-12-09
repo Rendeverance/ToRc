@@ -742,8 +742,57 @@ unsafe fn iq3s_pass<const NV: usize, const VNNI: u8>(
     }
 }
 
-/// Rows of type ty against nv vectors: the K and IQ types (Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S) up to 8 a pass, with
-/// the float steps done across the vectors (TORC_X86_WIDE=0 makes it 4), and the block-position types up to 4.
+/// One row (w) of a grid IQ type T (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS: crate::iqgrid) against NV vectors (x, nb blocks
+/// each), into y[v * ys]. A block is unpacked once (levels, sign bytes and the scale of each run of 16), and each
+/// vector's int16 pair sums of level x (a with the weight's sign) are multiplied by their run's scale and added
+/// pairwise into its int32 accumulator, iq3s_pass' steps with a scale per half register; then acc = fma(d x d8, sum,
+/// acc), and the type's final factor at the end, as the portable kernels do (the same bits: parity test).
+#[inline(always)]
+unsafe fn iqg_pass<const NV: usize, const VNNI: u8, const T: u32>(
+    w: *const u8,
+    x: *const BlockQ8K,
+    nb: usize,
+    y: *mut f32,
+    ys: usize,
+) {
+    unsafe {
+        let one = _mm256_set1_epi8(1);
+        let bb = crate::iqg_block_bytes(T);
+        let mut acc = _mm256_setzero_ps();
+        let ahead = lookahead_blocks(NV);
+        let (mut lv, mut sb, mut sc) = ([0u8; 256], [0u8; 32], [0i16; 16]);
+        for b in 0..nb {
+            let blk = w.add(b * bb);
+            ask_ahead(blk, ahead, bb);
+            crate::iqg_unpack::<T>(core::slice::from_raw_parts(blk, bb), &mut lv, &mut sb, &mut sc);
+            let mut t = [_mm256_setzero_si256(); NV];
+            for g in 0..8 {
+                let l = _mm256_loadu_si256(lv.as_ptr().add(32 * g).cast());
+                // -1 where the weight is negative, else 1
+                let s = u32::from_le_bytes([sb[4 * g], sb[4 * g + 1], sb[4 * g + 2], sb[4 * g + 3]]);
+                let sg = _mm256_or_si256(bits32(s), one);
+                // the low 128 bits hold the run of weights 0-15, the high 128 bits weights 16-31
+                let sv = _mm256_set_m128i(_mm_set1_epi16(sc[2 * g + 1]), _mm_set1_epi16(sc[2 * g]));
+                for (v, tv) in t.iter_mut().enumerate() {
+                    let a = _mm256_loadu_si256((*x.add(v * nb + b)).qs.as_ptr().add(32 * g).cast());
+                    let p = _mm256_maddubs_epi16(l, _mm256_sign_epi8(a, sg));
+                    *tv = wssd::<VNNI>(*tv, p, sv);
+                }
+            }
+            let d = crate::f16_to_f32(core::ptr::read_unaligned(blk as *const u16));
+            acc = _mm256_fmadd_ps(
+                _mm256_mul_ps(_mm256_set1_ps(d), d8s::<NV>(x, nb, b)),
+                _mm256_cvtepi32_ps(totals(&t)),
+                acc,
+            );
+        }
+        store_nv::<NV>(_mm256_mul_ps(acc, _mm256_set1_ps(crate::iqg_final(T))), y, ys);
+    }
+}
+
+/// Rows of type ty against nv vectors: the K and IQ types (Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S and the grid types
+/// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS) up to 8 a pass, with the float steps done across the vectors (TORC_X86_WIDE=0
+/// makes it 4), and the block-position types up to 4.
 #[inline(always)]
 unsafe fn each_row<const VNNI: u8>(
     ty: u32,
@@ -762,7 +811,7 @@ unsafe fn each_row<const VNNI: u8>(
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
             let mut v0 = 0;
-            while *WIDE && matches!(ty, 11 | 12 | 13 | 14 | 21 | 23) && v0 < nv {
+            while *WIDE && matches!(ty, 11 | 12 | 13 | 14 | 16 | 17 | 18 | 21 | 22 | 23) && v0 < nv {
                 let (xs, yr) = (x.k.as_ptr().add(v0 * nb), y.add(v0 * ys + r));
                 macro_rules! go8 {
                     ($n:literal) => {
@@ -770,6 +819,10 @@ unsafe fn each_row<const VNNI: u8>(
                             11 => q3k_pass::<$n, VNNI>(wr, xs, nb, yr, ys),
                             23 => iq4xs_pass::<$n, VNNI>(wr, xs, nb, yr, ys),
                             21 => iq3s_pass::<$n, VNNI>(wr, xs, nb, yr, ys),
+                            16 => iqg_pass::<$n, VNNI, 16>(wr, xs, nb, yr, ys),
+                            17 => iqg_pass::<$n, VNNI, 17>(wr, xs, nb, yr, ys),
+                            18 => iqg_pass::<$n, VNNI, 18>(wr, xs, nb, yr, ys),
+                            22 => iqg_pass::<$n, VNNI, 22>(wr, xs, nb, yr, ys),
                             12 => q45k_pass::<$n, VNNI, false>(wr, xs, nb, yr, ys),
                             13 => q45k_pass::<$n, VNNI, true>(wr, xs, nb, yr, ys),
                             _ => q6k_pass::<$n, VNNI>(wr, xs, nb, yr, ys),
@@ -802,6 +855,10 @@ unsafe fn each_row<const VNNI: u8>(
                             11 => q3k_pass::<$n, VNNI>(wr, xs, nb, yr, ys),
                             23 => iq4xs_pass::<$n, VNNI>(wr, xs, nb, yr, ys),
                             21 => iq3s_pass::<$n, VNNI>(wr, xs, nb, yr, ys),
+                            16 => iqg_pass::<$n, VNNI, 16>(wr, xs, nb, yr, ys),
+                            17 => iqg_pass::<$n, VNNI, 17>(wr, xs, nb, yr, ys),
+                            18 => iqg_pass::<$n, VNNI, 18>(wr, xs, nb, yr, ys),
+                            22 => iqg_pass::<$n, VNNI, 22>(wr, xs, nb, yr, ys),
                             12 => q45k_pass::<$n, VNNI, false>(wr, xs, nb, yr, ys),
                             13 => q45k_pass::<$n, VNNI, true>(wr, xs, nb, yr, ys),
                             _ => q6k_pass::<$n, VNNI>(wr, xs, nb, yr, ys),
@@ -850,11 +907,12 @@ pub fn vnni() -> u8 {
 
 /// Whether matmul takes this type.
 pub fn covers(ty: u32) -> bool {
-    matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 21 | 23 | 39)
+    matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 20 | 21 | 22 | 23 | 39)
 }
 
 /// Rows of Q8_0 (ty 8), Q4_1 (3), Q5_0 (6), Q5_1 (7), IQ4_NL (20), MXFP4 (39), Q6_K (14), Q3_K (11), Q4_K (12), Q5_K
-/// (13), IQ4_XS (23) or IQ3_S (21), (weight row r beginning at byte r * row_bytes of w) times nv vectors of x.len() /
+/// (13), IQ4_XS (23), IQ3_S (21) or a grid type (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ2_S 22), (weight row r beginning
+/// at byte r * row_bytes of w) times nv vectors of x.len() /
 /// nv blocks of 256, with vector v's outputs going to y[v * ys + r]. It uses VNNI where the CPU has it, in either form
 /// (vnni(); TORC_VNNI=0 turns it off; the integers are the same either way).
 ///
@@ -875,6 +933,7 @@ pub unsafe fn matmul(ty: u32, w: &[u8], row_bytes: usize, rows: usize, x: Q8s, n
         11 => crate::Q3_K_BLOCK,
         23 => crate::IQ4_XS_BLOCK,
         21 => crate::IQ3_S_BLOCK,
+        16 | 17 | 18 | 22 => crate::iqg_block_bytes(ty),
         13 => Q5_K_BLOCK,
         _ => panic!("x86mm: type {ty}"),
     };
@@ -891,6 +950,52 @@ pub unsafe fn matmul(ty: u32, w: &[u8], row_bytes: usize, rows: usize, x: Q8s, n
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The grid IQ types (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S) give exactly the portable kernels' bits, for 1 to 9 and 17
+    /// vectors, through matmul (VNNI where this CPU has it) and through the AVX2 form.
+    #[test]
+    fn iqg_bit_identical() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c")) {
+            return;
+        }
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for ty in [16u32, 17, 18, 22] {
+            let bb = crate::iqg_block_bytes(ty);
+            for nb in [1usize, 3] {
+                for rows in [1usize, 5, 16] {
+                    let w: Vec<u8> = (0..rows * nb).flat_map(|_| crate::quant::iqgrid::iqg_test_block(ty, &mut next)).collect();
+                    for nv in (1..=9usize).chain([17]) {
+                        let x: Vec<f32> =
+                            (0..nv * nb * 256).map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect();
+                        let mut xq = crate::Q8::new(nv * nb);
+                        crate::q8k::quantize(&x, xq.view_mut());
+                        let stride = rows + 1;
+                        let (mut a, mut b, mut c) = (vec![0f32; nv * stride], vec![0f32; nv * stride], vec![0f32; nv * stride]);
+                        let k = xq.view().k;
+                        match ty {
+                            16 => crate::iq2xxs_matmul_scalar(&w, nb * bb, rows, k, nv, &mut a, stride),
+                            17 => crate::iq2xs_matmul_scalar(&w, nb * bb, rows, k, nv, &mut a, stride),
+                            18 => crate::iq3xxs_matmul_scalar(&w, nb * bb, rows, k, nv, &mut a, stride),
+                            _ => crate::iq2s_matmul_scalar(&w, nb * bb, rows, k, nv, &mut a, stride),
+                        }
+                        unsafe {
+                            matmul(ty, &w, nb * bb, rows, xq.view(), nv, b.as_mut_ptr(), stride);
+                            each_row::<0>(ty, &w, nb * bb, rows, xq.view(), nv, c.as_mut_ptr(), stride);
+                        }
+                        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                        assert_eq!(bits(&a), bits(&b), "type {ty} nb {nb} rows {rows} nv {nv}");
+                        assert_eq!(bits(&a), bits(&c), "avx2: type {ty} nb {nb} rows {rows} nv {nv}");
+                    }
+                }
+            }
+        }
+    }
 
     /// Q5_0 rows give exactly the bits of the same matrix stored as Q8_0 (each weight q - 16 under the block's scale),
     /// for 1 to 9 vectors: after the unpack Q5_0 follows Q8_0's path, and Q8_0 is parity-tested against the reference.
