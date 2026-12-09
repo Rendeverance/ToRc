@@ -1,4 +1,4 @@
-//! slots.rs - several conversations held at once on one model (TORC_SLOTS=N, the shared engine on one machine).
+//! slots.rs - several conversations held at once on one model (TORC_SLOTS=N, the shared engine, on one machine or two).
 //!
 //! Each slot is an Engine of its own (serve.rs), with its own conversation: the tokens its state has read, its marks,
 //! its turn count. They share one Model through a turn, a fair first-come lock: only the slot holding the turn runs the

@@ -1317,8 +1317,7 @@ fn serve_conn<M: Worker>(
             b.extend_from_slice(unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 4) });
             // a reply too big for the socket's buffers could block until the main machine reads it, which it may
             // do only after a turn of its own (half_step): the turn goes back first. A small one goes out at once,
-            // and inside the turn, so the next lane's pass does not start ahead of it (measured: two chats' writing
-            // fell from 43 to 29-34 when every reply waited behind the next pass)
+            // and inside the turn, so the next lane's pass does not start ahead of it and hold it up
             if b.len() > REPLY_IN_TURN {
                 drop(turn);
             }

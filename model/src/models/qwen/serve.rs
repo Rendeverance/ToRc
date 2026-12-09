@@ -1429,9 +1429,10 @@ fn tokenizer(path: &str) -> crate::tok::Tokenizer {
     })
 }
 
-/// Why this server can't hold several conversations at once (TORC_SLOTS), if it can't. A pipeline worker holds one
-/// sequence, and the GPU tier keeps a copy of one sequence's keys and values on the card. The NPU tier holds weights
-/// only, and the slot holding the turn is the only one calling it, as the main thread was.
+/// Why this server can't hold several conversations at once (TORC_SLOTS), if it can't: the GPU tier keeps a copy of
+/// one sequence's keys and values on the card. The NPU tier holds weights only, and the slot holding the turn is the
+/// only one calling it, as the main thread was. Over two machines each slot has a connection of its own to the worker,
+/// which keeps a sequence per connection (pipe.rs, protocol 12).
 fn slots_refused() -> Option<&'static str> {
     if cfg!(feature = "gpu") { Some("a build with the GPU tier") } else { None }
 }
