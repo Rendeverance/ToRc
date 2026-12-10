@@ -2611,6 +2611,16 @@ unsafe fn iqg_group_regs<const T: u32>(bs: &[u8], g: usize) -> ([int8x16_t; 2], 
                 let sg = crate::iq3s_group_scale(bs, g);
                 (pair(lo, hi, word(74 + 4 * g)), [sg, sg])
             }
+            23 => {
+                // IQ4_XS: the group's 16 bytes hold its first 16 weights in the low nibbles and the next 16 in the
+                // high ones, each a level from the 16-entry table; one 6-bit scale for all 32
+                let lv = vld1q_s8(crate::IQ4_LEVELS.as_ptr());
+                let q = vld1q_u8(bs.as_ptr().add(8 + 16 * g));
+                let (lo, hi) = (vqtbl1q_s8(lv, vandq_u8(q, vdupq_n_u8(15))), vqtbl1q_s8(lv, vshrq_n_u8::<4>(q)));
+                let sh = u16::from_le_bytes([bs[2], bs[3]]) as i32;
+                let sg = (((bs[4 + g / 2] >> (4 * (g % 2))) & 15) as i32 | (((sh >> (2 * g)) & 3) << 4)) - 32;
+                ([lo, hi], [sg, sg])
+            }
             29 => {
                 let (gr, sh, s) = crate::iq1m_parts(bs, g);
                 let v = |a: u64, b: u64| vcombine_s8(vcreate_s8(a), vcreate_s8(b));
@@ -2627,11 +2637,12 @@ unsafe fn iqg_group_regs<const T: u32>(bs: &[u8], g: usize) -> ([int8x16_t; 2], 
     }
 }
 
-/// Rows of a grid IQ type (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ2_S 22 or IQ1_M 29) or IQ3_S (21) against many vectors
-/// by SMMLA, 4 rows (two 2x2 tiles) a pass, with the vectors packed as for gemm_q6k (pack_q6). Each (row, vector) pair
-/// gets iqg_dotv's (or iq3s_dotv's) integer sum per block (each run's dot by its scale; exact, so the order is free),
-/// then acc = fma(d_w * d_x, float(sum), acc), and the type's final factor at the end (none for IQ3_S). The bits are
-/// the same as iqg_matmul / iq3s_matmul. rows must be a multiple of 4; the outputs go to y[v * y_stride + r].
+/// Rows of a grid IQ type (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ2_S 22 or IQ1_M 29), IQ3_S (21) or IQ4_XS (23) against
+/// many vectors by SMMLA, 4 rows (two 2x2 tiles) a pass, with the vectors packed as for gemm_q6k (pack_q6). Each (row,
+/// vector) pair gets iqg_dotv's (iq3s_dotv's, iq4xs_dotv's) integer sum per block (each run's dot by its scale; exact,
+/// so the order is free), then acc = fma(d_w * d_x, float(sum), acc), and the type's final factor at the end (none for
+/// IQ3_S and IQ4_XS). The bits are the same as iqg_matmul / iq3s_matmul / iq4xs_matmul. rows must be a multiple of 4;
+/// the outputs go to y[v * y_stride + r].
 ///
 /// # Safety
 /// FEAT_I8MM; w holds rows * row_bytes (row_bytes >= nb x the block size); pk is pack_q6 of nv vectors of nb blocks; y
@@ -2649,10 +2660,11 @@ pub unsafe fn gemm_iqg(
     y: *mut f32,
     y_stride: usize,
 ) {
-    assert!(crate::iqg_covers(ty) || ty == 21);
+    assert!(crate::iqg_covers(ty) || ty == 21 || ty == 23);
     unsafe {
         match ty {
             21 => gemm_iqg_t::<21>(w, row_bytes, rows, pk, nv, nb, y, y_stride),
+            23 => gemm_iqg_t::<23>(w, row_bytes, rows, pk, nv, nb, y, y_stride),
             16 => gemm_iqg_t::<16>(w, row_bytes, rows, pk, nv, nb, y, y_stride),
             17 => gemm_iqg_t::<17>(w, row_bytes, rows, pk, nv, nb, y, y_stride),
             18 => gemm_iqg_t::<18>(w, row_bytes, rows, pk, nv, nb, y, y_stride),
@@ -2674,7 +2686,14 @@ unsafe fn gemm_iqg_t<const T: u32>(
     y: *mut f32,
     y_stride: usize,
 ) {
-    let bb = if T == 21 { crate::IQ3_S_BLOCK } else { crate::iqg_block_bytes(T) };
+    // the types whose group has one scale for both its runs: d at the block's start, no final factor
+    let plain = T == 21 || T == 23;
+    let one_scale = plain || T == 16 || T == 18;
+    let bb = match T {
+        21 => crate::IQ3_S_BLOCK,
+        23 => crate::IQ4_XS_BLOCK,
+        _ => crate::iqg_block_bytes(T),
+    };
     assert!(nv > 0 && rows.is_multiple_of(4) && row_bytes >= nb * bb && pk.len() >= pack_q6_len(nv, nb));
     assert!(w.len() >= rows * row_bytes);
     let np = nv.div_ceil(2);
@@ -2725,17 +2744,23 @@ unsafe fn gemm_iqg_t<const T: u32>(
                         for t in 0..2 {
                             let is = isum.as_mut_ptr().add(p * 2 + t);
                             let mut v = *is;
+                            let mut m = vdupq_n_s32(0);
                             for h in 0..2 {
                                 let k = 2 * g + h;
-                                let m =
-                                    smmla(smmla(vdupq_n_s32(0), a[t][h][0], e.b[2 * k]), a[t][h][1], e.b[2 * k + 1]);
-                                v = vmlaq_s32(v, m, sc[t][h]);
+                                m = smmla(smmla(m, a[t][h][0], e.b[2 * k]), a[t][h][1], e.b[2 * k + 1]);
+                                if !one_scale {
+                                    v = vmlaq_s32(v, m, sc[t][h]);
+                                    m = vdupq_n_s32(0);
+                                }
+                            }
+                            if one_scale {
+                                v = vmlaq_s32(v, m, sc[t][0]);
                             }
                             *is = v;
                         }
                     }
                 }
-                let d16 = |s: &[u8]| if T == 21 { u16::from_le_bytes([s[0], s[1]]) } else { crate::iqg_d::<T>(s) };
+                let d16 = |s: &[u8]| if plain { u16::from_le_bytes([s[0], s[1]]) } else { crate::iqg_d::<T>(s) };
                 let dv = [0, 1, 2, 3].map(|i| crate::f16_to_f32(d16(blk(i))));
                 let dw = vld1q_f32(dv.as_ptr());
                 let dt = [vzip1q_f32(dw, dw), vzip2q_f32(dw, dw)];
@@ -2747,7 +2772,7 @@ unsafe fn gemm_iqg_t<const T: u32>(
                     }
                 }
             }
-            let fin = if T == 21 { 1.0 } else { crate::iqg_final(T) };
+            let fin = if plain { 1.0 } else { crate::iqg_final(T) };
             for p in 0..np {
                 let (v0, v1) = (2 * p, 2 * p + 1);
                 for t in 0..2 {

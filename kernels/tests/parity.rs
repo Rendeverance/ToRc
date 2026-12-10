@@ -297,7 +297,8 @@ fn iq_grid_vector_matches_portable() {
 }
 
 /// ARM with I8MM: the SMMLA grid IQ rows (gemm_iqg, vectors packed by pack_q6) give the portable kernels' bits, every
-/// type, odd vector counts included; for IQ3_S (21), iq3s_matmul's bits (itself checked against the reference).
+/// type, odd vector counts included; for IQ3_S (21) and IQ4_XS (23), iq3s_matmul's and iq4xs_matmul's bits (themselves
+/// checked against the reference).
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn gemm_iqg_matches_portable() {
@@ -306,7 +307,7 @@ fn gemm_iqg_matches_portable() {
     }
     use kernels::neon;
     let mut rng = Rng(0x9e11_4c2b_07d3_51a8);
-    for ty in [16u32, 17, 18, 22, 29, 21] {
+    for ty in [16u32, 17, 18, 22, 29, 21, 23] {
         for (nb, rows) in [(1usize, 4usize), (3, 64), (8, 36)] {
             let (w, rb) = weights(&mut rng, ty, rows, nb);
             for nv in [1usize, 2, 3, 4, 5, 8, 9, 16, 17, 40] {
@@ -315,6 +316,9 @@ fn gemm_iqg_matches_portable() {
                 if ty == 21 {
                     // SAFETY: DotProd (native); the kernel asserts the sizes; slow holds nv x rows
                     unsafe { neon::iq3s_matmul(&w, rb, rows, &xq.k, nv, slow.as_mut_ptr(), rows) };
+                } else if ty == 23 {
+                    // SAFETY: as above
+                    unsafe { neon::iq4xs_matmul(&w, rb, rows, &xq.k, nv, slow.as_mut_ptr(), rows) };
                 } else {
                     portable(ty, &w, rb, rows, xq.view(), nv, &mut slow);
                 }
@@ -1680,7 +1684,7 @@ fn bench_iq_grid() {
         }
         t.elapsed().as_secs_f64() / n as f64
     };
-    for ty in [16u32, 17, 18, 22, 29, 21] {
+    for ty in [16u32, 17, 18, 22, 29, 21, 23] {
         let (w, rb) = weights(&mut rng, ty, rows, nb);
         for nv in [1usize, 2, 4, 8, 16] {
             let xq = quantized(&mut rng, nv, nb);
@@ -1689,7 +1693,7 @@ fn bench_iq_grid() {
                 std::hint::black_box(matmul(ty, &w, rb, rows, xq.view(), nv));
             });
             let mut line = format!("type {ty:2} nv {nv:2}: vector {:6.2}", macs / f / 1e9);
-            if ty != 21 {
+            if ty != 21 && ty != 23 {
                 let mut y = vec![0f32; nv * rows];
                 let s = time(&mut || portable(ty, &w, rb, rows, xq.view(), nv, &mut y));
                 line += &format!("  scalar {:6.2}  x{:.1}", macs / s / 1e9, s / f);
