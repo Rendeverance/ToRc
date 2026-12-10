@@ -649,6 +649,39 @@ impl Weights {
         if crate::repack::klay_on() && w.cache.is_none() {
             w.klay = (0..w.file.experts.len()).map(|_| std::sync::OnceLock::new()).collect();
             eprintln!("klay: on, each layer's experts laid out at its first use");
+            // IQ3_S as nibbles (repack::iq3s_on): when TORC_KLAY_IQ3S is unset, only if the file with the copies in
+            // place of its IQ3_S matrices still fits the way the mapping is judged to (80% of the installed memory)
+            #[cfg(target_arch = "aarch64")]
+            {
+                let iq3s: u64 = w
+                    .file
+                    .experts
+                    .iter()
+                    .map(|x| {
+                        let one: u64 = x
+                            .pack
+                            .pieces()
+                            .into_iter()
+                            .filter(|m| m.ty == 21 && m.rows % 4 == 0)
+                            .map(|m| m.rows as u64 * (m.cols as u64 / kernels::QK as u64) * kernels::IQ3_S_BLOCK as u64)
+                            .sum();
+                        one * x.n_expert as u64
+                    })
+                    .sum();
+                if iq3s > 0 {
+                    let (lb, sb) = (kernels::neon::IQ3S_LAY_BLOCK as u64, kernels::IQ3_S_BLOCK as u64);
+                    let extra = iq3s * (lb - sb) / sb;
+                    let room = total_phys().is_some_and(|t| w.file.header.file_bytes + extra <= t / 10 * 8);
+                    crate::repack::set_iq3s_room(room);
+                    eprintln!(
+                        "klay: IQ3_S experts as nibbles {} ({} MB more than the {} MB of IQ3_S{})",
+                        if crate::repack::iq3s_on() { "on" } else { "off" },
+                        extra >> 20,
+                        iq3s >> 20,
+                        if room { "" } else { "; no room for it" }
+                    );
+                }
+            }
         }
         // TORC_KLAY_HEAD=1: a Q6_K output head is laid out like the experts' Q6_K (repack.rs, q6_lay4; the same size
         // again), so its products go through q6_lay_matmul for 1-3 vectors and gemm_q6_lay from 4 (moe.rs use_q6m),

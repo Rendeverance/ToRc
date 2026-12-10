@@ -228,7 +228,7 @@ pub fn iq3s_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
                 let (l, s) = crate::iq3s_group(bs, g);
                 let code = |e: usize| {
                     assert!(l[e] % 2 == 1 && l[e] <= 15, "IQ3_S level {} is not odd 1..15", l[e]);
-                    (l[e] - 1) / 2 | (((s >> e) & 1) as u8) << 3
+                    ((l[e] - 1) / 2) | ((((s >> e) & 1) as u8) << 3)
                 };
                 for j in 0..16 {
                     o[6 + 16 * g + j] = code(j) | code(16 + j) << 4;

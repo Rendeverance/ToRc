@@ -219,13 +219,34 @@ pub fn klay_kind(ty: u32) -> Option<(usize, usize)> {
     }
 }
 
-/// Whether matrices of type ty are laid out: it must be a klay_kind; for Q6_K, TORC_KLAY_Q6 must not be 0; IQ3_S only
-/// with TORC_KLAY_IQ3S=1 (its copy is 1.22x the source, and so far only its 1-3 vector products read the copy).
+/// Whether matrices of type ty are laid out: it must be a klay_kind; for Q6_K, TORC_KLAY_Q6 must not be 0; IQ3_S as
+/// iq3s_on says.
 #[cfg(target_arch = "aarch64")]
 pub fn klay_type_on(ty: u32) -> bool {
     static Q6: LazyLock<bool> = LazyLock::new(|| crate::switches::get("TORC_KLAY_Q6").as_deref() != Some("0"));
-    static IQ3S: LazyLock<bool> = LazyLock::new(|| crate::switches::on("TORC_KLAY_IQ3S"));
-    klay_kind(ty).is_some() && (ty != 14 || *Q6) && (ty != 21 || *IQ3S)
+    klay_kind(ty).is_some() && (ty != 14 || *Q6) && (ty != 21 || iq3s_on())
+}
+
+#[cfg(target_arch = "aarch64")]
+static IQ3S_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the load found for IQ3_S's laid-out copy (weights.rs): whether the model still fits with it in place of the
+/// IQ3_S matrices. Call it before the first layer is laid out.
+#[cfg(target_arch = "aarch64")]
+pub fn set_iq3s_room(fits: bool) {
+    IQ3S_ROOM.store(fits, Ordering::Relaxed);
+}
+
+/// Whether IQ3_S matrices are laid out as nibbles: TORC_KLAY_IQ3S=1 or 0 decides; unset, only when the load found room
+/// for the copy (1.22x the source), since it lives beside the mapped file until the originals' pages are handed back.
+#[cfg(target_arch = "aarch64")]
+pub fn iq3s_on() -> bool {
+    static SET: LazyLock<Option<bool>> = LazyLock::new(|| match crate::switches::get("TORC_KLAY_IQ3S").as_deref() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    SET.unwrap_or_else(|| IQ3S_ROOM.load(Ordering::Relaxed))
 }
 
 /// 4 rows of type ty (a klay_kind), laid out.
