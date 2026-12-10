@@ -1621,3 +1621,47 @@ fn ggml_decodes_the_same_blocks() {
         println!("type {ty:3}: all {got} index-table entries asked of ggml, each in every slot of its block");
     }
 }
+
+/// An ignored benchmark: the IQ grid vector kernels against the scalar ones they replace (IQ3_S's existing vector kernel
+/// alongside for scale), 512 rows x 2048 wide, one thread, GMAC/s. cargo test --release -p torc-kernels --test parity
+/// bench_iq_grid -- --ignored --nocapture
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c")
+))]
+#[test]
+#[ignore]
+fn bench_iq_grid() {
+    if !native() {
+        return;
+    }
+    let mut rng = Rng(0x1a2b_3c4d);
+    let (rows, nb) = (512usize, 8usize);
+    let time = |f: &mut dyn FnMut()| {
+        f();
+        let t = std::time::Instant::now();
+        let mut n = 0u32;
+        while t.elapsed().as_secs_f64() < 0.4 {
+            f();
+            n += 1;
+        }
+        t.elapsed().as_secs_f64() / n as f64
+    };
+    for ty in [16u32, 17, 18, 22, 21] {
+        let (w, rb) = weights(&mut rng, ty, rows, nb);
+        for nv in [1usize, 2, 4, 8, 16] {
+            let xq = quantized(&mut rng, nv, nb);
+            let macs = (rows * nb * QK * nv) as f64;
+            let f = time(&mut || {
+                std::hint::black_box(matmul(ty, &w, rb, rows, xq.view(), nv));
+            });
+            let mut line = format!("type {ty:2} nv {nv:2}: vector {:6.2}", macs / f / 1e9);
+            if ty != 21 {
+                let mut y = vec![0f32; nv * rows];
+                let s = time(&mut || portable(ty, &w, rb, rows, xq.view(), nv, &mut y));
+                line += &format!("  scalar {:6.2}  x{:.1}", macs / s / 1e9, s / f);
+            }
+            println!("{line}  (GMAC/s)");
+        }
+    }
+}
