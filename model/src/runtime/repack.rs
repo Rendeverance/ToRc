@@ -213,15 +213,19 @@ pub fn klay_kind(ty: u32) -> Option<(usize, usize)> {
         12 => Some((Q4_K_BLOCK, q45k_lay_bytes(false))),
         13 => Some((Q5_K_BLOCK, q45k_lay_bytes(true))),
         14 => Some((Q6_K_BLOCK, Q6_LAY_BYTES)),
+        // IQ3_S as nibbles (lay.rs iq3s_lay4): the 4 rows one after another, each of its own laid-out blocks
+        21 => Some((kernels::IQ3_S_BLOCK, 4 * kernels::neon::IQ3S_LAY_BLOCK)),
         _ => None,
     }
 }
 
-/// Whether matrices of type ty are laid out: it must be a klay_kind and, for Q6_K, TORC_KLAY_Q6 must not be 0.
+/// Whether matrices of type ty are laid out: it must be a klay_kind; for Q6_K, TORC_KLAY_Q6 must not be 0; IQ3_S only
+/// with TORC_KLAY_IQ3S=1 (its copy is 1.22x the source, and so far only its 1-3 vector products read the copy).
 #[cfg(target_arch = "aarch64")]
 pub fn klay_type_on(ty: u32) -> bool {
     static Q6: LazyLock<bool> = LazyLock::new(|| crate::switches::get("TORC_KLAY_Q6").as_deref() != Some("0"));
-    klay_kind(ty).is_some() && (ty != 14 || *Q6)
+    static IQ3S: LazyLock<bool> = LazyLock::new(|| crate::switches::on("TORC_KLAY_IQ3S"));
+    klay_kind(ty).is_some() && (ty != 14 || *Q6) && (ty != 21 || *IQ3S)
 }
 
 /// 4 rows of type ty (a klay_kind), laid out.
@@ -231,6 +235,7 @@ fn lay4(ty: u32, src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
         12 | 13 => kernels::neon::q45k_lay4(ty == 13, src, row_bytes, nb, out),
         14 => kernels::neon::q6_lay4(src, row_bytes, nb, out),
         11 => kernels::neon::q3k_lay4(src, row_bytes, nb, out),
+        21 => kernels::neon::iq3s_lay4(src, row_bytes, nb, out),
         _ => unreachable!("klay type {ty}"),
     }
 }

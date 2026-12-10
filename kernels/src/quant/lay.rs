@@ -200,3 +200,40 @@ pub fn q8_0_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
         }
     }
 }
+
+/// The bytes of one laid-out IQ3_S block (256 weights): the source's fp16 d, its four scale bytes, then 128 bytes of
+/// nibbles as IQ4_XS keeps them.
+pub const IQ3S_LAY_BLOCK: usize = 2 + 4 + 128;
+
+/// The 16 values a laid-out IQ3_S nibble n stands for: the level 2(n & 7) + 1, negative when bit 3 is set. IQ3_S's
+/// grid holds only the odd levels 1 to 15, so with its sign every weight is one of these 16, and the nibble loses
+/// nothing.
+pub const IQ3S_LAY_LEVELS: [i8; 16] = [1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15];
+
+/// Lays out 4 IQ3_S rows (nb blocks each, row_bytes apart) for neon::iq3s_lay_matmul: the rows one after another, each
+/// as nb blocks of IQ3S_LAY_BLOCK bytes. Group g's 32 weights are bytes 6 + 16g .. 6 + 16g + 16, weights 32g..32g+15
+/// in the low nibbles and 32g+16..32g+31 in the high ones (IQ4_XS's order), each the nibble of its signed level. The
+/// integers, scales and d are the source's, so products over it have the source's bits. out holds 4 * nb *
+/// IQ3S_LAY_BLOCK.
+pub fn iq3s_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
+    let bb = crate::IQ3_S_BLOCK;
+    assert!(src.len() >= 3 * row_bytes + nb * bb && out.len() >= 4 * nb * IQ3S_LAY_BLOCK);
+    for r in 0..4 {
+        for b in 0..nb {
+            let bs = &src[r * row_bytes + b * bb..r * row_bytes + (b + 1) * bb];
+            let o = &mut out[(r * nb + b) * IQ3S_LAY_BLOCK..(r * nb + b + 1) * IQ3S_LAY_BLOCK];
+            o[..2].copy_from_slice(&bs[..2]);
+            o[2..6].copy_from_slice(&bs[106..110]);
+            for g in 0..8 {
+                let (l, s) = crate::iq3s_group(bs, g);
+                let code = |e: usize| {
+                    assert!(l[e] % 2 == 1 && l[e] <= 15, "IQ3_S level {} is not odd 1..15", l[e]);
+                    (l[e] - 1) / 2 | (((s >> e) & 1) as u8) << 3
+                };
+                for j in 0..16 {
+                    o[6 + 16 * g + j] = code(j) | code(16 + j) << 4;
+                }
+            }
+        }
+    }
+}

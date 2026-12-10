@@ -180,6 +180,10 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             // IQ4_XS SAFETY: as above
             return unsafe { kernels::neon::iq4xs_matmul(w, rb, y.len(), x.k, 1, y.as_mut_ptr(), y.len()) };
         }
+        // a laid-out copy of these rows (TORC_KLAY_IQ3S=1) goes through iq3s_lay_matmul, with the same bits
+        if ty == 21 && unsafe { klay_matmul(ty, &w[..y.len() * rb], y.len(), x, 1, y.as_mut_ptr(), y.len()) } {
+            return;
+        }
         if ty == 21 && *KQ {
             // IQ3_S SAFETY: as above
             return unsafe { kernels::neon::iq3s_matmul(w, rb, y.len(), x.k, 1, y.as_mut_ptr(), y.len()) };
@@ -793,8 +797,8 @@ unsafe fn dot_multi_rows(
         });
         let wr = &w[..rows * row_bytes];
         // a laid-out copy of these K-quant rows (TORC_KLAY=1) goes through q45k_lay_matmul / q6_lay_matmul /
-        // q3k_lay_matmul for 1-3 vectors, with the same bits
-        if matches!(ty, 11..=14) && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) } {
+        // q3k_lay_matmul for 1-3 vectors, and of IQ3_S rows (TORC_KLAY_IQ3S=1) iq3s_lay_matmul, with the same bits
+        if matches!(ty, 11..=14 | 21) && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) } {
             return;
         }
         if *MODE == 1 && (matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 21 | 23) || kernels::iqg_on(ty)) {
@@ -839,13 +843,15 @@ unsafe fn dot_multi_rows(
 /// As for dot_multi_rows.
 #[cfg(target_arch = "aarch64")]
 unsafe fn klay_matmul(ty: u32, w: &[u8], rows: usize, x: Q8s, nv: usize, y: *mut f32, y_stride: usize) -> bool {
-    if !(matches!(ty, 11..=14) && (1..=3).contains(&nv) && rows.is_multiple_of(4) && crate::repack::klay_on()) {
+    if !(matches!(ty, 11..=14 | 21) && (1..=3).contains(&nv) && rows.is_multiple_of(4) && crate::repack::klay_on()) {
         return false;
     }
     match crate::repack::find(w, rows) {
         // SAFETY: klay_on implies FEAT_I8MM, which implies DotProd on these cores; y is as dot_multi_rows says
         Some(lay) => unsafe {
-            if ty == 14 {
+            if ty == 21 {
+                kernels::neon::iq3s_lay_matmul(lay, rows, x.k, nv, y, y_stride)
+            } else if ty == 14 {
                 kernels::neon::q6_lay_matmul(lay, rows, x.k, nv, y, y_stride)
             } else if ty == 11 {
                 kernels::neon::q3k_lay_matmul(lay, rows, x.k, nv, y, y_stride)

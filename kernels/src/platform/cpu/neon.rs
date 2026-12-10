@@ -2452,6 +2452,69 @@ unsafe fn iq3s_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize
     }
 }
 
+/// Rows of IQ3_S laid out by iq3s_lay4 (lay: rows / 4 groups of 4 * nb * IQ3S_LAY_BLOCK bytes, so row r starts at r *
+/// nb * IQ3S_LAY_BLOCK) against 1-3 vectors, a row a pass. Each block's nibbles become its signed levels with one table
+/// lookup per 16 weights (IQ3S_LAY_LEVELS, as iq4xs_dotv looks up IQ4_XS's), then iq3s_dotv's sums and float steps,
+/// so the bits are iq3s_matmul's (parity test).
+///
+/// # Safety
+/// FEAT_DotProd; y[v * y_stride + r] must be writable for v < nv and r < rows. (The sizes are asserted.)
+#[target_feature(enable = "dotprod")]
+pub unsafe fn iq3s_lay_matmul(lay: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y: *mut f32, y_stride: usize) {
+    let nb = x.len() / nv.max(1);
+    let rb = nb * IQ3S_LAY_BLOCK;
+    assert!((1..=3).contains(&nv) && x.len() == nv * nb && rows.is_multiple_of(4) && lay.len() >= rows * rb);
+    unsafe {
+        for r in 0..rows {
+            let (wr, yr) = (lay.as_ptr().add(r * rb), y.add(r));
+            match nv {
+                1 => iq3s_lay_dotv::<1>(wr, x.as_ptr(), nb, yr, y_stride),
+                2 => iq3s_lay_dotv::<2>(wr, x.as_ptr(), nb, yr, y_stride),
+                _ => iq3s_lay_dotv::<3>(wr, x.as_ptr(), nb, yr, y_stride),
+            }
+        }
+    }
+}
+
+/// iq3s_lay_matmul's pass: one laid-out row (w) against NV vectors (x, nb blocks each) into y[v * y_stride].
+#[inline]
+#[target_feature(enable = "dotprod")]
+unsafe fn iq3s_lay_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize, y: *mut f32, y_stride: usize) {
+    unsafe {
+        let (m4, lv) = (vdupq_n_u8(15), vld1q_s8(IQ3S_LAY_LEVELS.as_ptr()));
+        let mut acc = [0f32; NV];
+        for b in 0..nb {
+            let blk = w.add(b * IQ3S_LAY_BLOCK);
+            let sb = core::slice::from_raw_parts(blk.add(2), 4);
+            let sc: [i32; 8] = core::array::from_fn(|g| 1 + 2 * ((sb[g / 2] >> (4 * (g % 2))) & 15) as i32);
+            let (sc0, sc1) = (vld1q_s32(sc.as_ptr()), vld1q_s32(sc.as_ptr().add(4)));
+            let mut w0 = [vdupq_n_s8(0); 8];
+            let mut w1 = [vdupq_n_s8(0); 8];
+            for g in 0..8 {
+                let q = vld1q_u8(blk.add(6 + 16 * g));
+                w0[g] = vqtbl1q_s8(lv, vandq_u8(q, m4));
+                w1[g] = vqtbl1q_s8(lv, vshrq_n_u8::<4>(q));
+            }
+            let fd = crate::f16_to_f32(core::ptr::read_unaligned(blk as *const u16));
+            for v in 0..NV {
+                let xb = &*x.add(v * nb + b);
+                let p: [int32x4_t; 8] = core::array::from_fn(|g| {
+                    let a = xb.qs.as_ptr().add(32 * g);
+                    sdot(sdot(vdupq_n_s32(0), w0[g], vld1q_s8(a)), w1[g], vld1q_s8(a.add(16)))
+                });
+                let red = |a: int32x4_t, b: int32x4_t, c: int32x4_t, d: int32x4_t| {
+                    vpaddq_s32(vpaddq_s32(a, b), vpaddq_s32(c, d))
+                };
+                let si = vmlaq_s32(vmulq_s32(red(p[0], p[1], p[2], p[3]), sc0), red(p[4], p[5], p[6], p[7]), sc1);
+                acc[v] = (fd * xb.d).mul_add(vaddvq_s32(si) as f32, acc[v]);
+            }
+        }
+        for v in 0..NV {
+            *y.add(v * y_stride) = acc[v];
+        }
+    }
+}
+
 /// Rows of a grid IQ type (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ2_S 22 or IQ1_M 29: crate::iqgrid) against nv
 /// vectors, a row a pass, each group of 32 built once (signed levels and the scale of each run of 16) for up to 16
 /// vectors. For each vector and block it forms the portable kernels' exact sum (each run's dot by its scale), then
@@ -3341,6 +3404,7 @@ unsafe fn gemm_q45k_t<const FIVE: bool>(
     }
 }
 
+pub use crate::lay::{IQ3S_LAY_BLOCK, IQ3S_LAY_LEVELS, iq3s_lay4};
 pub use crate::lay::{Q3_LAY_BYTES, Q6_LAY_BYTES, q3k_lay4, q6_lay4, q45k_lay_bytes, q45k_lay4};
 
 /// Q5_K: each operand's fifth bit (bit 4) is ORed in from the sub-block's fifth-bit register h (tile t's operand n is

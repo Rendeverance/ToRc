@@ -333,6 +333,35 @@ fn gemm_iqg_matches_portable() {
     }
 }
 
+/// IQ3_S laid out as nibbles (iq3s_lay4) through iq3s_lay_matmul gives iq3s_matmul's bits, for 1-3 vectors.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn iq3s_lay_matches_iq3s() {
+    if !native() {
+        return;
+    }
+    use kernels::neon;
+    let mut rng = Rng(0x3a5c_0d1e_9f27_4b86);
+    let lb = neon::IQ3S_LAY_BLOCK;
+    for (nb, rows) in [(1usize, 4usize), (3, 8), (8, 36)] {
+        let (w, rb) = weights(&mut rng, 21, rows, nb);
+        let mut lay = vec![0u8; rows * nb * lb];
+        for (q, o) in lay.chunks_mut(4 * nb * lb).enumerate() {
+            neon::iq3s_lay4(&w[4 * q * rb..], rb, nb, o);
+        }
+        for nv in 1..=3usize {
+            let xq = quantized(&mut rng, nv, nb);
+            let (mut want, mut y) = (vec![0f32; nv * rows], vec![0f32; nv * rows]);
+            // SAFETY: DotProd (native); the kernels assert the sizes; both outputs hold nv x rows
+            unsafe {
+                neon::iq3s_matmul(&w, rb, rows, &xq.k, nv, want.as_mut_ptr(), rows);
+                neon::iq3s_lay_matmul(&lay, rows, &xq.k, nv, y.as_mut_ptr(), rows);
+            }
+            assert_eq!(bits(&y), bits(&want), "iq3s_lay nb {nb} rows {rows} nv {nv}");
+        }
+    }
+}
+
 /// The correctness check has teeth: Q4_0 products against the IQ4_NL reading of the same bytes (the same block
 /// layout, other values) must fail it.
 #[cfg(any(
@@ -1710,6 +1739,20 @@ fn bench_iq_grid() {
                     unsafe { neon::gemm_iqg(ty, &w, rb, rows, &pk, nv, nb, y.as_mut_ptr(), rows) };
                 });
                 line += &format!("  smmla {:6.2}", macs / g / 1e9);
+            }
+            // ARM: IQ3_S laid out as nibbles (iq3s_lay4), 1-3 vectors through iq3s_lay_matmul
+            #[cfg(target_arch = "aarch64")]
+            if ty == 21 && nv <= 3 {
+                use kernels::neon;
+                let lb = neon::IQ3S_LAY_BLOCK;
+                let mut lay = vec![0u8; rows * nb * lb];
+                for (q, o) in lay.chunks_mut(4 * nb * lb).enumerate() {
+                    neon::iq3s_lay4(&w[4 * q * rb..], rb, nb, o);
+                }
+                let mut y = vec![0f32; nv * rows];
+                // SAFETY: DotProd (native); rows a multiple of 4; y holds nv x rows
+                let g = time(&mut || unsafe { neon::iq3s_lay_matmul(&lay, rows, &xq.k, nv, y.as_mut_ptr(), rows) });
+                line += &format!("  lay {:6.2}", macs / g / 1e9);
             }
             println!("{line}  (GMAC/s)");
         }
