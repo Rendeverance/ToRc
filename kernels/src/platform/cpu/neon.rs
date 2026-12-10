@@ -2527,39 +2527,18 @@ unsafe fn iqg_dotv<const NV: usize, const T: u32>(
     y_stride: usize,
 ) {
     unsafe {
-        // a sign byte spread over its 8 weights: byte l takes byte l / 8 and tests bit l % 8 (as in iq3s_dotv)
-        const SPREAD: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
-        const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-        let (sp, bit) = (vld1q_u8(SPREAD.as_ptr()), vld1q_u8(BIT.as_ptr()));
         let bb = crate::iqg_block_bytes(T);
         let mut acc = [0f32; NV];
-        // sixteen signed levels and their sixteen sign bits: (level ^ m) - m, with m all
-        // ones where the sign bit is set
-        let signed = |lv: *const u8, bits: u16| {
-            let sv = vreinterpretq_u8_u16(vdupq_n_u16(bits));
-            let m = vtstq_u8(vqtbl1q_u8(sv, sp), bit);
-            let l = vld1q_u8(lv);
-            vreinterpretq_s8_u8(vsubq_u8(veorq_u8(l, m), m))
-        };
         for b in 0..nb {
             let bs = core::slice::from_raw_parts(w.add(b * bb), bb);
             let mut si = [vdupq_n_s32(0); NV];
             for g in 0..8 {
-                // the group's levels straight into registers, built where they are used (crate::iqg_group)
-                let (q0, q1, sc) = if T == 29 {
-                    // IQ1_M: the weight times eight is 8 x grid + shift, a signed byte sdot takes as it is
-                    let (gr, sh, sc) = crate::iq1m_parts(bs, g);
-                    let v = |a: u64, b: u64| vcombine_s8(vcreate_s8(a), vcreate_s8(b));
-                    let w = |i: usize| vaddq_s8(vshlq_n_s8::<3>(v(gr[i], gr[i + 1])), v(sh[i], sh[i + 1]));
-                    (w(0), w(2), sc)
-                } else {
-                    let (l, s, sc) = crate::iqg_group::<T>(bs, g);
-                    (signed(l.as_ptr(), s as u16), signed(l.as_ptr().add(16), (s >> 16) as u16), sc)
-                };
+                // the group's signed levels straight into registers, built where they are used (iqg_group_regs)
+                let ([q0, q1], sc) = iqg_group_regs::<T>(bs, g);
                 for (v, sv) in si.iter_mut().enumerate() {
                     let xq = (*x.add(v * nb + b)).qs.as_ptr().add(32 * g);
-                    *sv = vmlaq_n_s32(*sv, sdot(vdupq_n_s32(0), q0, vld1q_s8(xq)), sc[0] as i32);
-                    *sv = vmlaq_n_s32(*sv, sdot(vdupq_n_s32(0), q1, vld1q_s8(xq.add(16))), sc[1] as i32);
+                    *sv = vmlaq_n_s32(*sv, sdot(vdupq_n_s32(0), q0, vld1q_s8(xq)), sc[0]);
+                    *sv = vmlaq_n_s32(*sv, sdot(vdupq_n_s32(0), q1, vld1q_s8(xq.add(16))), sc[1]);
                 }
             }
             let fd = crate::f16_to_f32(crate::iqg_d::<T>(bs));
@@ -2583,25 +2562,67 @@ unsafe fn iqg_group_regs<const T: u32>(bs: &[u8], g: usize) -> ([int8x16_t; 2], 
         const SPREAD: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
         const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
         let (sp, bit) = (vld1q_u8(SPREAD.as_ptr()), vld1q_u8(BIT.as_ptr()));
-        let signed = |lv: *const u8, bits: u16| {
+        let signed = |l: uint8x16_t, bits: u16| {
             let sv = vreinterpretq_u8_u16(vdupq_n_u16(bits));
             let m = vtstq_u8(vqtbl1q_u8(sv, sp), bit);
-            let l = vld1q_u8(lv);
             vreinterpretq_s8_u8(vsubq_u8(veorq_u8(l, m), m))
         };
-        if T == 21 {
-            // IQ3_S: one scale for the group's 32 weights, as iq3s_dotv uses it
-            let (l, b) = crate::iq3s_group(bs, g);
-            let sg = crate::iq3s_group_scale(bs, g);
-            ([signed(l.as_ptr(), b as u16), signed(l.as_ptr().add(16), (b >> 16) as u16)], [sg, sg])
-        } else if T == 29 {
-            let (gr, sh, s) = crate::iq1m_parts(bs, g);
-            let v = |a: u64, b: u64| vcombine_s8(vcreate_s8(a), vcreate_s8(b));
-            let w = |i: usize| vaddq_s8(vshlq_n_s8::<3>(v(gr[i], gr[i + 1])), v(sh[i], sh[i + 1]));
-            ([w(0), w(2)], [s[0] as i32, s[1] as i32])
-        } else {
-            let (l, b, s) = crate::iqg_group::<T>(bs, g);
-            ([signed(l.as_ptr(), b as u16), signed(l.as_ptr().add(16), (b >> 16) as u16)], [s[0] as i32, s[1] as i32])
+        // the levels go straight into registers from the grid words (crate::iqgrid::iqg_group's indices, signs and
+        // scales, without its byte array: narrow stores read back as a wide load stall the core)
+        use crate::quant::{iq2s_grid::IQ2S_GRID, iq2xs_grid::IQ2XS_GRID, iq2xxs_grid::IQ2XXS_GRID};
+        use crate::quant::{iq3s_grid::IQ3S_GRID, iq3xxs_grid::IQ3XXS_GRID, ksigns::KSIGNS_IQ2XS};
+        let word = |at: usize| u32::from_le_bytes([bs[at], bs[at + 1], bs[at + 2], bs[at + 3]]);
+        let u = |a: u64, b: u64| vcombine_u8(vcreate_u8(a), vcreate_u8(b));
+        let w2 = |a: u32, b: u32| a as u64 | (b as u64) << 32;
+        let ks = |c: u32| KSIGNS_IQ2XS[(c & 127) as usize] as u32;
+        let pair = |lo: uint8x16_t, hi: uint8x16_t, s: u32| [signed(lo, s as u16), signed(hi, (s >> 16) as u16)];
+        match T {
+            16 => {
+                let (a0, a1) = (word(2 + 8 * g), word(6 + 8 * g));
+                let gr = |k: u32| IQ2XXS_GRID[((a0 >> (8 * k)) & 255) as usize];
+                let s = ks(a1) | ks(a1 >> 7) << 8 | ks(a1 >> 14) << 16 | ks(a1 >> 21) << 24;
+                let ls = (2 * (a1 >> 28) + 1) as i32;
+                (pair(u(gr(0), gr(1)), u(gr(2), gr(3)), s), [ls, ls])
+            }
+            17 => {
+                let e = bs[66 + g] as i32;
+                let q = |k: usize| u16::from_le_bytes([bs[2 + 2 * (4 * g + k)], bs[3 + 2 * (4 * g + k)]]) as usize;
+                let (q0, q1, q2, q3) = (q(0), q(1), q(2), q(3));
+                let gr = |v: usize| IQ2XS_GRID[v & 511];
+                let s = ks((q0 >> 9) as u32)
+                    | ks((q1 >> 9) as u32) << 8
+                    | ks((q2 >> 9) as u32) << 16
+                    | ks((q3 >> 9) as u32) << 24;
+                (pair(u(gr(q0), gr(q1)), u(gr(q2), gr(q3)), s), [2 * (e & 15) + 1, 2 * (e >> 4) + 1])
+            }
+            18 => {
+                let aux = word(66 + 4 * g);
+                let q = |i: usize| IQ3XXS_GRID[bs[2 + 8 * g + i] as usize];
+                let s = ks(aux) | ks(aux >> 7) << 8 | ks(aux >> 14) << 16 | ks(aux >> 21) << 24;
+                let ls = (2 * (aux >> 28) + 1) as i32;
+                let (lo, hi) = (u(w2(q(0), q(1)), w2(q(2), q(3))), u(w2(q(4), q(5)), w2(q(6), q(7))));
+                (pair(lo, hi, s), [ls, ls])
+            }
+            21 => {
+                // IQ3_S: one scale for the group's 32 weights, as iq3s_dotv uses it
+                let qh = bs[66 + g] as usize;
+                let q = |k: usize| IQ3S_GRID[bs[2 + 8 * g + k] as usize | ((qh >> k) & 1) << 8];
+                let (lo, hi) = (u(w2(q(0), q(1)), w2(q(2), q(3))), u(w2(q(4), q(5)), w2(q(6), q(7))));
+                let sg = crate::iq3s_group_scale(bs, g);
+                (pair(lo, hi, word(74 + 4 * g)), [sg, sg])
+            }
+            29 => {
+                let (gr, sh, s) = crate::iq1m_parts(bs, g);
+                let v = |a: u64, b: u64| vcombine_s8(vcreate_s8(a), vcreate_s8(b));
+                let w = |i: usize| vaddq_s8(vshlq_n_s8::<3>(v(gr[i], gr[i + 1])), v(sh[i], sh[i + 1]));
+                ([w(0), w(2)], [s[0] as i32, s[1] as i32])
+            }
+            _ => {
+                // IQ2_S
+                let (h, e) = (bs[66 + g] as usize, bs[74 + g] as i32);
+                let gr = |k: usize| IQ2S_GRID[bs[2 + 4 * g + k] as usize | ((h << (8 - 2 * k)) & 0x300)];
+                (pair(u(gr(0), gr(1)), u(gr(2), gr(3)), word(34 + 4 * g)), [1 + 2 * (e & 15), 1 + 2 * (e >> 4)])
+            }
         }
     }
 }
