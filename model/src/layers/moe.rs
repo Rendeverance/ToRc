@@ -423,9 +423,9 @@ fn use_mmla(ty: u32, nv: usize) -> bool {
         static MIN: std::sync::LazyLock<usize> =
             std::sync::LazyLock::new(|| crate::switches::num("TORC_MMLA_MIN").unwrap_or(16));
         // IQ4_NL (Flash Next): neon::IQ4NL, bit-identical (parity test) (and Q4_0 over a repacked copy from 4 vectors,
-        // since gemm_q4x4 takes the packed vectors too). Q4_1 (Qwen 3.6's expert down) with TORC_MMLA_Q41=1:
-        // neon::Q41, bit-identical to q4_1_matmul (parity test)
-        static Q41: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_MMLA_Q41"));
+        // since gemm_q4x4 takes the packed vectors too). Q4_1 (Qwen 3.6's expert down): neon::Q41, bit-identical to
+        // q4_1_matmul (parity test); TORC_MMLA_Q41=0 keeps it on the dot kernels
+        static Q41: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_MMLA_Q41", "0"));
         return (((ty == kernels::GGML_Q4_0 && !grouped(nv)) || ty == 8 || ty == 20 || ty == 3 && *Q41)
             && nv >= (*MIN).max(2)
             && *ON)
