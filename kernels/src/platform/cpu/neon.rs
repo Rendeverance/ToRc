@@ -2452,10 +2452,9 @@ unsafe fn iq3s_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize
 }
 
 /// Rows of a grid IQ type (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ2_S 22 or IQ1_M 29: crate::iqgrid) against nv
-/// vectors, a row a pass, each block unpacked once (levels, sign bytes and the scale of each run of 16) for up to 16
-/// vectors. For each
-/// vector and block it forms the portable kernels' exact sum (each run's dot by its scale), then acc = fma(d x d8,
-/// sum, acc), and the type's final factor at the end. The bits are the same (parity test).
+/// vectors, a row a pass, each group of 32 built once (signed levels and the scale of each run of 16) for up to 16
+/// vectors. For each vector and block it forms the portable kernels' exact sum (each run's dot by its scale), then
+/// acc = fma(d x d8, sum, acc), and the type's final factor at the end. The bits are the same (parity test).
 ///
 /// # Safety
 /// FEAT_DotProd; y[v * y_stride + r] must be writable for v < nv and r < rows. (The sizes are asserted.)
@@ -2533,28 +2532,40 @@ unsafe fn iqg_dotv<const NV: usize, const T: u32>(
         const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
         let (sp, bit) = (vld1q_u8(SPREAD.as_ptr()), vld1q_u8(BIT.as_ptr()));
         let bb = crate::iqg_block_bytes(T);
-        let (mut lv, mut sb, mut sc) = ([0u8; 256], [0u8; 32], [0i16; 16]);
         let mut acc = [0f32; NV];
+        // sixteen signed levels and their sixteen sign bits: (level ^ m) - m, with m all
+        // ones where the sign bit is set
+        let signed = |lv: *const u8, bits: u16| {
+            let sv = vreinterpretq_u8_u16(vdupq_n_u16(bits));
+            let m = vtstq_u8(vqtbl1q_u8(sv, sp), bit);
+            let l = vld1q_u8(lv);
+            vreinterpretq_s8_u8(vsubq_u8(veorq_u8(l, m), m))
+        };
         for b in 0..nb {
-            let blk = w.add(b * bb);
-            crate::iqg_unpack::<T>(core::slice::from_raw_parts(blk, bb), &mut lv, &mut sb, &mut sc);
-            // the signed levels, 16 a register: (level ^ m) - m, with m all ones where the sign bit is set
-            let mut q = [vdupq_n_s8(0); 16];
-            for (h, qh) in q.iter_mut().enumerate() {
-                let sv = vreinterpretq_u8_u16(vdupq_n_u16(u16::from_le_bytes([sb[2 * h], sb[2 * h + 1]])));
-                let m = vtstq_u8(vqtbl1q_u8(sv, sp), bit);
-                let l = vld1q_u8(lv.as_ptr().add(16 * h));
-                *qh = vreinterpretq_s8_u8(vsubq_u8(veorq_u8(l, m), m));
+            let bs = core::slice::from_raw_parts(w.add(b * bb), bb);
+            let mut si = [vdupq_n_s32(0); NV];
+            for g in 0..8 {
+                // the group's levels straight into registers, built where they are used (crate::iqg_group)
+                let (q0, q1, sc) = if T == 29 {
+                    // IQ1_M: the weight times eight is 8 x grid + shift, a signed byte sdot takes as it is
+                    let (gr, sh, sc) = crate::iq1m_parts(bs, g);
+                    let v = |a: u64, b: u64| vcombine_s8(vcreate_s8(a), vcreate_s8(b));
+                    let w = |i: usize| vaddq_s8(vshlq_n_s8::<3>(v(gr[i], gr[i + 1])), v(sh[i], sh[i + 1]));
+                    (w(0), w(2), sc)
+                } else {
+                    let (l, s, sc) = crate::iqg_group::<T>(bs, g);
+                    (signed(l.as_ptr(), s as u16), signed(l.as_ptr().add(16), (s >> 16) as u16), sc)
+                };
+                for (v, sv) in si.iter_mut().enumerate() {
+                    let xq = (*x.add(v * nb + b)).qs.as_ptr().add(32 * g);
+                    *sv = vmlaq_n_s32(*sv, sdot(vdupq_n_s32(0), q0, vld1q_s8(xq)), sc[0] as i32);
+                    *sv = vmlaq_n_s32(*sv, sdot(vdupq_n_s32(0), q1, vld1q_s8(xq.add(16))), sc[1] as i32);
+                }
             }
-            let fd = crate::f16_to_f32(crate::iqg_d::<T>(core::slice::from_raw_parts(blk, bb)));
+            let fd = crate::f16_to_f32(crate::iqg_d::<T>(bs));
             for v in 0..NV {
                 let xb = &*x.add(v * nb + b);
-                let mut si = vdupq_n_s32(0);
-                for h in 0..16 {
-                    let p = sdot(vdupq_n_s32(0), q[h], vld1q_s8(xb.qs.as_ptr().add(16 * h)));
-                    si = vmlaq_n_s32(si, p, sc[h] as i32);
-                }
-                acc[v] = (fd * xb.d).mul_add(vaddvq_s32(si) as f32, acc[v]);
+                acc[v] = (fd * xb.d).mul_add(vaddvq_s32(si[v]) as f32, acc[v]);
             }
         }
         for v in 0..NV {

@@ -742,11 +742,12 @@ unsafe fn iq3s_pass<const NV: usize, const VNNI: u8>(
     }
 }
 
-/// One row (w) of a grid IQ type T (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS: crate::iqgrid) against NV vectors (x, nb blocks
-/// each), into y[v * ys]. A block is unpacked once (levels, sign bytes and the scale of each run of 16), and each
-/// vector's int16 pair sums of level x (a with the weight's sign) are multiplied by their run's scale and added
-/// pairwise into its int32 accumulator, iq3s_pass' steps with a scale per half register; then acc = fma(d x d8, sum,
-/// acc), and the type's final factor at the end, as the portable kernels do (the same bits: parity test).
+/// One row (w) of a grid IQ type T (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ1_M: crate::iqgrid) against NV vectors (x, nb
+/// blocks each), into y[v * ys]. Each group of 32 is built once for all NV vectors (levels, sign bits and the scale
+/// of each run of 16; IQ1_M's 8 x grid + shift directly), and each vector's int16 pair sums of level x (a with the
+/// weight's sign) are multiplied by their run's scale and added pairwise into its int32 accumulator, iq3s_pass' steps
+/// with a scale per half register; then acc = fma(d x d8, sum, acc), and the type's final factor at the end, as the
+/// portable kernels do (the same bits: parity test).
 #[inline(always)]
 unsafe fn iqg_pass<const NV: usize, const VNNI: u8, const T: u32>(
     w: *const u8,
@@ -760,26 +761,35 @@ unsafe fn iqg_pass<const NV: usize, const VNNI: u8, const T: u32>(
         let bb = crate::iqg_block_bytes(T);
         let mut acc = _mm256_setzero_ps();
         let ahead = lookahead_blocks(NV);
-        let (mut lv, mut sb, mut sc) = ([0u8; 256], [0u8; 32], [0i16; 16]);
         for b in 0..nb {
             let blk = w.add(b * bb);
             ask_ahead(blk, ahead, bb);
-            crate::iqg_unpack::<T>(core::slice::from_raw_parts(blk, bb), &mut lv, &mut sb, &mut sc);
+            let bs = core::slice::from_raw_parts(blk, bb);
             let mut t = [_mm256_setzero_si256(); NV];
             for g in 0..8 {
-                let l = _mm256_loadu_si256(lv.as_ptr().add(32 * g).cast());
-                // -1 where the weight is negative, else 1
-                let s = u32::from_le_bytes([sb[4 * g], sb[4 * g + 1], sb[4 * g + 2], sb[4 * g + 3]]);
-                let sg = _mm256_or_si256(bits32(s), one);
+                let (l, sg, sc) = if T == 29 {
+                    // IQ1_M: w = 8 x grid + shift (never 0) in a register; |w| and the sign of w do the rest
+                    let (gr, sh, sc) = crate::iq1m_parts(bs, g);
+                    let v = |q: [u64; 4]| _mm256_set_epi64x(q[3] as i64, q[2] as i64, q[1] as i64, q[0] as i64);
+                    let g2 = _mm256_add_epi8(v(gr), v(gr));
+                    let g8 = _mm256_add_epi8(_mm256_add_epi8(g2, g2), _mm256_add_epi8(g2, g2));
+                    let w8 = _mm256_add_epi8(g8, v(sh));
+                    (_mm256_abs_epi8(w8), w8, sc)
+                } else {
+                    // the group's levels straight into a register, built where they are used (crate::iqg_group)
+                    let (l, s, sc) = crate::iqg_group::<T>(bs, g);
+                    // -1 where the weight is negative, else 1
+                    (_mm256_loadu_si256(l.as_ptr().cast()), _mm256_or_si256(bits32(s), one), sc)
+                };
                 // the low 128 bits hold the run of weights 0-15, the high 128 bits weights 16-31
-                let sv = _mm256_set_m128i(_mm_set1_epi16(sc[2 * g + 1]), _mm_set1_epi16(sc[2 * g]));
+                let sv = _mm256_set_m128i(_mm_set1_epi16(sc[1]), _mm_set1_epi16(sc[0]));
                 for (v, tv) in t.iter_mut().enumerate() {
                     let a = _mm256_loadu_si256((*x.add(v * nb + b)).qs.as_ptr().add(32 * g).cast());
                     let p = _mm256_maddubs_epi16(l, _mm256_sign_epi8(a, sg));
                     *tv = wssd::<VNNI>(*tv, p, sv);
                 }
             }
-            let d = crate::f16_to_f32(crate::iqg_d::<T>(core::slice::from_raw_parts(blk, bb)));
+            let d = crate::f16_to_f32(crate::iqg_d::<T>(bs));
             acc = _mm256_fmadd_ps(
                 _mm256_mul_ps(_mm256_set1_ps(d), d8s::<NV>(x, nb, b)),
                 _mm256_cvtepi32_ps(totals(&t)),

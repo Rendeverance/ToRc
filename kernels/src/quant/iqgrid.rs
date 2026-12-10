@@ -70,92 +70,113 @@ pub fn iqg_d<const T: u32>(blk: &[u8]) -> u16 {
     }
 }
 
-/// Block blk of type T into its levels (lv), sign bytes (sb) and the scale of each run of sixteen (sc).
+/// Group g (weights 32g .. 32g + 31) of block blk of type T: its 32 unsigned levels, its 32 sign bits (bit e set: weight e is negative), and the scales of its two runs of sixteen. Small enough
+/// to stay in registers, so the passes build each group where they use it.
 #[inline(always)]
-pub fn iqg_unpack<const T: u32>(blk: &[u8], lv: &mut [u8; 256], sb: &mut [u8; 32], sc: &mut [i16; 16]) {
+pub fn iqg_group<const T: u32>(blk: &[u8], g: usize) -> ([u8; 32], u32, [i16; 2]) {
     let word = |at: usize| u32::from_le_bytes([blk[at], blk[at + 1], blk[at + 2], blk[at + 3]]);
+    let mut l = [0u8; 32];
+    let mut s = 0u32;
+    let sc;
     match T {
         // IQ2_XXS: per 32 weights, four grid bytes then a word of four 7-bit sign codes and a 4-bit exponent
         16 => {
-            for ib in 0..8 {
-                let (a0, a1) = (word(2 + 8 * ib), word(6 + 8 * ib));
-                let ls = (2 * (a1 >> 28) + 1) as i16;
-                (sc[2 * ib], sc[2 * ib + 1]) = (ls, ls);
-                for l in 0..4 {
-                    let at = 32 * ib + 8 * l;
-                    lv[at..at + 8].copy_from_slice(&IQ2XXS_GRID[((a0 >> (8 * l)) & 255) as usize].to_le_bytes());
-                    sb[4 * ib + l] = KSIGNS_IQ2XS[((a1 >> (7 * l)) & 127) as usize];
-                }
+            let (a0, a1) = (word(2 + 8 * g), word(6 + 8 * g));
+            let ls = (2 * (a1 >> 28) + 1) as i16;
+            sc = [ls, ls];
+            for k in 0..4 {
+                l[8 * k..8 * k + 8].copy_from_slice(&IQ2XXS_GRID[((a0 >> (8 * k)) & 255) as usize].to_le_bytes());
+                s |= (KSIGNS_IQ2XS[((a1 >> (7 * k)) & 127) as usize] as u32) << (8 * k);
             }
         }
         // IQ2_XS: a u16 per eight weights (9 index bits, a 7-bit sign code), and a byte of two exponents per 32
         17 => {
-            for ib in 0..8 {
-                let s = blk[66 + ib];
-                (sc[2 * ib], sc[2 * ib + 1]) = ((2 * (s & 15) + 1) as i16, (2 * (s >> 4) + 1) as i16);
-                for l in 0..4 {
-                    let at = 2 + 2 * (4 * ib + l);
-                    let q2 = u16::from_le_bytes([blk[at], blk[at + 1]]) as usize;
-                    let o = 32 * ib + 8 * l;
-                    lv[o..o + 8].copy_from_slice(&IQ2XS_GRID[q2 & 511].to_le_bytes());
-                    sb[4 * ib + l] = KSIGNS_IQ2XS[q2 >> 9];
-                }
+            let e = blk[66 + g];
+            sc = [(2 * (e & 15) + 1) as i16, (2 * (e >> 4) + 1) as i16];
+            for k in 0..4 {
+                let at = 2 + 2 * (4 * g + k);
+                let q2 = u16::from_le_bytes([blk[at], blk[at + 1]]) as usize;
+                l[8 * k..8 * k + 8].copy_from_slice(&IQ2XS_GRID[q2 & 511].to_le_bytes());
+                s |= (KSIGNS_IQ2XS[q2 >> 9] as u32) << (8 * k);
             }
         }
         // IQ3_XXS: 64 grid bytes of four levels each, then per 32 weights a word of four sign codes and an exponent
         18 => {
-            for ib in 0..8 {
-                let aux = word(66 + 4 * ib);
-                let ls = (2 * (aux >> 28) + 1) as i16;
-                (sc[2 * ib], sc[2 * ib + 1]) = (ls, ls);
-                for l in 0..4 {
-                    let (o, q) = (32 * ib + 8 * l, 2 + 8 * ib + 2 * l);
-                    lv[o..o + 4].copy_from_slice(&IQ3XXS_GRID[blk[q] as usize].to_le_bytes());
-                    lv[o + 4..o + 8].copy_from_slice(&IQ3XXS_GRID[blk[q + 1] as usize].to_le_bytes());
-                    sb[4 * ib + l] = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
-                }
+            let aux = word(66 + 4 * g);
+            let ls = (2 * (aux >> 28) + 1) as i16;
+            sc = [ls, ls];
+            for k in 0..4 {
+                let q = 2 + 8 * g + 2 * k;
+                l[8 * k..8 * k + 4].copy_from_slice(&IQ3XXS_GRID[blk[q] as usize].to_le_bytes());
+                l[8 * k + 4..8 * k + 8].copy_from_slice(&IQ3XXS_GRID[blk[q + 1] as usize].to_le_bytes());
+                s |= (KSIGNS_IQ2XS[((aux >> (7 * k)) & 127) as usize] as u32) << (8 * k);
             }
         }
         // IQ1_M: per 32 weights, four index bytes, two bytes of three more index bits and a shift sign per eight
         // weights, and two 3-bit scales (one per 16) in the scale words; the level is |8 x grid value + shift|, its
         // sign the sign
         29 => {
-            let w16 = |i: usize| u16::from_le_bytes([blk[48 + 2 * i], blk[49 + 2 * i]]);
-            for ib in 0..8 {
-                let s = w16(ib / 2) >> (6 * (ib % 2));
-                (sc[2 * ib], sc[2 * ib + 1]) = ((2 * (s & 7) + 1) as i16, (2 * ((s >> 3) & 7) + 1) as i16);
-                for l in 0..4 {
-                    let h = blk[32 + 2 * ib + l / 2] as usize;
-                    let idx = blk[4 * ib + l] as usize | ((h << (8 - 4 * (l % 2))) & 0x700);
-                    // eight grid bytes (0, 1 or -1) at once: with a shift of +1 the levels are 1, 9 and 7, negative
-                    // where the value is -1; with -1 they are 1, 7 and 9, negative where it is 0 or -1
-                    const LO: u64 = 0x0101_0101_0101_0101;
-                    let g = IQ1S_GRID[idx];
-                    let neg = (g >> 7) & LO;
-                    let pos = g & LO & !neg;
-                    let minus = (h >> (3 + 4 * (l % 2))) & 1 == 1;
-                    let (lvs, sign) =
-                        if minus { (LO + 6 * pos + 8 * neg, LO & !pos) } else { (LO + 8 * pos + 6 * neg, neg) };
-                    let o = 32 * ib + 8 * l;
-                    lv[o..o + 8].copy_from_slice(&lvs.to_le_bytes());
-                    // bit j of the sign byte from byte j's low bit
-                    sb[4 * ib + l] = (sign.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8;
-                }
+            let e = u16::from_le_bytes([blk[48 + 2 * (g / 2)], blk[49 + 2 * (g / 2)]]) >> (6 * (g % 2));
+            sc = [(2 * (e & 7) + 1) as i16, (2 * ((e >> 3) & 7) + 1) as i16];
+            // eight grid bytes (0, 1 or -1) at once: with a shift of +1 the levels are 1, 9 and 7, negative where the
+            // value is -1; with -1 they are 1, 7 and 9, negative where it is 0 or -1
+            const LO: u64 = 0x0101_0101_0101_0101;
+            for k in 0..4 {
+                let h = blk[32 + 2 * g + k / 2] as usize;
+                let idx = blk[4 * g + k] as usize | ((h << (8 - 4 * (k % 2))) & 0x700);
+                let v = IQ1S_GRID[idx];
+                let neg = (v >> 7) & LO;
+                let pos = v & LO & !neg;
+                // all ones when the shift is -1; no branch (the shift bit is as good as random)
+                let mm = 0u64.wrapping_sub(((h >> (3 + 4 * (k % 2))) & 1) as u64);
+                let nz = pos | neg;
+                l[8 * k..8 * k + 8].copy_from_slice(&(LO + 6 * nz + 2 * ((pos & !mm) | (neg & mm))).to_le_bytes());
+                let sign = neg | (mm & LO & !nz);
+                // bit j of the sign byte from byte j's low bit
+                s |= ((sign.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u32) << (8 * k);
             }
         }
         // IQ2_S: 32 index bytes, their 32 sign bytes, 8 bytes of two top index bits each, 8 bytes of two exponents
         _ => {
-            for ib in 0..8 {
-                let (h, s) = (blk[66 + ib] as usize, blk[74 + ib]);
-                (sc[2 * ib], sc[2 * ib + 1]) = ((1 + 2 * (s & 15)) as i16, (1 + 2 * (s >> 4)) as i16);
-                for l in 0..4 {
-                    let idx = blk[2 + 4 * ib + l] as usize | ((h << (8 - 2 * l)) & 0x300);
-                    let o = 32 * ib + 8 * l;
-                    lv[o..o + 8].copy_from_slice(&IQ2S_GRID[idx].to_le_bytes());
-                    sb[4 * ib + l] = blk[34 + 4 * ib + l];
-                }
+            let (h, e) = (blk[66 + g] as usize, blk[74 + g]);
+            sc = [(1 + 2 * (e & 15)) as i16, (1 + 2 * (e >> 4)) as i16];
+            for k in 0..4 {
+                let idx = blk[2 + 4 * g + k] as usize | ((h << (8 - 2 * k)) & 0x300);
+                l[8 * k..8 * k + 8].copy_from_slice(&IQ2S_GRID[idx].to_le_bytes());
             }
+            s = word(34 + 4 * g);
         }
+    }
+    (l, s, sc)
+}
+
+/// IQ1_M group g as the vector passes take it: its four words of eight grid values (bytes 0, 1 or -1), the four
+/// words of its shifts (each byte the shift of its eight weights, 1 or -1), and the scales of its two runs of sixteen.
+/// The weight times eight is 8 x grid + shift, so a pass forms it in a register with two adds and needs no levels.
+#[inline(always)]
+pub fn iq1m_parts(blk: &[u8], g: usize) -> ([u64; 4], [u64; 4], [i16; 2]) {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let e = u16::from_le_bytes([blk[48 + 2 * (g / 2)], blk[49 + 2 * (g / 2)]]) >> (6 * (g % 2));
+    let sc = [(2 * (e & 7) + 1) as i16, (2 * ((e >> 3) & 7) + 1) as i16];
+    let (mut gr, mut sh) = ([0u64; 4], [0u64; 4]);
+    for k in 0..4 {
+        let h = blk[32 + 2 * g + k / 2] as usize;
+        gr[k] = IQ1S_GRID[blk[4 * g + k] as usize | ((h << (8 - 4 * (k % 2))) & 0x700)];
+        // -1 in every byte (all ones) when the shift bit is set, else 1 in every byte
+        sh[k] = if (h >> (3 + 4 * (k % 2))) & 1 == 1 { u64::MAX } else { ONES };
+    }
+    (gr, sh, sc)
+}
+
+/// Block blk of type T into its levels (lv), sign bytes (sb) and the scale of each run of sixteen (sc): iqg_group for
+/// each of its eight groups.
+#[inline(always)]
+pub fn iqg_unpack<const T: u32>(blk: &[u8], lv: &mut [u8; 256], sb: &mut [u8; 32], sc: &mut [i16; 16]) {
+    for g in 0..8 {
+        let (l, s, c) = iqg_group::<T>(blk, g);
+        lv[32 * g..32 * g + 32].copy_from_slice(&l);
+        sb[4 * g..4 * g + 4].copy_from_slice(&s.to_le_bytes());
+        (sc[2 * g], sc[2 * g + 1]) = (c[0], c[1]);
     }
 }
 
