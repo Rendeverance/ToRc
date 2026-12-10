@@ -58,7 +58,7 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_Q4X4`, `TORC_Q4X4_EXPERTS`, `TORC_Q4X4_HEAD`, `TORC_Q4X4_MIN`, `TORC_Q4X4_MAX` | setting: `TORC_Q4X4`; the rest development | repacked Q4_0 layout for i8mm machines |
 | `TORC_Q6_MIN` | development | from how many vectors Q6_K uses the matrix kernel |
 | `TORC_VNNI`, `TORC_X86_WIDE`, `TORC_X86_PF_BLOCKS` | setting: `TORC_X86_PF_BLOCKS`; the rest development | x86 kernel choices (`TORC_VNNI=0`: no VNNI, in either its AVX or its AVX-512 form); software prefetch distance in blocks (default 16, `0` off) |
-| `TORC_IQG` | development | `1`: the vector kernels for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ1_M weights (ARM and x86), the same bits as the portable kernels they replace; off by default until measured on every model that uses those types |
+| `TORC_IQG` | development | `0` keeps IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ1_M weights on the portable kernels instead of the vector ones (ARM and x86; same bits) |
 | `TORC_GDN`, `TORC_REC_ROWS` | development | `0` uses the portable DeltaNet step; state rows per recurrence item |
 | `TORC_GDN_CHUNK` | development | KDA chunked-recurrence chunk in tokens (`0`, off: the sequential step, which is what a run reads by default; 32 the measured chunk; not bit-identical) |
 | `TORC_MOE_DRC`, `TORC_MOE_GRC`, `TORC_MOE_JG` | development | row chunking of the expert products |

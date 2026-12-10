@@ -917,7 +917,7 @@ pub fn vnni() -> u8 {
     *V
 }
 
-/// Whether the engine sends this type to matmul (the grid IQ types only with TORC_IQG=1: crate::iqg_on).
+/// Whether the engine sends this type to matmul (the grid IQ types unless TORC_IQG=0: crate::iqg_on).
 pub fn covers(ty: u32) -> bool {
     matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 21 | 23 | 39) || crate::iqg_on(ty)
 }

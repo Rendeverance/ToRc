@@ -857,8 +857,8 @@ unsafe fn native_multi(
     let wr = &w[..rows * row_bytes];
     // Q2_K and Q2_0 have no vector kernel on either CPU yet, so they run through this crate's portable ones -
     // the same definitions the parity tests check the vector kernels against. IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S and IQ1_M
-    // have one on both, taken before this point with TORC_IQG=1; they come here without it, on a CPU without the
-    // kernels, or with TORC_MULTI=pervec.
+    // have one on both, taken before this point; they come here with TORC_IQG=0, on a CPU without the kernels, or
+    // with TORC_MULTI=pervec.
     if matches!(ty, 10 | 16 | 17 | 18 | 22 | 29 | 42) {
         // SAFETY: y[v * y_stride + r] is writable for v < nv and r < rows (this function's contract), so the slice
         // up to the last of them is

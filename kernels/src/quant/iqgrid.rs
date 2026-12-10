@@ -32,11 +32,11 @@ pub fn iqg_covers(ty: u32) -> bool {
     matches!(ty, 16 | 17 | 18 | 22 | 29)
 }
 
-/// Whether the engine takes these vector passes for ty: one of the five, with TORC_IQG=1. Off by default until
-/// they have been measured on every model that reaches them; off, the portable kernels run, with the same bits.
+/// Whether the engine takes these vector passes for ty: one of the five, unless TORC_IQG=0. With it, the portable
+/// kernels run, with the same bits.
 #[inline(always)]
 pub fn iqg_on(ty: u32) -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_IQG"));
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_IQG", "0"));
     iqg_covers(ty) && *ON
 }
 
