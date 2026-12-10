@@ -19,3 +19,36 @@ pub static KSIGNS_IQ2XS: [u8; 128] = [
     96, 225, 226, 99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
     240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
 ];
+
+/// The same 128 codes (seven bits and their parity) as eight bytes each, -1 where the weight is negative and 1
+/// elsewhere (ggml's keven_signs_q2xs): one load gives the bytes a vector kernel multiplies or signs by.
+pub static KSIGNS64: [u64; 128] = {
+    let mut t = [0u64; 128];
+    let mut k = 0;
+    while k < 128 {
+        let s = k as u32 | ((k as u32).count_ones() & 1) << 7;
+        let mut j = 0;
+        while j < 8 {
+            t[k] |= (if (s >> j) & 1 == 1 { 0xff } else { 1 }) << (8 * j);
+            j += 1;
+        }
+        k += 1;
+    }
+    t
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// KSIGNS64 is KSIGNS_IQ2XS byte for byte: -1 where the code's byte has the bit, 1 elsewhere.
+    #[test]
+    fn ksigns64_match_ksigns() {
+        for (k, &v) in KSIGNS64.iter().enumerate() {
+            for j in 0..8 {
+                let want = if (KSIGNS_IQ2XS[k] >> j) & 1 == 1 { 0xff } else { 1 };
+                assert_eq!((v >> (8 * j)) as u8, want, "code {k} byte {j}");
+            }
+        }
+    }
+}

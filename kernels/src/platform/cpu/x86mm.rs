@@ -258,23 +258,9 @@ unsafe fn bits32(m: u32) -> __m256i {
     }
 }
 
-/// The 128 seven-bit sign codes of IQ2_XXS, IQ2_XS and IQ3_XXS (KSIGNS_IQ2XS: the seven bits and their parity) as
-/// eight bytes each, -1 where the weight is negative and 1 elsewhere, so four table reads give the register
-/// _mm256_sign_epi8 takes (ggml's keven_signs_q2xs, MIT).
-static SIGNS64: [u64; 128] = {
-    let mut t = [0u64; 128];
-    let mut k = 0;
-    while k < 128 {
-        let s = k as u32 | ((k as u32).count_ones() & 1) << 7;
-        let mut j = 0;
-        while j < 8 {
-            t[k] |= (if (s >> j) & 1 == 1 { 0xff } else { 1 }) << (8 * j);
-            j += 1;
-        }
-        k += 1;
-    }
-    t
-};
+// the sign codes of IQ2_XXS, IQ2_XS and IQ3_XXS as eight bytes of -1 or 1 each, so four table reads give the register
+// _mm256_sign_epi8 takes
+use crate::quant::ksigns::KSIGNS64 as SIGNS64;
 
 /// IQ1_M's shifts for a group from its four shift bits (bit k for weights 8k .. 8k + 7): eight bytes of -1 where the
 /// bit is set and 1 where it is not, so one load gives the register in place of four picks.
@@ -1191,17 +1177,6 @@ pub unsafe fn matmul(ty: u32, w: &[u8], row_bytes: usize, rows: usize, x: Q8s, n
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// SIGNS64 is ggml's sign table byte for byte: -1 where KSIGNS_IQ2XS has the bit, 1 elsewhere.
-    #[test]
-    fn signs64_match_ksigns() {
-        for (k, &v) in SIGNS64.iter().enumerate() {
-            let s = crate::quant::ksigns::KSIGNS_IQ2XS[k];
-            for j in 0..8 {
-                assert_eq!((v >> (8 * j)) as u8, if (s >> j) & 1 == 1 { 0xff } else { 1 }, "code {k} byte {j}");
-            }
-        }
-    }
 
     /// The grid IQ types (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S) give exactly the portable kernels' bits, for 1 to 9 and 17
     /// vectors, through matmul (VNNI where this CPU has it) and through the AVX2 form.

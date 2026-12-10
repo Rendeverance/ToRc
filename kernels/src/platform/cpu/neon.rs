@@ -2537,8 +2537,14 @@ unsafe fn iqg_dotv<const NV: usize, const T: u32>(
                 let ([q0, q1], sc) = iqg_group_regs::<T>(bs, g);
                 for (v, sv) in si.iter_mut().enumerate() {
                     let xq = (*x.add(v * nb + b)).qs.as_ptr().add(32 * g);
-                    *sv = vmlaq_n_s32(*sv, sdot(vdupq_n_s32(0), q0, vld1q_s8(xq)), sc[0]);
-                    *sv = vmlaq_n_s32(*sv, sdot(vdupq_n_s32(0), q1, vld1q_s8(xq.add(16))), sc[1]);
+                    if T == 16 || T == 18 {
+                        // one scale for all 32: both halves summed, then one multiply (exact in int32)
+                        let p = sdot(sdot(vdupq_n_s32(0), q0, vld1q_s8(xq)), q1, vld1q_s8(xq.add(16)));
+                        *sv = vmlaq_n_s32(*sv, p, sc[0]);
+                    } else {
+                        *sv = vmlaq_n_s32(*sv, sdot(vdupq_n_s32(0), q0, vld1q_s8(xq)), sc[0]);
+                        *sv = vmlaq_n_s32(*sv, sdot(vdupq_n_s32(0), q1, vld1q_s8(xq.add(16))), sc[1]);
+                    }
                 }
             }
             let fd = crate::f16_to_f32(crate::iqg_d::<T>(bs));
@@ -2570,38 +2576,38 @@ unsafe fn iqg_group_regs<const T: u32>(bs: &[u8], g: usize) -> ([int8x16_t; 2], 
         // the levels go straight into registers from the grid words (crate::iqgrid::iqg_group's indices, signs and
         // scales, without its byte array: narrow stores read back as a wide load stall the core)
         use crate::quant::{iq2s_grid::IQ2S_GRID, iq2xs_grid::IQ2XS_GRID, iq2xxs_grid::IQ2XXS_GRID};
-        use crate::quant::{iq3s_grid::IQ3S_GRID, iq3xxs_grid::IQ3XXS_GRID, ksigns::KSIGNS_IQ2XS};
+        use crate::quant::{iq3s_grid::IQ3S_GRID, iq3xxs_grid::IQ3XXS_GRID, ksigns::KSIGNS64};
         let word = |at: usize| u32::from_le_bytes([bs[at], bs[at + 1], bs[at + 2], bs[at + 3]]);
         let u = |a: u64, b: u64| vcombine_u8(vcreate_u8(a), vcreate_u8(b));
         let w2 = |a: u32, b: u32| a as u64 | (b as u64) << 32;
-        let ks = |c: u32| KSIGNS_IQ2XS[(c & 127) as usize] as u32;
         let pair = |lo: uint8x16_t, hi: uint8x16_t, s: u32| [signed(lo, s as u16), signed(hi, (s >> 16) as u16)];
+        // the seven-bit sign codes as eight bytes of -1 or 1 each (KSIGNS64), one load a code, and the levels
+        // multiplied by them, as ggml's and ik_llama's NEON kernels do: fewer steps than spreading the sign bits
+        let s8 = |c: u32| vld1_s8(KSIGNS64.as_ptr().add((c & 127) as usize).cast());
+        let mul = |l: uint8x16_t, a: u32, b: u32| vmulq_s8(vreinterpretq_s8_u8(l), vcombine_s8(s8(a), s8(b)));
         match T {
             16 => {
                 let (a0, a1) = (word(2 + 8 * g), word(6 + 8 * g));
                 let gr = |k: u32| IQ2XXS_GRID[((a0 >> (8 * k)) & 255) as usize];
-                let s = ks(a1) | ks(a1 >> 7) << 8 | ks(a1 >> 14) << 16 | ks(a1 >> 21) << 24;
                 let ls = (2 * (a1 >> 28) + 1) as i32;
-                (pair(u(gr(0), gr(1)), u(gr(2), gr(3)), s), [ls, ls])
+                ([mul(u(gr(0), gr(1)), a1, a1 >> 7), mul(u(gr(2), gr(3)), a1 >> 14, a1 >> 21)], [ls, ls])
             }
             17 => {
                 let e = bs[66 + g] as i32;
-                let q = |k: usize| u16::from_le_bytes([bs[2 + 2 * (4 * g + k)], bs[3 + 2 * (4 * g + k)]]) as usize;
+                let q = |k: usize| u16::from_le_bytes([bs[2 + 2 * (4 * g + k)], bs[3 + 2 * (4 * g + k)]]) as u32;
                 let (q0, q1, q2, q3) = (q(0), q(1), q(2), q(3));
-                let gr = |v: usize| IQ2XS_GRID[v & 511];
-                let s = ks((q0 >> 9) as u32)
-                    | ks((q1 >> 9) as u32) << 8
-                    | ks((q2 >> 9) as u32) << 16
-                    | ks((q3 >> 9) as u32) << 24;
-                (pair(u(gr(q0), gr(q1)), u(gr(q2), gr(q3)), s), [2 * (e & 15) + 1, 2 * (e >> 4) + 1])
+                let gr = |v: u32| IQ2XS_GRID[(v & 511) as usize];
+                (
+                    [mul(u(gr(q0), gr(q1)), q0 >> 9, q1 >> 9), mul(u(gr(q2), gr(q3)), q2 >> 9, q3 >> 9)],
+                    [2 * (e & 15) + 1, 2 * (e >> 4) + 1],
+                )
             }
             18 => {
                 let aux = word(66 + 4 * g);
                 let q = |i: usize| IQ3XXS_GRID[bs[2 + 8 * g + i] as usize];
-                let s = ks(aux) | ks(aux >> 7) << 8 | ks(aux >> 14) << 16 | ks(aux >> 21) << 24;
                 let ls = (2 * (aux >> 28) + 1) as i32;
                 let (lo, hi) = (u(w2(q(0), q(1)), w2(q(2), q(3))), u(w2(q(4), q(5)), w2(q(6), q(7))));
-                (pair(lo, hi, s), [ls, ls])
+                ([mul(lo, aux, aux >> 7), mul(hi, aux >> 14, aux >> 21)], [ls, ls])
             }
             21 => {
                 // IQ3_S: one scale for the group's 32 weights, as iq3s_dotv uses it
