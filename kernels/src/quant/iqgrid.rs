@@ -127,15 +127,19 @@ pub fn iqg_unpack<const T: u32>(blk: &[u8], lv: &mut [u8; 256], sb: &mut [u8; 32
                 for l in 0..4 {
                     let h = blk[32 + 2 * ib + l / 2] as usize;
                     let idx = blk[4 * ib + l] as usize | ((h << (8 - 4 * (l % 2))) & 0x700);
-                    let shift = if (h >> (3 + 4 * (l % 2))) & 1 == 1 { -1i32 } else { 1 };
-                    let g = IQ1S_GRID[idx].to_le_bytes();
-                    let (o, mut bits) = (32 * ib + 8 * l, 0u8);
-                    for j in 0..8 {
-                        let v = 8 * (g[j] as i8 as i32) + shift;
-                        lv[o + j] = v.unsigned_abs() as u8;
-                        bits |= ((v < 0) as u8) << j;
-                    }
-                    sb[4 * ib + l] = bits;
+                    // eight grid bytes (0, 1 or -1) at once: with a shift of +1 the levels are 1, 9 and 7, negative
+                    // where the value is -1; with -1 they are 1, 7 and 9, negative where it is 0 or -1
+                    const LO: u64 = 0x0101_0101_0101_0101;
+                    let g = IQ1S_GRID[idx];
+                    let neg = (g >> 7) & LO;
+                    let pos = g & LO & !neg;
+                    let minus = (h >> (3 + 4 * (l % 2))) & 1 == 1;
+                    let (lvs, sign) =
+                        if minus { (LO + 6 * pos + 8 * neg, LO & !pos) } else { (LO + 8 * pos + 6 * neg, neg) };
+                    let o = 32 * ib + 8 * l;
+                    lv[o..o + 8].copy_from_slice(&lvs.to_le_bytes());
+                    // bit j of the sign byte from byte j's low bit
+                    sb[4 * ib + l] = (sign.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8;
                 }
             }
         }
