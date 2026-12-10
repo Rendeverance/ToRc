@@ -94,7 +94,12 @@ mod tests {
                     }
                     want += sb * x[v * nb + b].d as f64;
                 }
-                assert!((y[v * rows + r] as f64 - want).abs() <= 1e-5 * want.abs().max(1.0), "{} v {}", y[v * rows + r], want);
+                assert!(
+                    (y[v * rows + r] as f64 - want).abs() <= 1e-5 * want.abs().max(1.0),
+                    "{} v {}",
+                    y[v * rows + r],
+                    want
+                );
             }
         }
     }
