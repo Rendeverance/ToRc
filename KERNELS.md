@@ -1,0 +1,91 @@
+# ToRc kernels: the speed tricks and where they live (KERNELS.md)
+
+Read this before writing or changing a CPU kernel. A new kernel starts from the nearest kernel we already have, and gets
+every trick in the table below that fits it, on both CPUs, in the same change. A trick found on one kernel goes to
+every kernel it fits, then. Starting a kernel from first principles has cost us the same speed-up found twice.
+
+[SPEC.md](SPEC.md) section 4 says what each kernel computes; this file says how they are made fast. The rules in
+[CONTRIBUTING.md](CONTRIBUTING.md) still hold: a new path sits beside the old one behind a `TORC_*` switch listed in
+[SWITCHES.md](SWITCHES.md), with a parity test.
+
+## The rules every kernel keeps
+
+- **Same bits.** Every path for a type gives the same bits as the others for the same row and vector, at any thread
+  count and any block size. A trick may reorder integer work (it is exact) but never float work. `kernels/tests/parity.rs`
+  pins it; a new kernel adds itself there.
+- **Measured against the best sibling.** A kernel is done when it beats the best kernel of its family on the same CPU
+  (the Q4_K laid-out kernels are the bar for 4-bit types), not when it beats the portable one.
+- **Measured the steady way.** `bench_iq_grid`, `bench_q45k` and the other ignored benches in `parity.rs`, one thread,
+  A and B binaries alternated at least three times. A laptop on battery or with other loads is noisy; the Snapdragon
+  boxes repeat to within 1%.
+- **Then the real model.** A kernel win only counts once `torc-run` with `TORC_PROF=1` shows it in the layer it feeds,
+  with logits byte-identical to the old path (`dump=` and `torc-kl`), and the box regression passes.
+
+## The tricks
+
+| # | Trick | What it does | Where it lives now |
+|---|---|---|---|
+| 1 | Unpack once for many vectors | A row's block is unpacked once and used for every vector of a pass (up to 4, 8 or 16 by kernel). | Every `*_matmul` / `*_dotv` (ARM) and `*_pass` (x86) |
+| 2 | SMMLA tiles (ARM) | 2 rows x 2 vectors per instruction, 4 rows a pass, vectors packed once per call (`pack_k`, `pack_q6`, `mmla_pack`). | Q4_0, Q8_0, IQ4_NL (`gemm_mmla_packed`), Q4_K/Q5_K (`gemm_q45k`), Q6_K (`gemm_q6k`), Q3_K (`gemm_q3_lay`), every IQ type (`gemm_iqg`) |
+| 3 | Rows in lanes, 8 at a time (x86) | 8 rows transposed so each int32 lane is a row; a packed panel per thread with VNNI. | Q4_0, Q8_0, IQ4_NL, MXFP4 (`x86_gemm`), Q6_K, Q4_K/Q5_K (`x86::*_gemm8`) |
+| 4 | Laid out at load | Rows copied once at load into the order the kernel reads (4 rows interleaved), same bytes per weight, no unpacking left but a mask and a shift. | ARM: Q4_0 (`q4_0_repack4`, `TORC_Q4X4`), Q8_0 (`q8_0_lay4`), Q4_K/Q5_K, Q6_K, Q3_K (`lay.rs`, `TORC_KLAY`; non-expert matrices too, `TORC_KLAY_DENSE`) |
+| 5 | Rows in lanes for decode | 1-3 vectors against 4 laid-out rows, one row per lane, so the scales and the final sums are vector work. | ARM: Q4_0 (`q4x4_matmul`), Q8_0 (`x4_matmul`), Q4_K/Q5_K/Q6_K/Q3_K (`*_lay_matmul`) |
+| 6 | R rows a pass for decode | 2 or 4 rows side by side against one vector, so their loads and sums overlap. Helps where a row is waiting on memory or a long chain; does nothing where the core is busy every cycle. | ARM: Q4_0, Q4_1, IQ4_NL (`*_dot_rows`); `q8_0_dot_rows` exists but is not dispatched; x86: Q4_0 (`x86dot::rows_pass`). Tried on the ARM grid types: 2 rows -3% to +8% by type, 4 rows slower (their decode is bound by its instruction count) |
+| 7 | Software prefetch for decode | Ask for the block a few blocks ahead, every 64-byte line. | x86: every `x86mm` pass (`ask_ahead`), `x86dot`, `x86::prefetch_block`; ARM: an option of `q4_0_dot_rows_var` only, off in the engine |
+| 8 | Groups built in registers | A group's levels go straight from the grid words into a register (`set_epi64x` / `vcombine`), never through a byte array: narrow stores read back as a wide load stall the core. | ARM: grid types and IQ3_S (`iqg_group_regs`); x86: grid types (`iqg_group_reg`), IQ1_M (`iq1m_group_reg`) |
+| 9 | Sign tables | Each 7-bit sign code read as eight bytes of -1 or 1 (`ksigns::KSIGNS64`), one load, then a multiply (ARM) or `sign_epi8` (x86), in place of spreading bits. IQ1_M's four shift bits use a 16-entry table (`SH16`). | ARM and x86: IQ2_XXS, IQ2_XS, IQ3_XXS (ARM since d413a28); x86: IQ1_M shifts |
+| 10 | One scale, one multiply | Where a group of 32 has one scale, both halves are summed first and multiplied once (exact in int32). | ARM SMMLA (IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_XS); ARM decode (the same four); x86 needs none (one `wssd` a group already) |
+| 11 | Rows unpacked once for many passes (x86) | For more than 8 vectors, each row's groups are unpacked once into registers kept in memory, and every 8-vector pass reads them. | x86: IQ2_XS, IQ3_XXS, IQ3_S, IQ1_M (`iq_rows_unpacked`, `TORC_X86_IQU`) |
+| 12 | VNNI | `vpdpbusd` / `vpdpwssd` where the CPU has AVX-VNNI or AVX512-VNNI (on 256-bit registers). | x86: every kernel through `dp` / `wssd` |
+| 13 | Signed activations, unsigned weights | Weights kept unsigned (or as levels), the sign or the offset moved to the activations or taken off afterwards with the block sums, so one `maddubs` / `sdot` does the work. | x86 and ARM: Q4_0, Q4_1, Q5_x, MXFP4, Q3_K, IQ types |
+
+## Where each trick is missing
+
+Checked against the dispatch in `model/src/layers/moe.rs` and the kernels on 10 Dec 2026. "-" means the trick does not
+apply. A gap is a candidate, not a promise: it has to be measured.
+
+| Type | ARM prompt (SMMLA, #2) | x86 prompt (#3) | ARM decode (#5 or #6) | ARM decode prefetch (#7) | Laid out at load (#4) |
+|---|---|---|---|---|---|
+| Q4_0 | yes | yes | yes | option, off | ARM yes |
+| Q8_0 | yes | yes | **no** (1 row; `q8_0_dot_rows` not dispatched) | no | ARM layout exists, decode does not use it |
+| Q4_1 | **no** | **no** | yes (#6) | no | no |
+| Q5_0, Q5_1 | **no** | **no** | **no** (1 row) | no | no |
+| IQ4_NL | yes | yes | yes (#6) | no | no |
+| MXFP4 | **no** | yes | **no** (1 row) | no | no |
+| Q3_K | yes | **no** | yes (#5) | no | ARM yes |
+| Q4_K, Q5_K | yes | yes | yes (#5) | no | ARM yes |
+| Q6_K | yes | yes | yes (#5 laid out; else `q6k_dot_rows`) | no | ARM yes |
+| IQ4_XS | yes | **no** | **no** (1 row) | no | no |
+| IQ3_S | yes | **no** | **no** (1 row) | no | no |
+| IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S, IQ1_M | yes | **no** | **no** (1 row) | no | no |
+
+x86 has no laid-out copies (#4) or rows-in-lanes decode (#5) for any type.
+
+## What to try first
+
+Ordered by what the models we serve spend their time on.
+
+1. **ARM decode for the IQ types:** writing on the IQ3_XXS Qwen4 spends twice as long in its experts as the Q4_K_M
+   does. Done: the sign table (#9) and one multiply per scale (#10). Tried without gain: rows a pass (#6). Each group
+   looks to be bound by its instruction count, most of it the grid and sign lookups (an estimate from the source: read
+   the compiled loop to confirm), so the next step is fewer instructions a group, then a prefetch (#7).
+2. **ARM SMMLA for MXFP4 (#2):** gpt-oss reads its prompt through 4-vector SDOT passes today.
+3. **x86 prompt kernels for Q3_K, IQ4_XS, IQ3_S and the grid types (#3):** they top out where each 8-vector pass
+   rebuilds the groups.
+4. **Q4_1, Q5_0, Q5_1 prompt kernels on both CPUs (#2, #3).**
+5. **ARM Q8_0 decode (#6):** dispatch `q8_0_dot_rows` (Qwen's attention k/v and the DeltaNet output are Q8_0 in
+   Qwen's own files) after measuring it against `q8_0_matmul` over one vector.
+6. **Prefetch for the ARM decode paths (#7)**, measured one type at a time.
+7. **x86 laid-out copies (#4, #5)** for the K-quants, if x86 decode measures short of its memory bandwidth.
+
+## Adding a kernel
+
+1. **Find the nearest kernel** in the tables above: same block shape, same kind of levels (nibbles, grid, K-quant
+   scales). Copy its structure, not just its maths.
+2. **List the tricks it should get** from the table, for both CPUs. Write them in the commit or the PR.
+3. **Parity test first:** add the type to `multi_vector_consistent_and_correct` and to the sibling test of the kernel
+   you copied (`gemm_iqg_matches_portable`, `iqg_bit_identical`, ...), so the new path is pinned to the old one's bits.
+4. **Behind a switch**, off by default, with a row in SWITCHES.md (CONTRIBUTING.md).
+5. **Bench against the best sibling** with the ignored bench in `parity.rs` (add the type to it), A and B alternated.
+6. **Real model:** `TORC_PROF=1` on the layer it feeds, logits byte-identical to the old path, box regression.
+7. **Update this file:** the trick table and the missing table, in the same commit.
