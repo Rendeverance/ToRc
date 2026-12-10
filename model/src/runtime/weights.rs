@@ -649,14 +649,27 @@ impl Weights {
         if crate::repack::klay_on() && w.cache.is_none() {
             w.klay = (0..w.file.experts.len()).map(|_| std::sync::OnceLock::new()).collect();
             eprintln!("klay: on, each layer's experts laid out at its first use");
-            // IQ3_S as nibbles (repack::iq3s_on): when TORC_KLAY_IQ3S is unset, only if the file with the copies in
-            // place of its IQ3_S matrices still fits the way the mapping is judged to (80% of the installed memory)
+            // IQ3_S as nibbles (repack::iq3s_on): when TORC_KLAY_IQ3S is unset, only if what this machine touches,
+            // with the copies in place of its IQ3_S matrices, still fits the way the mapping is judged to (80% of the
+            // installed memory). A pipeline machine (pipe::own_layers) counts its own layers: their IQ3_S, and their
+            // share of the file plus 1 GB for the embeddings and the head, as the expert cache's budget does
             #[cfg(target_arch = "aarch64")]
             {
+                let nl = w.file.blocks.iter().map(|b| b.layer + 1).max().unwrap_or(1).max(1) as usize;
+                let own = crate::pipe::own_layers(nl).filter(|&(a, b)| b > a && b - a < nl);
+                let mine = |layer: u32| own.is_none_or(|(a, b)| (a..b).contains(&(layer as usize)));
+                let touched = match own {
+                    None => w.file.header.file_bytes,
+                    Some((a, b)) => {
+                        let k = (b - a) as u64;
+                        (w.file.resident.bytes + w.file.expert_region.bytes) * k / nl as u64 + (1 << 30)
+                    }
+                };
                 let iq3s: u64 = w
                     .file
                     .experts
                     .iter()
+                    .filter(|x| mine(x.layer))
                     .map(|x| {
                         let one: u64 = x
                             .pack
@@ -671,13 +684,14 @@ impl Weights {
                 if iq3s > 0 {
                     let (lb, sb) = (kernels::neon::IQ3S_LAY_BLOCK as u64, kernels::IQ3_S_BLOCK as u64);
                     let extra = iq3s * (lb - sb) / sb;
-                    let room = total_phys().is_some_and(|t| w.file.header.file_bytes + extra <= t / 10 * 8);
+                    let room = total_phys().is_some_and(|t| touched + extra <= t / 10 * 8);
                     crate::repack::set_iq3s_room(room);
                     eprintln!(
-                        "klay: IQ3_S experts as nibbles {} ({} MB more than the {} MB of IQ3_S{})",
+                        "klay: IQ3_S experts as nibbles {} ({} MB more than the {} MB of IQ3_S{}{})",
                         if crate::repack::iq3s_on() { "on" } else { "off" },
                         extra >> 20,
                         iq3s >> 20,
+                        own.map_or(String::new(), |(a, b)| format!(" in layers {a}-{b}")),
                         if room { "" } else { "; no room for it" }
                     );
                 }
@@ -933,16 +947,21 @@ impl Weights {
         mats
     }
 
-    /// TORC_KLAY=1: lays out every layer now, for a process that runs every layer anyway (torc-server on one machine,
-    /// or as the main machine of two, which writes alone), so the layout costs load time rather than the first prompt.
-    /// Returns the seconds it took (0 when off).
+    /// TORC_KLAY=1: lays out this machine's layers now (every layer on one machine; a pipeline machine's own,
+    /// pipe::own_layers), so the layout costs load time rather than the first prompt. Any other layer is still laid out
+    /// at its first use. Returns the seconds it took (0 when off).
     pub fn klay_all_now(&self) -> Result<f64> {
         if self.klay.is_empty() {
             return Ok(0.0);
         }
         let t0 = std::time::Instant::now();
+        let nl = self.file.blocks.iter().map(|b| b.layer + 1).max().unwrap_or(1).max(1) as usize;
+        let own = crate::pipe::own_layers(nl);
         for g in 0..self.klay.len() as u32 {
-            self.klay_group(g)?;
+            let layer = self.file.experts[g as usize].layer as usize;
+            if own.is_none_or(|(a, b)| (a..b).contains(&layer)) {
+                self.klay_group(g)?;
+            }
         }
         Ok(t0.elapsed().as_secs_f64())
     }
