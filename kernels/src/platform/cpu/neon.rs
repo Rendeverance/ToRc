@@ -188,6 +188,55 @@ impl MmlaBlock for Q41 {
     }
 }
 
+/// A Q5 block's 32 five-bit values, weights 0-15 and 16-31: the nibbles at p + nib with the fifth bits (bit l of the
+/// u32 at p + qh for weight l) over them, as q5_0_dotv makes them.
+#[inline]
+unsafe fn q5_values(p: *const u8, qh: usize, nib: usize) -> (uint8x16_t, uint8x16_t) {
+    unsafe {
+        const SPREAD: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+        const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let (sp, bit, sixteen) = (vld1q_u8(SPREAD.as_ptr()), vld1q_u8(BIT.as_ptr()), vdupq_n_u8(16));
+        let h = vreinterpretq_u8_u32(vdupq_n_u32(core::ptr::read_unaligned(p.add(qh) as *const u32)));
+        let ns = vld1q_u8(p.add(nib));
+        let lo = vorrq_u8(vandq_u8(ns, vdupq_n_u8(15)), vandq_u8(vtstq_u8(vqtbl1q_u8(h, sp), bit), sixteen));
+        let hi =
+            vorrq_u8(vshrq_n_u8::<4>(ns), vandq_u8(vtstq_u8(vqtbl1q_u8(h, vaddq_u8(sp, vdupq_n_u8(2))), bit), sixteen));
+        (lo, hi)
+    }
+}
+
+/// Q5_0 (22-byte blocks: fp16 d, 32 fifth bits, 16 bytes of nibbles): each weight as q - 16, exactly a Q8_0 weight
+/// under the same scale, so the steps after are Q80's and the bits q5_0_matmul's.
+pub struct Q50;
+impl MmlaBlock for Q50 {
+    const SIZE: usize = Q5_0_BLOCK;
+    const BIAS: bool = false;
+    #[inline]
+    unsafe fn load(p: *const u8) -> (int8x16_t, int8x16_t) {
+        unsafe {
+            let (lo, hi) = q5_values(p, 2, 6);
+            let sixteen = vdupq_n_u8(16);
+            (vreinterpretq_s8_u8(vsubq_u8(lo, sixteen)), vreinterpretq_s8_u8(vsubq_u8(hi, sixteen)))
+        }
+    }
+}
+
+/// Q5_1 (24-byte blocks: fp16 d, fp16 m, 32 fifth bits, 16 bytes of nibbles): the five-bit values unsigned and m x
+/// the activations' sum on accumulators of its own, as Q41 (Flash Next's Q4_K_XL keeps some matrices in Q5_1).
+pub struct Q51;
+impl MmlaBlock for Q51 {
+    const SIZE: usize = Q5_1_BLOCK;
+    const BIAS: bool = false;
+    const MIN: bool = true;
+    #[inline]
+    unsafe fn load(p: *const u8) -> (int8x16_t, int8x16_t) {
+        unsafe {
+            let (lo, hi) = q5_values(p, 4, 8);
+            (vreinterpretq_s8_u8(lo), vreinterpretq_s8_u8(hi))
+        }
+    }
+}
+
 pub struct Q40;
 impl MmlaBlock for Q40 {
     const SIZE: usize = Q4_0_BLOCK;

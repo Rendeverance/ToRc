@@ -697,8 +697,42 @@ fn gemm_mmla_q41_matches_q4_1() {
     }
 }
 
-/// An ignored benchmark: Q4_1 rows (512 x 2048) one thread, GMAC/s: q4_1_matmul and gemm_mmla_packed::<Q41> (packing
-/// included). cargo test --release -p torc-kernels --test parity bench_q41 -- --ignored --nocapture
+/// Q5_0 and Q5_1 by SMMLA (gemm_mmla_packed::<Q50> / <Q51>) give q5_0_matmul's / dm_matmul's bits, odd vector counts
+/// and row counts (multiples of 4) included.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn gemm_mmla_q5_matches() {
+    if !native() || !std::arch::is_aarch64_feature_detected!("i8mm") {
+        return;
+    }
+    use kernels::neon;
+    let mut rng = Rng(0x55_1d2c_3b4a_5968);
+    for ty in [6u32, 7] {
+        for (nb, rows) in [(1usize, 4usize), (3, 12), (8, 36)] {
+            let (w, rb) = weights(&mut rng, ty, rows, nb);
+            for nv in [2usize, 3, 4, 5, 16, 17, 40] {
+                let xq = quantized(&mut rng, nv, nb);
+                let mut pk = vec![neon::Packed::default(); neon::pack_len(nv, nb)];
+                neon::mmla_pack(&xq.g, nv, &mut pk);
+                let (mut want, mut y) = (vec![0f32; nv * rows], vec![0f32; nv * rows]);
+                // SAFETY: I8MM checked (DotProd with it); rows a multiple of 4; pk packs xq; both outputs hold nv x rows
+                unsafe {
+                    if ty == 6 {
+                        neon::q5_0_matmul(&w, rb, rows, &xq.g, nv, want.as_mut_ptr(), rows);
+                        neon::gemm_mmla_packed::<neon::Q50>(&w, rb, rows, &pk, nv, nb, y.as_mut_ptr(), rows);
+                    } else {
+                        neon::dm_matmul(true, &w, rb, rows, &xq.g, nv, want.as_mut_ptr(), rows);
+                        neon::gemm_mmla_packed::<neon::Q51>(&w, rb, rows, &pk, nv, nb, y.as_mut_ptr(), rows);
+                    }
+                }
+                assert_eq!(bits(&y), bits(&want), "type {ty} SMMLA nb {nb} rows {rows} nv {nv}");
+            }
+        }
+    }
+}
+
+/// An ignored benchmark: Q4_1, Q5_0 and Q5_1 rows (512 x 2048) one thread, GMAC/s: their dot kernels and
+/// gemm_mmla_packed::<Q41 / Q50 / Q51> (packing included). cargo test --release -p torc-kernels --test parity bench_q41 -- --ignored --nocapture
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore]
@@ -719,20 +753,34 @@ fn bench_q41() {
         }
         t.elapsed().as_secs_f64() / n as f64
     };
-    let (w, rb) = weights(&mut rng, 3, rows, nb);
-    for nv in [2usize, 4, 8, 16, 32, 64] {
-        let xq = quantized(&mut rng, nv, nb);
-        let mut y = vec![0f32; nv * rows];
-        let macs = (rows * nb * QK * nv) as f64;
-        let mut pk = vec![neon::Packed::default(); neon::pack_len(nv, nb)];
-        // SAFETY: I8MM checked; rows a multiple of 4; y holds nv x rows
-        let d = time(&mut || unsafe { neon::q4_1_matmul(&w, rb, rows, &xq.g, nv, y.as_mut_ptr(), rows) });
-        let g = time(&mut || {
-            neon::mmla_pack(&xq.g, nv, &mut pk);
-            // SAFETY: as above; pk packs xq
-            unsafe { neon::gemm_mmla_packed::<neon::Q41>(&w, rb, rows, &pk, nv, nb, y.as_mut_ptr(), rows) };
-        });
-        println!("nv {nv:3}: Q4_1 matmul {:6.1} smmla {:6.1}  (GMAC/s)", macs / d / 1e9, macs / g / 1e9);
+    for ty in [3u32, 6, 7] {
+        let (w, rb) = weights(&mut rng, ty, rows, nb);
+        for nv in [2usize, 4, 8, 16, 32, 64] {
+            let xq = quantized(&mut rng, nv, nb);
+            let mut y = vec![0f32; nv * rows];
+            let macs = (rows * nb * QK * nv) as f64;
+            let mut pk = vec![neon::Packed::default(); neon::pack_len(nv, nb)];
+            // SAFETY: I8MM checked; rows a multiple of 4; y holds nv x rows
+            let d = time(&mut || unsafe {
+                match ty {
+                    3 => neon::q4_1_matmul(&w, rb, rows, &xq.g, nv, y.as_mut_ptr(), rows),
+                    6 => neon::q5_0_matmul(&w, rb, rows, &xq.g, nv, y.as_mut_ptr(), rows),
+                    _ => neon::dm_matmul(true, &w, rb, rows, &xq.g, nv, y.as_mut_ptr(), rows),
+                }
+            });
+            let g = time(&mut || {
+                neon::mmla_pack(&xq.g, nv, &mut pk);
+                // SAFETY: as above; pk packs xq
+                unsafe {
+                    match ty {
+                        3 => neon::gemm_mmla_packed::<neon::Q41>(&w, rb, rows, &pk, nv, nb, y.as_mut_ptr(), rows),
+                        6 => neon::gemm_mmla_packed::<neon::Q50>(&w, rb, rows, &pk, nv, nb, y.as_mut_ptr(), rows),
+                        _ => neon::gemm_mmla_packed::<neon::Q51>(&w, rb, rows, &pk, nv, nb, y.as_mut_ptr(), rows),
+                    }
+                }
+            });
+            println!("type {ty} nv {nv:3}: matmul {:6.1} smmla {:6.1}  (GMAC/s)", macs / d / 1e9, macs / g / 1e9);
+        }
     }
 }
 

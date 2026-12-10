@@ -426,7 +426,14 @@ fn use_mmla(ty: u32, nv: usize) -> bool {
         // since gemm_q4x4 takes the packed vectors too). Q4_1 (Qwen 3.6's expert down): neon::Q41, bit-identical to
         // q4_1_matmul (parity test); TORC_MMLA_Q41=0 keeps it on the dot kernels
         static Q41: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_MMLA_Q41", "0"));
-        return (((ty == kernels::GGML_Q4_0 && !grouped(nv)) || ty == 8 || ty == 20 || ty == 3 && *Q41)
+        // Q5_0 and Q5_1: neon::Q50 / Q51, bit-identical to q5_0_matmul / dm_matmul (parity test); TORC_MMLA_Q5=0 keeps
+        // them on the dot kernels
+        static Q5: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_MMLA_Q5", "0"));
+        return (((ty == kernels::GGML_Q4_0 && !grouped(nv))
+            || ty == 8
+            || ty == 20
+            || ty == 3 && *Q41
+            || (ty == 6 || ty == 7) && *Q5)
             && nv >= (*MIN).max(2)
             && *ON)
             || nv >= 4 && q4x4(ty, nv);
@@ -637,7 +644,7 @@ unsafe fn dot_multi_rows(
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if !pk.is_empty() && (ty == kernels::GGML_Q4_0 || ty == 8 || ty == 20 || ty == 3) {
+    if !pk.is_empty() && (ty == kernels::GGML_Q4_0 || matches!(ty, 3 | 6 | 7 | 8 | 20)) {
         let r4 = rows / 4 * 4;
         let nb = x.len() / nv;
         unsafe {
@@ -647,6 +654,10 @@ unsafe fn dot_multi_rows(
                     kernels::neon::gemm_mmla_packed::<kernels::neon::Q80>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
                 } else if ty == 3 {
                     kernels::neon::gemm_mmla_packed::<kernels::neon::Q41>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
+                } else if ty == 6 {
+                    kernels::neon::gemm_mmla_packed::<kernels::neon::Q50>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
+                } else if ty == 7 {
+                    kernels::neon::gemm_mmla_packed::<kernels::neon::Q51>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
                 } else if ty == 20 {
                     kernels::neon::gemm_mmla_packed::<kernels::neon::IQ4NL>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
                 } else {

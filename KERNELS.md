@@ -29,7 +29,7 @@ every kernel it fits, then. Starting a kernel from first principles has cost us 
 | # | Trick | What it does | Where it lives now |
 |---|---|---|---|
 | 1 | Unpack once for many vectors | A row's block is unpacked once and used for every vector of a pass (up to 4, 8 or 16 by kernel). | Every `*_matmul` / `*_dotv` (ARM) and `*_pass` (x86) |
-| 2 | SMMLA tiles (ARM) | 2 rows x 2 vectors per instruction, 4 rows a pass, vectors packed once per call (`pack_k`, `pack_q6`, `mmla_pack`). | Q4_0, Q8_0, IQ4_NL (`gemm_mmla_packed`), Q4_K/Q5_K (`gemm_q45k`), Q6_K (`gemm_q6k`), Q3_K (`gemm_q3_lay`), every IQ type (`gemm_iqg`), IQ3_S's nibble copy (`gemm_iq3s_lay`), Q4_1 (`gemm_mmla_packed::<Q41>`, its min on accumulators of its own) |
+| 2 | SMMLA tiles (ARM) | 2 rows x 2 vectors per instruction, 4 rows a pass, vectors packed once per call (`pack_k`, `pack_q6`, `mmla_pack`). | Q4_0, Q8_0, IQ4_NL (`gemm_mmla_packed`), Q4_K/Q5_K (`gemm_q45k`), Q6_K (`gemm_q6k`), Q3_K (`gemm_q3_lay`), every IQ type (`gemm_iqg`), IQ3_S's nibble copy (`gemm_iq3s_lay`), Q4_1, Q5_0, Q5_1 (`gemm_mmla_packed::<Q41 / Q50 / Q51>`, a min on accumulators of its own) |
 | 3 | Rows in lanes, 8 at a time (x86) | 8 rows transposed so each int32 lane is a row; a packed panel per thread with VNNI. Signed weights go in as w + 128 and 128 x the activation sums come off, so no sign ever goes onto the activations. | Q4_0, Q8_0, IQ4_NL, MXFP4, Q4_1, Q5_0, Q5_1 (`x86_gemm`, a min on its own chain), Q6_K, Q4_K/Q5_K (`x86::*_gemm8`), Q3_K and every IQ type (`x86mm::iq_gemm8`, from 16 vectors) |
 | 4 | Laid out at load | Rows copied once at load into the order the kernel reads (4 rows interleaved), same bytes per weight, no unpacking left but a mask and a shift. | ARM: Q4_0 (`q4_0_repack4`, `TORC_Q4X4`), Q8_0 (`q8_0_lay4`), Q4_K/Q5_K, Q6_K, Q3_K (`lay.rs`, `TORC_KLAY`; non-expert matrices too, `TORC_KLAY_DENSE`); IQ3_S as nibbles (`iq3s_lay4`, `TORC_KLAY_IQ3S`: on by itself where the file with the copy still fits in 80% of the RAM, 1.22x the bytes: its odd levels 1-15 with a sign are 16 values, so lossless; one-vector kernel 4.2x, experts -25% on the IQ3 Qwen4, but the copy needs RAM the 32 GB boxes lack beside that model) |
 | 5 | Rows in lanes for decode | 1-3 vectors against 4 laid-out rows, one row per lane, so the scales and the final sums are vector work. | ARM: Q4_0 (`q4x4_matmul`), Q8_0 (`x4_matmul`), Q4_K/Q5_K/Q6_K/Q3_K (`*_lay_matmul`) |
@@ -56,7 +56,7 @@ apply. A gap is a candidate, not a promise: it has to be measured.
 | Q4_0 | yes | yes | yes | option, off | ARM yes |
 | Q8_0 | yes | yes | 1 row by design (see below) | no | ARM layout exists, decode does not use it |
 | Q4_1 | yes (`Q41`, default since 10 Dec) | yes | yes (#6) | no | no |
-| Q5_0, Q5_1 | **no** | yes | **no** (1 row) | no | no |
+| Q5_0, Q5_1 | yes (`Q50`, `Q51`) | yes | **no** (1 row) | no | no |
 | IQ4_NL | yes | yes | yes (#6) | no | no |
 | MXFP4 | **no** | yes | **no** (1 row) | no | no |
 | Q3_K | yes | yes | yes (#5) | no | ARM yes |
@@ -81,7 +81,8 @@ Ordered by what the models we serve spend their time on.
 3. **x86 prompt kernels (#3):** done 10 Dec for Q3_K, IQ4_XS, IQ3_S, the grid types (`iq_gemm8`, in-cache 1.1-1.6x at 16
    vectors, 1.2-2.5x at 64) and Q4_1/Q5_0/Q5_1 (`x86_gemm`, up to 1.85x / 3.3x / 2.9x). Below 16 vectors the IQ rows
    stay on `x86mm`: making 8 rows' groups and transposing them costs more than it saves there.
-4. **Q5_0, Q5_1 prompt kernels on ARM (#2)**, the way `Q41` does Q4_1 (Q5_1: the fifth bit from qh; Flash Next's Q4_K_XL has Q5_1).
+4. **Q5_0, Q5_1 prompt kernels on ARM (#2):** done 10 Dec, the way `Q41` does Q4_1 (`Q50` goes Q8_0's way as q - 16, `Q51`
+   keeps its min apart; Flash Next's Q4_K_XL has Q5_1).
 5. **x86 laid-out copies (#4, #5)** for the K-quants, if x86 decode measures short of its memory bandwidth.
 
 Not gaps, by design: ARM Q8_0 decode goes a row at a time because two rows a pass lose the hardware prefetcher on
