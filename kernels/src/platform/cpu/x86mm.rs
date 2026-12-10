@@ -1025,9 +1025,9 @@ unsafe fn dpacc<const VNNI: u8>(s: __m256i, u: __m256i, a: __m256i) -> __m256i {
 /// the 8 rows is made once, its signed weights w moved to w + 128 (unsigned, |w| <= 127) and transposed. Then, for
 /// each vector, vpdpbusd gives each row's sum of (w + 128) x a for each run of 16 in its lane, 128 x the run's
 /// activation sum (bsums) is taken off, and the run's scale multiplies it (vpmulld): exactly the integer iqg_pass,
-/// iq3s_pass, iq4xs_pass and q3k_pass form. The float steps are theirs, lane by lane: acc = fma(d_w x d8, sum, acc) block by
-/// block, then the type's final factor. So the bits are each_row's (parity test). AVX2's maddubs would saturate on
-/// w + 128, so this needs VNNI (vnni() > 0); rows must be a multiple of 8.
+/// iq3s_pass, iq4xs_pass and q3k_pass form. The float steps are theirs, lane by lane: acc = fma(d_w x d8, sum, acc)
+/// block by block, then the type's final factor. So the bits are each_row's (parity test). AVX2's maddubs would
+/// saturate on w + 128, so this needs VNNI (vnni() > 0); rows must be a multiple of 8.
 ///
 /// # Safety
 /// AVX2, FMA, F16C and VNNI in either form; w holds rows * row_bytes (row_bytes >= nb x the block size) and x holds

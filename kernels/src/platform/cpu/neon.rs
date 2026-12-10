@@ -2771,8 +2771,8 @@ unsafe fn iqg_dotv<const NV: usize, const T: u32>(
 }
 
 /// Group g (32 weights) of a block of a grid IQ type T (or IQ3_S, 21) as two registers of signed weights (weights
-/// 32g..32g+15 and 32g+16..32g+31, formed as iqg_dotv / iq3s_dotv form them; IQ1_M's are eight times the weight) and the
-/// scale of each of the two runs of 16.
+/// 32g..32g+15 and 32g+16..32g+31, formed as iqg_dotv / iq3s_dotv form them; IQ1_M's are eight times the weight) and
+/// the scale of each of the two runs of 16.
 #[inline(always)]
 unsafe fn iqg_group_regs<const T: u32>(bs: &[u8], g: usize) -> ([int8x16_t; 2], [i32; 2]) {
     unsafe {
@@ -3277,6 +3277,72 @@ unsafe fn mxfp4_dotv<const NV: usize>(w: *const u8, x: *const Groups32, nb: usiz
         }
         for v in 0..NV {
             *y.add(v * y_stride) = hsum4x2(acc[v][0], acc[v][1]);
+        }
+    }
+}
+
+/// Rows of MXFP4 against ONE vector (single-token decode: gpt-oss's experts), R rows a pass (2 or 4) sharing each
+/// sub-block's activations. Each row's float steps are mxfp4_dotv::<1>'s, so the bits are mxfp4_matmul's. The outputs
+/// go to y[r] for r < rows, and the rows left over from the last pass run alone.
+///
+/// # Safety
+/// FEAT_DotProd. (w holds rows * row_bytes, row_bytes >= x.len() * 8 * 17 and y >= rows: all asserted.)
+#[target_feature(enable = "dotprod")]
+pub unsafe fn mxfp4_dot_rows(w: &[u8], row_bytes: usize, rows: usize, x: &[Groups32], y: &mut [f32], r: usize) {
+    assert!(row_bytes >= x.len() * 8 * crate::MXFP4_BLOCK && w.len() >= rows * row_bytes && y.len() >= rows);
+    assert!(r == 1 || r == 2 || r == 4);
+    let rr = rows / r * r;
+    unsafe {
+        for r0 in (0..rr).step_by(r) {
+            let (wp, yp) = (w.as_ptr().add(r0 * row_bytes), y.as_mut_ptr().add(r0));
+            match r {
+                1 => mxfp4_dotr::<1>(wp, row_bytes, x, yp),
+                2 => mxfp4_dotr::<2>(wp, row_bytes, x, yp),
+                _ => mxfp4_dotr::<4>(wp, row_bytes, x, yp),
+            }
+        }
+        for i in rr..rows {
+            mxfp4_dotr::<1>(w.as_ptr().add(i * row_bytes), row_bytes, x, y.as_mut_ptr().add(i));
+        }
+    }
+}
+
+/// mxfp4_dot_rows' pass: R rows (at w, w + row_bytes, ..) into y[0..R].
+#[inline]
+#[target_feature(enable = "dotprod")]
+unsafe fn mxfp4_dotr<const R: usize>(w: *const u8, row_bytes: usize, x: &[Groups32], y: *mut f32) {
+    const B: usize = crate::MXFP4_BLOCK;
+    unsafe {
+        let m15 = vdupq_n_u8(15);
+        let lv = vld1q_s8(crate::MXFP4_LEVELS.as_ptr());
+        let mut acc = [[vdupq_n_f32(0.0); 2]; R];
+        for (b, xb) in x.iter().enumerate() {
+            let wb = |i: usize| w.add(i * row_bytes + b * 8 * B);
+            let mut dw = [[vdupq_n_f32(0.0); 2]; R];
+            for (i, d) in dw.iter_mut().enumerate() {
+                let sc: [f32; 8] = core::array::from_fn(|k| crate::e8m0_half(*wb(i).add(k * B)));
+                *d = [vld1q_f32(sc.as_ptr()), vld1q_f32(sc.as_ptr().add(4))];
+            }
+            for hf in 0..2 {
+                let mut s = [[vdupq_n_s32(0); 4]; R];
+                for j in 0..4 {
+                    let p = xb.qs.as_ptr().add(32 * (4 * hf + j));
+                    let (a0, a1) = (vld1q_s8(p), vld1q_s8(p.add(16)));
+                    for i in 0..R {
+                        let b8 = vld1q_u8(wb(i).add((4 * hf + j) * B + 1));
+                        let t = sdot(vdupq_n_s32(0), vqtbl1q_s8(lv, vandq_u8(b8, m15)), a0);
+                        s[i][j] = sdot(t, vqtbl1q_s8(lv, vshrq_n_u8::<4>(b8)), a1);
+                    }
+                }
+                let dx = vld1q_f32(xb.d.as_ptr().add(4 * hf));
+                for i in 0..R {
+                    let sum = vpaddq_s32(vpaddq_s32(s[i][0], s[i][1]), vpaddq_s32(s[i][2], s[i][3]));
+                    acc[i][hf] = vfmaq_f32(acc[i][hf], vmulq_f32(dw[i][hf], dx), vcvtq_f32_s32(sum));
+                }
+            }
+        }
+        for i in 0..R {
+            *y.add(i) = hsum4x2(acc[i][0], acc[i][1]);
         }
     }
 }

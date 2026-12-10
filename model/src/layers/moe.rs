@@ -117,6 +117,15 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             // SAFETY: FEAT_DotProd was checked above; the kernel asserts the slice sizes
             return unsafe { kernels::neon::iq4nl_dot_rows(w, rb, y.len(), x.g, y, *R) };
         }
+        // MXFP4 (gpt-oss's experts): 2 rows a pass sharing the activations, the same bits as mxfp4_matmul (parity
+        // test). TORC_MXFP4_ROWS=4 (or 1) for that many rows a pass, 0 for mxfp4_matmul a row at a time.
+        static MX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            crate::switches::num::<usize>("TORC_MXFP4_ROWS").filter(|r| [0, 1, 2, 4].contains(r)).unwrap_or(2)
+        });
+        if ty == 39 && *IQ && *MX > 0 {
+            // SAFETY: FEAT_DotProd was checked above; the kernel asserts the slice sizes
+            return unsafe { kernels::neon::mxfp4_dot_rows(w, rb, y.len(), x.g, y, *MX) };
+        }
         // Q8_0: bit-identical to the reference (parity test), as are Q6_K and Q4_1 below
         static Q8: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::arch::is_aarch64_feature_detected!("dotprod"));
@@ -204,8 +213,9 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             // SAFETY: AVX2, FMA and F16C are the build's target (x86-64-v3); the kernel asserts the sizes
             return unsafe { kernels::x86dot::q4_0_rows(w, rb, y.len(), x.g, y) };
         }
-        // Q8_0 (and Q5_0, whose weights go Q8_0's way), Q4_1, Q5_1, Q6_K, IQ4_NL, MXFP4, Q3_K, Q4_K, Q5_K, IQ3_S, IQ4_XS
-        // and the grid types IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S: kernels::x86mm over one vector, bit-identical (parity test)
+        // Q8_0 (and Q5_0, whose weights go Q8_0's way), Q4_1, Q5_1, Q6_K, IQ4_NL, MXFP4, Q3_K, Q4_K, Q5_K, IQ3_S,
+        // IQ4_XS and the grid types IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S: kernels::x86mm over one vector, bit-identical
+        // (parity test)
         if kernels::x86mm::covers(ty) {
             // SAFETY: as above; y holds y.len() rows (one vector)
             return unsafe { kernels::x86mm::matmul(ty, w, rb, y.len(), x, 1, y.as_mut_ptr(), y.len()) };
@@ -611,8 +621,8 @@ unsafe fn dot_multi_rows(
         }
         return;
     }
-    // a grid IQ type, IQ3_S or IQ4_XS with the vectors packed (use_iqgmm): gemm_iqg, with iqg_matmul's / iq3s_matmul's /
-    // iq4xs_matmul's bits
+    // a grid IQ type, IQ3_S or IQ4_XS with the vectors packed (use_iqgmm): gemm_iqg, with iqg_matmul's /
+    // iq3s_matmul's / iq4xs_matmul's bits
     #[cfg(target_arch = "aarch64")]
     if !pk6.is_empty() && (kernels::iqg_covers(ty) || ty == 21 || ty == 23) {
         let (r4, nb) = (rows / 4 * 4, x.len() / nv);

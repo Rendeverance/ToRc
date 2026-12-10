@@ -453,7 +453,7 @@ fn neon_single_vector_kernels_match() {
     for nb in [2usize, 8] {
         let xq = quantized(&mut rng, 1, nb);
         for rows in [1usize, 4, 7, 64, 641] {
-            for ty in [2u32, 3, 8, 14, 20] {
+            for ty in [2u32, 3, 8, 14, 20, 39] {
                 let (w, rb) = weights(&mut rng, ty, rows, nb);
                 let want = bits(&matmul(ty, &w, rb, rows, xq.view(), 1));
                 let mut got: Vec<(String, Vec<f32>)> = Vec::new();
@@ -477,6 +477,13 @@ fn neon_single_vector_kernels_match() {
                         3 => run("q4_1_dot_rows".into(), &|y| neon::q4_1_dot_rows(&w, rb, rows, &xq.g, y)),
                         8 => run("q8_0_dot_rows".into(), &|y| neon::q8_0_dot_rows(&w, rb, rows, &xq.g, y)),
                         14 => run("q6k_dot_rows".into(), &|y| neon::q6k_dot_rows(&w, rb, rows, &xq.k, y)),
+                        39 => {
+                            for r in [1usize, 2, 4] {
+                                run(format!("mxfp4_dot_rows r {r}"), &|y| {
+                                    neon::mxfp4_dot_rows(&w, rb, rows, &xq.g, y, r)
+                                });
+                            }
+                        }
                         _ => {
                             for r in [1usize, 2, 4] {
                                 run(format!("iq4nl_dot_rows r {r}"), &|y| {
@@ -759,7 +766,8 @@ fn gemm_mmla_q5_matches() {
                 let mut pk = vec![neon::Packed::default(); neon::pack_len(nv, nb)];
                 neon::mmla_pack(&xq.g, nv, &mut pk);
                 let (mut want, mut y) = (vec![0f32; nv * rows], vec![0f32; nv * rows]);
-                // SAFETY: I8MM checked (DotProd with it); rows a multiple of 4; pk packs xq; both outputs hold nv x rows
+                // SAFETY: I8MM checked (DotProd with it); rows a multiple of 4; pk packs xq; both outputs hold
+                // nv x rows
                 unsafe {
                     if ty == 6 {
                         neon::q5_0_matmul(&w, rb, rows, &xq.g, nv, want.as_mut_ptr(), rows);
@@ -779,7 +787,8 @@ fn gemm_mmla_q5_matches() {
 }
 
 /// An ignored benchmark: Q4_1, Q5_0 and Q5_1 rows (512 x 2048) one thread, GMAC/s: their dot kernels and
-/// gemm_mmla_packed::<Q41 / Q50 / Q51> (packing included). cargo test --release -p torc-kernels --test parity bench_q41 -- --ignored --nocapture
+/// gemm_mmla_packed::<Q41 / Q50 / Q51> (packing included).
+/// cargo test --release -p torc-kernels --test parity bench_q41 -- --ignored --nocapture
 #[cfg(target_arch = "aarch64")]
 #[test]
 #[ignore]
@@ -834,7 +843,8 @@ fn bench_q41() {
 }
 
 /// An ignored benchmark, x86 with VNNI: Q4_1, Q5_0 and Q5_1 rows (512 x 2048) one thread, GMAC/s: x86mm::matmul and
-/// the packed GEMM (x86_gemm). cargo test --release -p torc-kernels --test parity bench_q45_x86 -- --ignored --nocapture
+/// the packed GEMM (x86_gemm).
+/// cargo test --release -p torc-kernels --test parity bench_q45_x86 -- --ignored --nocapture
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
 #[test]
 #[ignore]
@@ -1944,9 +1954,9 @@ fn ggml_decodes_the_same_blocks() {
     }
 }
 
-/// An ignored benchmark: the IQ grid vector kernels against the scalar ones they replace (IQ3_S's existing vector kernel
-/// alongside for scale), 512 rows x 2048 wide, one thread, GMAC/s. cargo test --release -p torc-kernels --test parity
-/// bench_iq_grid -- --ignored --nocapture
+/// An ignored benchmark: the IQ grid vector kernels against the scalar ones they replace (IQ3_S's existing vector
+/// kernel alongside for scale), 512 rows x 2048 wide, one thread, GMAC/s.
+/// cargo test --release -p torc-kernels --test parity bench_iq_grid -- --ignored --nocapture
 #[cfg(any(
     target_arch = "aarch64",
     all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c")

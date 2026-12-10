@@ -54,6 +54,7 @@ The switches are read once, when the program starts, so changing one means start
 |---|---|---|
 | `TORC_DOT`, `TORC_DOTN` | development | dot-product kernel variant for router and dense rows |
 | `TORC_IQ4_ROWS` | development | IQ4_NL rows a pass for one vector on ARM (1, 2 the default, or 4; the same bits) |
+| `TORC_MXFP4_ROWS` | development | MXFP4 rows a pass for one vector on ARM (1, 2 the default, or 4; `0`: a row at a time through `mxfp4_matmul`; the same bits) |
 | `TORC_KMM`, `TORC_KMM_MIN`, `TORC_KMM8_MIN`, `TORC_KMM_PANEL`, `TORC_KMM_X86_MIN` | development | K-quant matrix kernels and their thresholds |
 | `TORC_MMLA`, `TORC_MMLA_MIN`, `TORC_MMLA8_MIN`, `TORC_MMLA_PANEL`, `TORC_VPANEL` | development | ARM i8mm (SMMLA) kernels and their thresholds |
 | `TORC_MMLA_Q41` | development | `0`: Q4_1 products over many vectors stay on the dot kernels instead of SMMLA on ARM (the same bits either way; SMMLA is the default) |
