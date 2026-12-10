@@ -19,7 +19,10 @@ every kernel it fits, then. Starting a kernel from first principles has cost us 
   A and B binaries alternated at least three times. A laptop on battery or with other loads is noisy; the Snapdragon
   boxes repeat to within 1%.
 - **Then the real model.** A kernel win only counts once `torc-run` with `TORC_PROF=1` shows it in the layer it feeds,
-  with logits byte-identical to the old path (`dump=` and `torc-kl`), and the box regression passes.
+  with logits byte-identical to the old path (`dump=` and `torc-kl`), and the box regression passes. The benches
+  reuse one matrix that stays in cache; a model streams each expert from RAM, between waits and the activation, so a
+  bench gain arrives diluted (10 Dec: +40% on the IQ2_XXS kernel, -6% on the experts' time). The model is the
+  scoreboard. Use `klayall` with `torc-run` so every layer is laid out before the timed tokens, as `torc-server` does.
 
 ## The tricks
 
@@ -28,7 +31,7 @@ every kernel it fits, then. Starting a kernel from first principles has cost us 
 | 1 | Unpack once for many vectors | A row's block is unpacked once and used for every vector of a pass (up to 4, 8 or 16 by kernel). | Every `*_matmul` / `*_dotv` (ARM) and `*_pass` (x86) |
 | 2 | SMMLA tiles (ARM) | 2 rows x 2 vectors per instruction, 4 rows a pass, vectors packed once per call (`pack_k`, `pack_q6`, `mmla_pack`). | Q4_0, Q8_0, IQ4_NL (`gemm_mmla_packed`), Q4_K/Q5_K (`gemm_q45k`), Q6_K (`gemm_q6k`), Q3_K (`gemm_q3_lay`), every IQ type (`gemm_iqg`) |
 | 3 | Rows in lanes, 8 at a time (x86) | 8 rows transposed so each int32 lane is a row; a packed panel per thread with VNNI. | Q4_0, Q8_0, IQ4_NL, MXFP4 (`x86_gemm`), Q6_K, Q4_K/Q5_K (`x86::*_gemm8`) |
-| 4 | Laid out at load | Rows copied once at load into the order the kernel reads (4 rows interleaved), same bytes per weight, no unpacking left but a mask and a shift. | ARM: Q4_0 (`q4_0_repack4`, `TORC_Q4X4`), Q8_0 (`q8_0_lay4`), Q4_K/Q5_K, Q6_K, Q3_K (`lay.rs`, `TORC_KLAY`; non-expert matrices too, `TORC_KLAY_DENSE`) |
+| 4 | Laid out at load | Rows copied once at load into the order the kernel reads (4 rows interleaved), same bytes per weight, no unpacking left but a mask and a shift. | ARM: Q4_0 (`q4_0_repack4`, `TORC_Q4X4`), Q8_0 (`q8_0_lay4`), Q4_K/Q5_K, Q6_K, Q3_K (`lay.rs`, `TORC_KLAY`; non-expert matrices too, `TORC_KLAY_DENSE`); IQ3_S as nibbles (`iq3s_lay4`, `TORC_KLAY_IQ3S=1`, 1.22x the bytes: its odd levels 1-15 with a sign are 16 values, so lossless; one-vector kernel 4.2x, experts -25% on the IQ3 Qwen4, but the copy needs RAM the 32 GB boxes lack beside that model) |
 | 5 | Rows in lanes for decode | 1-3 vectors against 4 laid-out rows, one row per lane, so the scales and the final sums are vector work. | ARM: Q4_0 (`q4x4_matmul`), Q8_0 (`x4_matmul`), Q4_K/Q5_K/Q6_K/Q3_K (`*_lay_matmul`) |
 | 6 | R rows a pass for decode | 2 or 4 rows side by side against one vector, so their loads and sums overlap. Helps where a row is waiting on memory or a long chain; does nothing where the core is busy every cycle. | ARM: Q4_0, Q4_1, IQ4_NL (`*_dot_rows`); `q8_0_dot_rows` exists but is not dispatched; x86: Q4_0 (`x86dot::rows_pass`). Tried on the ARM grid types: 2 rows -3% to +8% by type, 4 rows slower (their decode is bound by its instruction count) |
 | 7 | Software prefetch for decode | Ask for the block a few blocks ahead, every 64-byte line. | x86: every `x86mm` pass (`ask_ahead`), `x86dot`, `x86::prefetch_block`; ARM: an option of `q4_0_dot_rows_var` only, off in the engine |
@@ -70,9 +73,10 @@ x86 has no laid-out copies (#4) or rows-in-lanes decode (#5) for any type.
 Ordered by what the models we serve spend their time on.
 
 1. **ARM decode for the IQ types:** writing on the IQ3_XXS Qwen4 spends twice as long in its experts as the Q4_K_M
-   does. Done: the sign table (#9) and one multiply per scale (#10). Tried without gain: rows a pass (#6). Each group
-   looks to be bound by its instruction count, most of it the grid and sign lookups (an estimate from the source: read
-   the compiled loop to confirm), so the next step is fewer instructions a group, then a prefetch (#7).
+   does (its experts are IQ2_XXS gate/up and IQ3_S down). Done: the sign table (#9), one multiply per scale (#10),
+   words in one load (#14), IQ3_S laid out as nibbles (#4, opt-in for RAM). Tried without gain: rows a pass (#6).
+   Next: a prefetch (#7) measured on the model; SMMLA over the laid-out IQ3_S so prompts stop reading the originals;
+   turning the layout on by itself when free memory covers it.
 2. **ARM SMMLA for MXFP4 (#2):** gpt-oss reads its prompt through 4-vector SDOT passes today.
 3. **x86 prompt kernels for Q3_K, IQ4_XS, IQ3_S and the grid types (#3):** they top out where each 8-vector pass
    rebuilds the groups.
