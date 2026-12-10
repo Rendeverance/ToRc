@@ -184,9 +184,8 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             // IQ3_S SAFETY: as above
             return unsafe { kernels::neon::iq3s_matmul(w, rb, y.len(), x.k, 1, y.as_mut_ptr(), y.len()) };
         }
-        // IQ1_M's portable kernel is the faster one for a single vector on ARM (bench_iq_grid), so it keeps it
-        if kernels::iqg_on(ty) && ty != 29 && *KQ {
-            // IQ2_XXS / IQ2_XS / IQ3_XXS / IQ2_S, bit-identical to the portable kernels (parity test)
+        if kernels::iqg_on(ty) && *KQ {
+            // IQ2_XXS / IQ2_XS / IQ3_XXS / IQ2_S / IQ1_M, bit-identical to the portable kernels (parity test)
             // SAFETY: as above
             return unsafe { kernels::neon::iqg_matmul(ty, w, rb, y.len(), x.k, 1, y.as_mut_ptr(), y.len()) };
         }
@@ -758,9 +757,7 @@ unsafe fn dot_multi_rows(
         if matches!(ty, 11..=14) && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) } {
             return;
         }
-        // IQ1_M takes the vector pass from 8 vectors up; below that its portable kernel is faster here (bench_iq_grid)
-        let iqg = kernels::iqg_on(ty) && (ty != 29 || nv >= 8);
-        if *MODE == 1 && (matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 21 | 23) || iqg) {
+        if *MODE == 1 && (matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 21 | 23) || kernels::iqg_on(ty)) {
             // SAFETY: FEAT_DotProd was checked; the kernels assert the sizes; y is as this function's contract says
             unsafe {
                 match ty {
