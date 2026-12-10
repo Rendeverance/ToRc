@@ -92,9 +92,10 @@ because the hardware's does better (#7). Read the comment at the dispatch before
 
 ## Adding a kernel
 
-0. **Know what the model runs.** `torc info model.torc` lists each expert matrix's type. A file named for one quant
-   can keep its experts in others (the GSQ-RCO "IQ3_XXS" Qwen4 has IQ2_XXS gate/up and IQ3_S down experts, no
-   IQ3_XXS ones), so speed up the kernels its time goes to.
+0. **Know what the model runs.** `torc info model.torc` lists the expert matrices' types, but of layer 0 only; the
+   load's `klay:` line counts the IQ3 types over every layer. A file named for one quant can keep its experts in
+   others (the GSQ-RCO "IQ3_XXS" Qwen4 is mostly IQ2_XXS gate/up and IQ3_S down, with about 1 GB of IQ3_XXS in later
+   layers), so speed up the kernels its time goes to.
 1. **Find the nearest kernel** in the tables above: same block shape, same kind of levels (nibbles, grid, K-quant
    scales). Copy its structure, not just its maths.
 2. **List the tricks it should get** from the table, for both CPUs. Write them in the commit or the PR.
