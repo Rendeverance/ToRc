@@ -117,15 +117,6 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             // SAFETY: FEAT_DotProd was checked above; the kernel asserts the slice sizes
             return unsafe { kernels::neon::iq4nl_dot_rows(w, rb, y.len(), x.g, y, *R) };
         }
-        // MXFP4 (gpt-oss's experts): 2 rows a pass sharing the activations, the same bits as mxfp4_matmul (parity
-        // test). TORC_MXFP4_ROWS=4 (or 1) for that many rows a pass, 0 for mxfp4_matmul a row at a time.
-        static MX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-            crate::switches::num::<usize>("TORC_MXFP4_ROWS").filter(|r| [0, 1, 2, 4].contains(r)).unwrap_or(2)
-        });
-        if ty == 39 && *IQ && *MX > 0 {
-            // SAFETY: FEAT_DotProd was checked above; the kernel asserts the slice sizes
-            return unsafe { kernels::neon::mxfp4_dot_rows(w, rb, y.len(), x.g, y, *MX) };
-        }
         // Q8_0: bit-identical to the reference (parity test), as are Q6_K and Q4_1 below
         static Q8: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::arch::is_aarch64_feature_detected!("dotprod"));

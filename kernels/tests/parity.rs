@@ -453,7 +453,7 @@ fn neon_single_vector_kernels_match() {
     for nb in [2usize, 8] {
         let xq = quantized(&mut rng, 1, nb);
         for rows in [1usize, 4, 7, 64, 641] {
-            for ty in [2u32, 3, 8, 14, 20, 39] {
+            for ty in [2u32, 3, 8, 14, 20] {
                 let (w, rb) = weights(&mut rng, ty, rows, nb);
                 let want = bits(&matmul(ty, &w, rb, rows, xq.view(), 1));
                 let mut got: Vec<(String, Vec<f32>)> = Vec::new();
@@ -477,13 +477,6 @@ fn neon_single_vector_kernels_match() {
                         3 => run("q4_1_dot_rows".into(), &|y| neon::q4_1_dot_rows(&w, rb, rows, &xq.g, y)),
                         8 => run("q8_0_dot_rows".into(), &|y| neon::q8_0_dot_rows(&w, rb, rows, &xq.g, y)),
                         14 => run("q6k_dot_rows".into(), &|y| neon::q6k_dot_rows(&w, rb, rows, &xq.k, y)),
-                        39 => {
-                            for r in [1usize, 2, 4] {
-                                run(format!("mxfp4_dot_rows r {r}"), &|y| {
-                                    neon::mxfp4_dot_rows(&w, rb, rows, &xq.g, y, r)
-                                });
-                            }
-                        }
                         _ => {
                             for r in [1usize, 2, 4] {
                                 run(format!("iq4nl_dot_rows r {r}"), &|y| {

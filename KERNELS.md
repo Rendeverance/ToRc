@@ -58,7 +58,7 @@ apply. A gap is a candidate, not a promise: it has to be measured.
 | Q4_1 | yes (`Q41`, default since 10 Dec) | yes | yes (#6) | no | no |
 | Q5_0, Q5_1 | yes (`Q50`, `Q51`) | yes | **no** (1 row) | no | no |
 | IQ4_NL | yes | yes | yes (#6) | no | no |
-| MXFP4 | yes (`MXFP4`, its E8M0 scale) | yes | **no** (1 row) | no | no |
+| MXFP4 | yes (`MXFP4`, its E8M0 scale) | yes | 1 row (2 and 4 rows a pass tried 10 Dec: same speed on gpt-oss, dropped) | no | no |
 | Q3_K | yes | yes | yes (#5) | no | ARM yes |
 | Q4_K, Q5_K | yes | yes | yes (#5) | no | ARM yes |
 | Q6_K | yes | yes | yes (#5 laid out; else `q6k_dot_rows`) | no | ARM yes |
