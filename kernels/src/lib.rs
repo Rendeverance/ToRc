@@ -35,6 +35,7 @@ pub use platform::cpu::{neon, neon_mm};
 pub use platform::cpu::{x86, x86_gemm};
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
 pub use platform::cpu::{x86dot, x86mm};
+pub use quant::bf16::*;
 pub use quant::f16::*;
 pub use quant::iq1_m::*;
 pub use quant::iq2_s::*;

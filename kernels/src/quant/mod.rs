@@ -1,6 +1,7 @@
 //! quant - the block formats (ggml's, MIT) and the code that reads them independently of any platform: the scalar
 //! reference dequantisation, the Q8_K activations and IQ3_S's grid.
 
+pub mod bf16;
 pub mod dequant;
 pub mod dots;
 pub mod f16;
