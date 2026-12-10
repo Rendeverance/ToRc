@@ -280,9 +280,10 @@ pub type Pk6 = kernels::neon::PackedQ6;
 #[cfg(not(target_arch = "aarch64"))]
 pub type Pk6 = u8;
 
-/// Whether products of a grid IQ type (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S, IQ1_M) over nv vectors go by SMMLA
-/// (kernels::neon::gemm_iqg, the vectors packed as for Q6_K): ARM with FEAT_I8MM and the grid kernels on (TORC_IQG),
-/// from TORC_IQG_MIN vectors (default 8; below that the dot kernels are faster).
+/// Whether products of a grid IQ type (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S, IQ1_M) or IQ3_S over nv vectors go by SMMLA
+/// (kernels::neon::gemm_iqg, the vectors packed as for Q6_K): ARM with FEAT_I8MM and the grid kernels on (TORC_IQG,
+/// which IQ3_S's matrix kernel follows too), from TORC_IQG_MIN vectors (default 8; below that the dot kernels are
+/// faster).
 #[allow(unused_variables)]
 fn use_iqgmm(ty: u32, nv: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
@@ -293,7 +294,8 @@ fn use_iqgmm(ty: u32, nv: usize) -> bool {
             }
             crate::switches::num("TORC_IQG_MIN").unwrap_or(8).max(2)
         });
-        return kernels::iqg_on(ty) && nv >= *MIN;
+        // iqg_on(18): the TORC_IQG switch itself, for IQ3_S
+        return (kernels::iqg_on(ty) || ty == 21 && kernels::iqg_on(18)) && nv >= *MIN;
     }
     #[allow(unreachable_code)]
     false
@@ -586,9 +588,9 @@ unsafe fn dot_multi_rows(
         }
         return;
     }
-    // a grid IQ type with the vectors packed (use_iqgmm): gemm_iqg, with iqg_matmul's bits
+    // a grid IQ type or IQ3_S with the vectors packed (use_iqgmm): gemm_iqg, with iqg_matmul's / iq3s_matmul's bits
     #[cfg(target_arch = "aarch64")]
-    if !pk6.is_empty() && kernels::iqg_covers(ty) {
+    if !pk6.is_empty() && (kernels::iqg_covers(ty) || ty == 21) {
         let (r4, nb) = (rows / 4 * 4, x.len() / nv);
         unsafe {
             if r4 > 0 {

@@ -297,7 +297,7 @@ fn iq_grid_vector_matches_portable() {
 }
 
 /// ARM with I8MM: the SMMLA grid IQ rows (gemm_iqg, vectors packed by pack_q6) give the portable kernels' bits, every
-/// type, odd vector counts included.
+/// type, odd vector counts included; for IQ3_S (21), iq3s_matmul's bits (itself checked against the reference).
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn gemm_iqg_matches_portable() {
@@ -306,13 +306,18 @@ fn gemm_iqg_matches_portable() {
     }
     use kernels::neon;
     let mut rng = Rng(0x9e11_4c2b_07d3_51a8);
-    for ty in [16u32, 17, 18, 22, 29] {
+    for ty in [16u32, 17, 18, 22, 29, 21] {
         for (nb, rows) in [(1usize, 4usize), (3, 64), (8, 36)] {
             let (w, rb) = weights(&mut rng, ty, rows, nb);
             for nv in [1usize, 2, 3, 4, 5, 8, 9, 16, 17, 40] {
                 let xq = quantized(&mut rng, nv, nb);
                 let mut slow = vec![0f32; nv * rows];
-                portable(ty, &w, rb, rows, xq.view(), nv, &mut slow);
+                if ty == 21 {
+                    // SAFETY: DotProd (native); the kernel asserts the sizes; slow holds nv x rows
+                    unsafe { neon::iq3s_matmul(&w, rb, rows, &xq.k, nv, slow.as_mut_ptr(), rows) };
+                } else {
+                    portable(ty, &w, rb, rows, xq.view(), nv, &mut slow);
+                }
                 let mut pk = vec![neon::PackedQ6::default(); neon::pack_q6_len(nv, nb)];
                 neon::pack_q6(&xq.k, nv, &mut pk);
                 let mut y = vec![0f32; nv * rows];
@@ -1691,7 +1696,7 @@ fn bench_iq_grid() {
             }
             // ARM with I8MM: the SMMLA rows (gemm_iqg) over the same vectors, packing included
             #[cfg(target_arch = "aarch64")]
-            if ty != 21 && nv >= 2 && std::arch::is_aarch64_feature_detected!("i8mm") {
+            if nv >= 2 && std::arch::is_aarch64_feature_detected!("i8mm") {
                 use kernels::neon;
                 let mut y = vec![0f32; nv * rows];
                 let mut pk = vec![neon::PackedQ6::default(); neon::pack_q6_len(nv, nb)];
