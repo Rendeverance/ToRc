@@ -282,7 +282,7 @@ pub type Pk6 = u8;
 
 /// Whether products of a grid IQ type (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S, IQ1_M) or IQ3_S over nv vectors go by SMMLA
 /// (kernels::neon::gemm_iqg, the vectors packed as for Q6_K): ARM with FEAT_I8MM and the grid kernels on (TORC_IQG,
-/// which IQ3_S's matrix kernel follows too), from TORC_IQG_MIN vectors (default 8; below that the dot kernels are
+/// which IQ3_S's matrix kernel follows too), from TORC_IQG_MIN vectors (default 4; below that the dot kernels are
 /// faster).
 #[allow(unused_variables)]
 fn use_iqgmm(ty: u32, nv: usize) -> bool {
