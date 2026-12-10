@@ -226,4 +226,36 @@ mod tests {
             }
         }
     }
+
+    /// Ignored: the unpacking alone, ns per block, each type. cargo test --release -p torc-kernels --lib bench_unpack
+    /// -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_unpack() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for t in [16u32, 17, 18, 22, 29] {
+            let blocks: Vec<Vec<u8>> = (0..64).map(|_| iqg_test_block(t, &mut next)).collect();
+            let (mut lv, mut sb, mut sc) = ([0u8; 256], [0u8; 32], [0i16; 16]);
+            let n = 200_000;
+            let t0 = std::time::Instant::now();
+            for i in 0..n {
+                let b = &blocks[i % 64];
+                match t {
+                    16 => iqg_unpack::<16>(b, &mut lv, &mut sb, &mut sc),
+                    17 => iqg_unpack::<17>(b, &mut lv, &mut sb, &mut sc),
+                    18 => iqg_unpack::<18>(b, &mut lv, &mut sb, &mut sc),
+                    22 => iqg_unpack::<22>(b, &mut lv, &mut sb, &mut sc),
+                    _ => iqg_unpack::<29>(b, &mut lv, &mut sb, &mut sc),
+                }
+                std::hint::black_box((&lv, &sb, &sc));
+            }
+            println!("type {t}: unpack {:.1} ns a block", t0.elapsed().as_secs_f64() * 1e9 / n as f64);
+        }
+    }
 }
