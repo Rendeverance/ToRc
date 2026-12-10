@@ -29,7 +29,29 @@ pub fn bf16_dot_q8k(w: &[u8], x: &[BlockQ8K]) -> f32 {
     acc
 }
 
-/// Rows of BF16 weights against nv vectors (x is nv x nb blocks); vector v's outputs go to y[v * y_stride + r].
+/// bf16_dot_q8k with the row and the activations already widened to f32 (wf and xf, nb x 256 each; d the blocks'
+/// scales): the same products and sums in the same order, so the same bits.
+#[inline]
+fn f32_dot(wf: &[f32], xf: &[f32], d: &[f32]) -> f32 {
+    let mut acc = 0f32;
+    for ((wb, xb), &db) in wf.chunks_exact(256).zip(xf.chunks_exact(256)).zip(d) {
+        let mut l = [0f32; 8];
+        for (wc, qc) in wb.chunks_exact(8).zip(xb.chunks_exact(8)) {
+            for ((lk, &wv), &q) in l.iter_mut().zip(wc).zip(qc) {
+                *lk += wv * q;
+            }
+        }
+        let s = ((l[0] + l[4]) + (l[1] + l[5])) + ((l[2] + l[6]) + (l[3] + l[7]));
+        acc += db * s;
+    }
+    acc
+}
+
+/// How many vectors' activations are widened at a time (a few hundred KB, so they stay in cache across the rows).
+const VB: usize = 8;
+
+/// Rows of BF16 weights against nv vectors (x is nv x nb blocks); vector v's outputs go to y[v * y_stride + r]. The
+/// rows are widened to f32 once, and the vectors VB at a time, then dotted, giving bf16_dot_q8k's bits.
 pub fn bf16_matmul_q8k(
     w: &[u8],
     row_bytes: usize,
@@ -40,12 +62,41 @@ pub fn bf16_matmul_q8k(
     y_stride: usize,
 ) {
     let nb = x.len() / nv.max(1);
+    let cols = nb * 256;
     assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * BF16_BLOCK && w.len() >= rows * row_bytes);
     assert!(y.len() > (nv - 1) * y_stride + rows - 1);
-    for r in 0..rows {
+    // one vector (a reply's token): straight through each row, with nothing widened ahead (a buffer of every row
+    // costs more memory traffic than it saves)
+    if nv == 1 {
+        for (r, yr) in y.iter_mut().take(rows).enumerate() {
+            *yr = bf16_dot_q8k(&w[r * row_bytes..r * row_bytes + nb * BF16_BLOCK], x);
+        }
+        return;
+    }
+    let mut wf = vec![0f32; rows * cols];
+    for (r, row) in wf.chunks_exact_mut(cols).enumerate() {
         let wr = &w[r * row_bytes..r * row_bytes + nb * BF16_BLOCK];
-        for v in 0..nv {
-            y[v * y_stride + r] = bf16_dot_q8k(wr, &x[v * nb..(v + 1) * nb]);
+        for (f, c) in row.iter_mut().zip(wr.chunks_exact(2)) {
+            *f = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
+        }
+    }
+    let mut xf = vec![0f32; VB.min(nv) * cols];
+    let mut d = vec![0f32; VB.min(nv) * nb];
+    for v0 in (0..nv).step_by(VB) {
+        let n = VB.min(nv - v0);
+        for j in 0..n {
+            for b in 0..nb {
+                let xb = &x[(v0 + j) * nb + b];
+                d[j * nb + b] = xb.d;
+                for (f, &q) in xf[j * cols + b * 256..j * cols + (b + 1) * 256].iter_mut().zip(&xb.qs) {
+                    *f = q as f32;
+                }
+            }
+        }
+        for (r, row) in wf.chunks_exact(cols).enumerate() {
+            for j in 0..n {
+                y[(v0 + j) * y_stride + r] = f32_dot(row, &xf[j * cols..(j + 1) * cols], &d[j * nb..(j + 1) * nb]);
+            }
         }
     }
 }
@@ -84,6 +135,8 @@ mod tests {
             bf16_matmul_q8k(&w, nb * BF16_BLOCK, rows, &x[v * nb..(v + 1) * nb], 1, &mut y1, rows);
             for r in 0..rows {
                 assert_eq!(y1[r].to_bits(), y[v * rows + r].to_bits());
+                let one = bf16_dot_q8k(&w[r * nb * BF16_BLOCK..(r + 1) * nb * BF16_BLOCK], &x[v * nb..(v + 1) * nb]);
+                assert_eq!(one.to_bits(), y[v * rows + r].to_bits());
                 let mut want = 0f64;
                 for b in 0..nb {
                     let mut sb = 0f64;
