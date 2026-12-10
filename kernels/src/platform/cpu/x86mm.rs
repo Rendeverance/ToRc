@@ -248,7 +248,7 @@ pub(crate) unsafe fn ask_ahead(blk: *const u8, blocks: usize, len: usize) {
 /// Q5_1's or IQ3_S's sign or fifth bits spread over 32 bytes: byte l takes byte l / 8 of the u32 and keeps bit l % 8
 /// (as neon.rs SPREAD / BIT do), giving all ones where the bit is set.
 #[inline(always)]
-unsafe fn bits32(m: u32) -> __m256i {
+pub(crate) unsafe fn bits32(m: u32) -> __m256i {
     unsafe {
         let spread = _mm256_setr_epi8(
             0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
@@ -901,6 +901,19 @@ unsafe fn iq_group_x86<const T: u32>(bs: &[u8], g: usize) -> [__m256i; 3] {
                 [_mm256_loadu_si256(l.as_ptr().cast()), _mm256_or_si256(bits32(s), one), sv]
             }
             29 => iq1m_group_reg(bs, g),
+            11 => {
+                // Q3_K's weights 32g..32g + 31 (q3k_pass' register g) as value - 4, and the scales of its two runs of
+                // 16 (2g, 2g + 1)
+                let q = _mm256_loadu_si256(bs.as_ptr().add(32 + 32 * (g / 4)).cast());
+                let lo =
+                    _mm256_and_si256(_mm256_srl_epi16(q, _mm_cvtsi32_si128(2 * (g % 4) as i32)), _mm256_set1_epi8(3));
+                let hm = _mm256_loadu_si256(bs.as_ptr().cast());
+                let hb = _mm256_and_si256(_mm256_srl_epi16(hm, _mm_cvtsi32_si128(g as i32)), one);
+                let w = _mm256_sub_epi8(_mm256_or_si256(lo, _mm256_slli_epi16::<2>(hb)), _mm256_set1_epi8(4));
+                let s: [i8; 16] = core::mem::transmute(q3k_scales_x(bs.as_ptr().add(96)));
+                let sv = _mm256_set_m128i(_mm_set1_epi16(s[2 * g + 1] as i16), _mm_set1_epi16(s[2 * g] as i16));
+                [_mm256_abs_epi8(w), w, sv]
+            }
             _ => iqg_group_reg::<T>(bs, g),
         }
     }
@@ -996,6 +1009,224 @@ unsafe fn iq_rows_unpacked<const T: u32, const VNNI: u8>(
                 }
                 v0 += 8;
             }
+        }
+    }
+}
+
+/// s + the four byte products of each lane of u (unsigned) and a (signed), in VNNI form VNNI (1 or 2).
+#[inline(always)]
+unsafe fn dpacc<const VNNI: u8>(s: __m256i, u: __m256i, a: __m256i) -> __m256i {
+    unsafe { if VNNI == 2 { _mm256_dpbusd_epi32(s, u, a) } else { _mm256_dpbusd_avx_epi32(s, u, a) } }
+}
+
+/// Rows of an IQ type (IQ4_XS 23, IQ3_S 21, the grid types 16, 17, 18, 22 and IQ1_M 29) or Q3_K (11, its weights as
+/// value - 4 under its sixteen scales) against many vectors, 8 rows
+/// at a time with one row in each int32 lane: the scheme of x86::q45k_gemm8 on iq_group_x86's values. Each group of
+/// the 8 rows is made once, its signed weights w moved to w + 128 (unsigned, |w| <= 127) and transposed. Then, for
+/// each vector, vpdpbusd gives each row's sum of (w + 128) x a for each run of 16 in its lane, 128 x the run's
+/// activation sum (bsums) is taken off, and the run's scale multiplies it (vpmulld): exactly the integer iqg_pass,
+/// iq3s_pass, iq4xs_pass and q3k_pass form. The float steps are theirs, lane by lane: acc = fma(d_w x d8, sum, acc) block by
+/// block, then the type's final factor. So the bits are each_row's (parity test). AVX2's maddubs would saturate on
+/// w + 128, so this needs VNNI (vnni() > 0); rows must be a multiple of 8.
+///
+/// # Safety
+/// AVX2, FMA, F16C and VNNI in either form; w holds rows * row_bytes (row_bytes >= nb x the block size) and x holds
+/// nv x nb blocks; y is valid for writes at v * y_stride + r for v < nv and r < rows, with no other access to those
+/// elements during the call.
+pub unsafe fn iq_gemm8(
+    ty: u32,
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: &[BlockQ8K],
+    nv: usize,
+    y: *mut f32,
+    ys: usize,
+) {
+    let nb = x.len() / nv.max(1);
+    let bb = match ty {
+        11 => crate::Q3_K_BLOCK,
+        21 => crate::IQ3_S_BLOCK,
+        23 => crate::IQ4_XS_BLOCK,
+        16 | 17 | 18 | 22 | 29 => crate::iqg_block_bytes(ty),
+        _ => panic!("iq_gemm8: type {ty}"),
+    };
+    assert!(nv > 0 && x.len() == nv * nb && rows.is_multiple_of(8) && row_bytes >= nb * bb);
+    assert!(w.len() >= rows * row_bytes);
+    macro_rules! go {
+        ($t:literal) => {
+            match vnni() {
+                1 => iq_gemm8_vnni::<$t>(w, row_bytes, rows, x, nv, y, ys),
+                2 => iq_gemm8_512::<$t>(w, row_bytes, rows, x, nv, y, ys),
+                _ => panic!("iq_gemm8: the CPU has no VNNI"),
+            }
+        };
+    }
+    unsafe {
+        match ty {
+            11 => go!(11),
+            16 => go!(16),
+            17 => go!(17),
+            18 => go!(18),
+            21 => go!(21),
+            22 => go!(22),
+            23 => go!(23),
+            _ => go!(29),
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn iq_gemm8_vnni<const T: u32>(
+    w: &[u8],
+    rb: usize,
+    rows: usize,
+    x: &[BlockQ8K],
+    nv: usize,
+    y: *mut f32,
+    ys: usize,
+) {
+    unsafe { iq_gemm8_t::<T, 1>(w, rb, rows, x, nv, y, ys) }
+}
+
+#[target_feature(enable = "avx2,fma,f16c,avx512vnni,avx512vl")]
+unsafe fn iq_gemm8_512<const T: u32>(
+    w: &[u8],
+    rb: usize,
+    rows: usize,
+    x: &[BlockQ8K],
+    nv: usize,
+    y: *mut f32,
+    ys: usize,
+) {
+    unsafe { iq_gemm8_t::<T, 2>(w, rb, rows, x, nv, y, ys) }
+}
+
+#[inline(always)]
+unsafe fn iq_gemm8_t<const T: u32, const VNNI: u8>(
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: &[BlockQ8K],
+    nv: usize,
+    y: *mut f32,
+    ys: usize,
+) {
+    let nb = x.len() / nv;
+    let bb = match T {
+        11 => crate::Q3_K_BLOCK,
+        21 => crate::IQ3_S_BLOCK,
+        23 => crate::IQ4_XS_BLOCK,
+        _ => crate::iqg_block_bytes(T),
+    };
+    let fin = if T == 11 || T == 21 || T == 23 { 1.0 } else { crate::iqg_final(T) };
+    unsafe {
+        let flip = _mm256_set1_epi8(-128);
+        // on the stack for up to 64 vectors, else on the heap
+        let mut stack = core::mem::MaybeUninit::<[__m256; 64]>::uninit();
+        let mut heap = Vec::new();
+        let acc: &mut [__m256] = if nv <= 64 {
+            crate::zeroed_prefix(&mut stack, nv)
+        } else {
+            heap.resize(nv, _mm256_setzero_ps());
+            &mut heap
+        };
+        // lane r of wt[8g + j] holds weights 4j..4j+3 of group g of row r, plus 128; lane r of sc[2g] and sc[2g + 1]
+        // holds that group's scale for weights 0-15 and 16-31
+        let mut wt = [_mm256_setzero_si256(); 64];
+        let mut sc = [_mm256_setzero_si256(); 16];
+        for r0 in (0..rows).step_by(8) {
+            acc.fill(_mm256_setzero_ps());
+            for b in 0..nb {
+                let bs: [&[u8]; 8] = core::array::from_fn(|i| {
+                    core::slice::from_raw_parts(w.as_ptr().add((r0 + i) * row_bytes + b * bb), bb)
+                });
+                for g in 0..8 {
+                    let mut u = [_mm256_setzero_si256(); 8];
+                    let (mut lo, mut hi) = ([0i32; 8], [0i32; 8]);
+                    for i in 0..8 {
+                        let [l, sg, sv] = iq_group_x86::<T>(bs[i], g);
+                        u[i] = _mm256_xor_si256(_mm256_sign_epi8(l, sg), flip);
+                        lo[i] = _mm256_extract_epi16::<0>(sv) as i16 as i32;
+                        hi[i] = _mm256_extract_epi16::<8>(sv) as i16 as i32;
+                    }
+                    wt[8 * g..8 * g + 8].copy_from_slice(&crate::x86_gemm::transpose8(&u));
+                    sc[2 * g] = _mm256_loadu_si256(lo.as_ptr().cast());
+                    sc[2 * g + 1] = _mm256_loadu_si256(hi.as_ptr().cast());
+                }
+                let d: [f32; 8] = core::array::from_fn(|i| {
+                    let s = bs[i];
+                    let d16 = match T {
+                        11 => u16::from_le_bytes([s[108], s[109]]),
+                        21 | 23 => u16::from_le_bytes([s[0], s[1]]),
+                        _ => crate::iqg_d::<T>(s),
+                    };
+                    crate::f16_to_f32(d16)
+                });
+                let dw = _mm256_loadu_ps(d.as_ptr());
+                let mut v = 0;
+                while v + 4 <= nv {
+                    iq_gemm8_vecs::<4, VNNI>(&wt, &sc, dw, x, v, nb, b, acc);
+                    v += 4;
+                }
+                while v < nv {
+                    iq_gemm8_vecs::<1, VNNI>(&wt, &sc, dw, x, v, nb, b, acc);
+                    v += 1;
+                }
+            }
+            let fv = _mm256_set1_ps(fin);
+            for (v, a) in acc.iter().enumerate() {
+                let mut o = [0.0f32; 8];
+                _mm256_storeu_ps(o.as_mut_ptr(), _mm256_mul_ps(*a, fv));
+                for (i, &val) in o.iter().enumerate() {
+                    *y.add(v * ys + r0 + i) = val;
+                }
+            }
+        }
+    }
+}
+
+/// Block b of vectors v0..v0 + V against iq_gemm8's 8 transposed rows: the exact block sums, then the float step.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn iq_gemm8_vecs<const V: usize, const VNNI: u8>(
+    wt: &[__m256i; 64],
+    sc: &[__m256i; 16],
+    dw: __m256,
+    x: &[BlockQ8K],
+    v0: usize,
+    nb: usize,
+    b: usize,
+    acc: &mut [__m256],
+) {
+    unsafe {
+        let xb: [&BlockQ8K; V] = core::array::from_fn(|k| x.get_unchecked((v0 + k) * nb + b));
+        let qa: [*const i32; V] = core::array::from_fn(|k| xb[k].qs.as_ptr() as *const i32);
+        let mut isum = [_mm256_setzero_si256(); V];
+        for g in 0..8 {
+            for u in 0..V {
+                let (mut s0, mut s1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                for j in 0..4 {
+                    s0 = dpacc::<VNNI>(s0, wt[8 * g + j], _mm256_set1_epi32(qa[u].add(8 * g + j).read_unaligned()));
+                    s1 = dpacc::<VNNI>(
+                        s1,
+                        wt[8 * g + 4 + j],
+                        _mm256_set1_epi32(qa[u].add(8 * g + 4 + j).read_unaligned()),
+                    );
+                }
+                // the +128 on every weight, taken off with each run's activation sum (exact)
+                let (b0, b1) = (xb[u].bsums[2 * g] as i32, xb[u].bsums[2 * g + 1] as i32);
+                let s0 = _mm256_sub_epi32(s0, _mm256_set1_epi32(128 * b0));
+                let s1 = _mm256_sub_epi32(s1, _mm256_set1_epi32(128 * b1));
+                isum[u] = _mm256_add_epi32(
+                    isum[u],
+                    _mm256_add_epi32(_mm256_mullo_epi32(s0, sc[2 * g]), _mm256_mullo_epi32(s1, sc[2 * g + 1])),
+                );
+            }
+        }
+        for u in 0..V {
+            let a = acc.get_unchecked_mut(v0 + u);
+            *a = _mm256_fmadd_ps(_mm256_mul_ps(dw, _mm256_set1_ps(xb[u].d)), _mm256_cvtepi32_ps(isum[u]), *a);
         }
     }
 }

@@ -762,23 +762,52 @@ unsafe fn dot_multi_rows(
     // keeps x86mm
     #[cfg(target_arch = "x86_64")]
     static IQ4: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_GEMM_IQ4", "0"));
+    // Q4_1, Q5_0 and Q5_1 (Qwen3.6 Q4_0's down experts are Q4_1) by the packed GEMM too, the same bits as lanes_pass;
+    // TORC_GEMM_Q45=0 keeps x86mm
+    #[cfg(target_arch = "x86_64")]
+    static Q45: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_GEMM_Q45", "0"));
     #[cfg(target_arch = "x86_64")]
     {
         let vnni = kernels::x86mm::vnni();
         let packed = vnni > 0 && nv >= 2 && nv >= *PACKED_MIN;
-        if ty == 8 && (packed || vnni == 1 && nv >= 2) || (ty == 39 || ty == 20 && *IQ4) && packed {
+        let q45 = matches!(ty, 3 | 6 | 7) && *Q45;
+        if ty == 8 && (packed || vnni == 1 && nv >= 2) || (ty == 39 || ty == 20 && *IQ4 || q45) && packed {
             let r8 = rows / 8 * 8;
             unsafe {
                 if r8 > 0 && packed {
-                    if ty == 8 {
-                        kernels::x86_gemm::gemm_q8_0(&w[..r8 * row_bytes], row_bytes, r8, x.g, nv, y, y_stride);
-                    } else if ty == 20 {
-                        kernels::x86_gemm::gemm_iq4_nl(&w[..r8 * row_bytes], row_bytes, r8, x.g, nv, y, y_stride);
-                    } else {
-                        kernels::x86_gemm::gemm_mxfp4(&w[..r8 * row_bytes], row_bytes, r8, x.g, nv, y, y_stride);
+                    let ww = &w[..r8 * row_bytes];
+                    match ty {
+                        8 => kernels::x86_gemm::gemm_q8_0(ww, row_bytes, r8, x.g, nv, y, y_stride),
+                        20 => kernels::x86_gemm::gemm_iq4_nl(ww, row_bytes, r8, x.g, nv, y, y_stride),
+                        3 => kernels::x86_gemm::gemm_q4_1(ww, row_bytes, r8, x.g, nv, y, y_stride),
+                        6 => kernels::x86_gemm::gemm_q5_0(ww, row_bytes, r8, x.g, nv, y, y_stride),
+                        7 => kernels::x86_gemm::gemm_q5_1(ww, row_bytes, r8, x.g, nv, y, y_stride),
+                        _ => kernels::x86_gemm::gemm_mxfp4(ww, row_bytes, r8, x.g, nv, y, y_stride),
                     }
                 } else if r8 > 0 {
                     kernels::x86::q8_0_gemm8(&w[..r8 * row_bytes], row_bytes, r8, x.g, nv, y, y_stride);
+                }
+                if r8 < rows {
+                    x86_rest(ty, &w[r8 * row_bytes..], row_bytes, rows - r8, x, nv, y.add(r8), y_stride);
+                }
+            }
+            return;
+        }
+    }
+    // the IQ types and Q3_K with VNNI from IQ8_MIN vectors: 8 rows in the lanes (kernels::x86mm::iq_gemm8), so each
+    // group is made once for every vector and its signs never go onto the activations, with the same bits as x86mm
+    // (parity test). TORC_X86_IQ8=0 keeps x86mm; TORC_X86_IQ8_MIN=n sets where it starts
+    #[cfg(target_arch = "x86_64")]
+    {
+        static IQ8: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_X86_IQ8", "0"));
+        static IQ8_MIN: std::sync::LazyLock<usize> =
+            std::sync::LazyLock::new(|| crate::switches::num("TORC_X86_IQ8_MIN").unwrap_or(16));
+        let iq = matches!(ty, 11 | 21 | 23) || kernels::iqg_on(ty);
+        if iq && *IQ8 && nv >= *IQ8_MIN && kernels::x86mm::vnni() > 0 {
+            let r8 = rows / 8 * 8;
+            unsafe {
+                if r8 > 0 {
+                    kernels::x86mm::iq_gemm8(ty, &w[..r8 * row_bytes], row_bytes, r8, x.k, nv, y, y_stride);
                 }
                 if r8 < rows {
                     x86_rest(ty, &w[r8 * row_bytes..], row_bytes, rows - r8, x, nv, y.add(r8), y_stride);

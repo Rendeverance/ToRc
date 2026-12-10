@@ -736,6 +736,48 @@ fn bench_q41() {
     }
 }
 
+/// An ignored benchmark, x86 with VNNI: Q4_1, Q5_0 and Q5_1 rows (512 x 2048) one thread, GMAC/s: x86mm::matmul and
+/// the packed GEMM (x86_gemm). cargo test --release -p torc-kernels --test parity bench_q45_x86 -- --ignored --nocapture
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+#[test]
+#[ignore]
+fn bench_q45_x86() {
+    if kernels::x86mm::vnni() == 0 {
+        return;
+    }
+    let mut rng = Rng(45);
+    let (rows, nb) = (512usize, 8usize);
+    let time = |f: &mut dyn FnMut()| {
+        f();
+        let t = std::time::Instant::now();
+        let mut n = 0u32;
+        while t.elapsed().as_secs_f64() < 0.4 {
+            f();
+            n += 1;
+        }
+        t.elapsed().as_secs_f64() / n as f64
+    };
+    for ty in [3u32, 6, 7] {
+        let (w, rb) = weights(&mut rng, ty, rows, nb);
+        for nv in [2usize, 4, 8, 16, 32, 64] {
+            let xq = quantized(&mut rng, nv, nb);
+            let mut y = vec![0f32; nv * rows];
+            let macs = (rows * nb * QK * nv) as f64;
+            // SAFETY: AVX2/FMA/F16C are the build's target, VNNI checked; rows a multiple of 8; y holds nv x rows
+            let d =
+                time(&mut || unsafe { kernels::x86mm::matmul(ty, &w, rb, rows, xq.view(), nv, y.as_mut_ptr(), rows) });
+            let g = time(&mut || unsafe {
+                match ty {
+                    3 => kernels::x86_gemm::gemm_q4_1(&w, rb, rows, &xq.g, nv, y.as_mut_ptr(), rows),
+                    6 => kernels::x86_gemm::gemm_q5_0(&w, rb, rows, &xq.g, nv, y.as_mut_ptr(), rows),
+                    _ => kernels::x86_gemm::gemm_q5_1(&w, rb, rows, &xq.g, nv, y.as_mut_ptr(), rows),
+                }
+            });
+            println!("type {ty} nv {nv:3}: rows {:6.1} packed {:6.1}  (GMAC/s)", macs / d / 1e9, macs / g / 1e9);
+        }
+    }
+}
+
 /// An ignored benchmark: Q8_0 rows (512 x 2048) one thread, GMAC/s: gemm_mmla_packed::<Q80> and q8_0_matmul over the
 /// source, gemm_x4::<Q8x4> and x4_matmul over q8_0_lay4's layout (the same size). cargo test --release -p torc-kernels
 /// --test parity bench_q8 -- --ignored --nocapture
@@ -1033,7 +1075,7 @@ fn x86_kernels_match() {
 }
 
 /// x86-64: the packed GEMM (x86_gemm, VNNI in the form the CPU has: AVX-VNNI or AVX512-VNNI) gives the
-/// multi-vector kernels' bits for Q4_0, Q8_0 and MXFP4.
+/// multi-vector kernels' bits for Q4_0, Q8_0, MXFP4, IQ4_NL, Q4_1, Q5_0 and Q5_1.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
 #[test]
 fn x86_packed_gemm_matches() {
@@ -1041,8 +1083,17 @@ fn x86_packed_gemm_matches() {
         return;
     }
     let mut rng = Rng(67);
+    let types = [
+        (2u32, "gemm_q4_0"),
+        (8, "gemm_q8_0"),
+        (39, "gemm_mxfp4"),
+        (20, "gemm_iq4_nl"),
+        (3, "gemm_q4_1"),
+        (6, "gemm_q5_0"),
+        (7, "gemm_q5_1"),
+    ];
     for (nb, rows) in [(2usize, 64usize), (8, 40)] {
-        for (ty, name) in [(2u32, "gemm_q4_0"), (8, "gemm_q8_0"), (39, "gemm_mxfp4"), (20, "gemm_iq4_nl")] {
+        for (ty, name) in types {
             let (w, rb) = weights(&mut rng, ty, rows, nb);
             for nv in [1usize, 3, 4, 5, 8, 9, 17] {
                 let xq = quantized(&mut rng, nv, nb);
@@ -1054,6 +1105,9 @@ fn x86_packed_gemm_matches() {
                         2 => kernels::x86_gemm::gemm_q4_0(&w[..r8 * rb], rb, r8, &xq.g, nv, y.as_mut_ptr(), rows),
                         8 => kernels::x86_gemm::gemm_q8_0(&w[..r8 * rb], rb, r8, &xq.g, nv, y.as_mut_ptr(), rows),
                         20 => kernels::x86_gemm::gemm_iq4_nl(&w[..r8 * rb], rb, r8, &xq.g, nv, y.as_mut_ptr(), rows),
+                        3 => kernels::x86_gemm::gemm_q4_1(&w[..r8 * rb], rb, r8, &xq.g, nv, y.as_mut_ptr(), rows),
+                        6 => kernels::x86_gemm::gemm_q5_0(&w[..r8 * rb], rb, r8, &xq.g, nv, y.as_mut_ptr(), rows),
+                        7 => kernels::x86_gemm::gemm_q5_1(&w[..r8 * rb], rb, r8, &xq.g, nv, y.as_mut_ptr(), rows),
                         _ => kernels::x86_gemm::gemm_mxfp4(&w[..r8 * rb], rb, r8, &xq.g, nv, y.as_mut_ptr(), rows),
                     }
                 }
@@ -1065,6 +1119,30 @@ fn x86_packed_gemm_matches() {
                         "{name} nb {nb} nv {nv} vector {v}"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// x86-64: the IQ types' and Q3_K's rows-in-lanes GEMM (x86mm::iq_gemm8, VNNI in either form) gives x86mm::matmul's
+/// bits.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+#[test]
+fn x86_iq_gemm8_matches() {
+    if kernels::x86mm::vnni() == 0 {
+        return;
+    }
+    let mut rng = Rng(71);
+    for (nb, rows) in [(1usize, 16usize), (3, 24)] {
+        for ty in [11u32, 16, 17, 18, 21, 22, 23, 29] {
+            let (w, rb) = weights(&mut rng, ty, rows, nb);
+            for nv in [1usize, 3, 4, 5, 8, 9, 17] {
+                let xq = quantized(&mut rng, nv, nb);
+                let mut y = vec![0f32; nv * rows];
+                // SAFETY: VNNI checked; y holds nv x rows; rows is a multiple of 8
+                unsafe { kernels::x86mm::iq_gemm8(ty, &w, rb, rows, &xq.k, nv, y.as_mut_ptr(), rows) };
+                let want = matmul(ty, &w, rb, rows, xq.view(), nv);
+                assert_eq!(bits(&y), bits(&want), "iq_gemm8 type {ty} nb {nb} nv {nv}");
             }
         }
     }
@@ -1794,16 +1872,16 @@ fn bench_iq_grid() {
         }
         t.elapsed().as_secs_f64() / n as f64
     };
-    for ty in [16u32, 17, 18, 22, 29, 21, 23] {
+    for ty in [16u32, 17, 18, 22, 29, 21, 23, 11] {
         let (w, rb) = weights(&mut rng, ty, rows, nb);
-        for nv in [1usize, 2, 4, 8, 16] {
+        for nv in [1usize, 2, 4, 8, 16, 64] {
             let xq = quantized(&mut rng, nv, nb);
             let macs = (rows * nb * QK * nv) as f64;
             let f = time(&mut || {
                 std::hint::black_box(matmul(ty, &w, rb, rows, xq.view(), nv));
             });
             let mut line = format!("type {ty:2} nv {nv:2}: vector {:6.2}", macs / f / 1e9);
-            if ty != 21 && ty != 23 {
+            if !matches!(ty, 11 | 21 | 23) {
                 let mut y = vec![0f32; nv * rows];
                 let s = time(&mut || portable(ty, &w, rb, rows, xq.view(), nv, &mut y));
                 line += &format!("  scalar {:6.2}  x{:.1}", macs / s / 1e9, s / f);
@@ -1846,6 +1924,16 @@ fn bench_iq_grid() {
                     });
                     line += &format!("  smmla-lay {:6.2}", macs / g / 1e9);
                 }
+            }
+            // x86 with VNNI: 8 rows in the lanes (iq_gemm8)
+            #[cfg(target_arch = "x86_64")]
+            if nv >= 2 && kernels::x86mm::vnni() > 0 {
+                let mut y = vec![0f32; nv * rows];
+                // SAFETY: VNNI checked; rows a multiple of 8; y holds nv x rows
+                let g = time(&mut || unsafe {
+                    kernels::x86mm::iq_gemm8(ty, &w, rb, rows, &xq.k, nv, y.as_mut_ptr(), rows)
+                });
+                line += &format!("  gemm8 {:6.2}", macs / g / 1e9);
             }
             println!("{line}  (GMAC/s)");
         }
