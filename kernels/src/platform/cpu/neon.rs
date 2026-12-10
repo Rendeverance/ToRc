@@ -2451,8 +2451,9 @@ unsafe fn iq3s_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize
     }
 }
 
-/// Rows of a grid IQ type (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18 or IQ2_S 22: crate::iqgrid) against nv vectors, a row a
-/// pass, each block unpacked once (levels, sign bytes and the scale of each run of 16) for up to 4 vectors. For each
+/// Rows of a grid IQ type (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ2_S 22 or IQ1_M 29: crate::iqgrid) against nv
+/// vectors, a row a pass, each block unpacked once (levels, sign bytes and the scale of each run of 16) for up to 16
+/// vectors. For each
 /// vector and block it forms the portable kernels' exact sum (each run's dot by its scale), then acc = fma(d x d8,
 /// sum, acc), and the type's final factor at the end. The bits are the same (parity test).
 ///
@@ -2472,20 +2473,34 @@ pub unsafe fn iqg_matmul(
 ) {
     let nb = x.len() / nv.max(1);
     assert!(crate::iqg_covers(ty));
-    assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * crate::iqg_block_bytes(ty) && w.len() >= rows * row_bytes);
+    assert!(
+        nv >= 1 && x.len() == nv * nb && row_bytes >= nb * crate::iqg_block_bytes(ty) && w.len() >= rows * row_bytes
+    );
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
             let mut v0 = 0;
             while v0 < nv {
                 let (xs, yr) = (x.as_ptr().add(v0 * nb), y.add(v0 * y_stride + r));
+                // up to 16 vectors a pass, so a block is unpacked once for as many of them as the portable kernels'
+                // chunk (10 Dec, box1: at 4 a pass the unpacking repeated and 16 vectors ran 0.8-0.9x the portable)
+                let n = match nv - v0 {
+                    1 => 1,
+                    2 => 2,
+                    3 => 3,
+                    4..=7 => 4,
+                    8..=15 => 8,
+                    _ => 16,
+                };
                 macro_rules! go {
                     ($t:literal) => {
-                        match nv - v0 {
+                        match n {
                             1 => iqg_dotv::<1, $t>(wr, xs, nb, yr, y_stride),
                             2 => iqg_dotv::<2, $t>(wr, xs, nb, yr, y_stride),
                             3 => iqg_dotv::<3, $t>(wr, xs, nb, yr, y_stride),
-                            _ => iqg_dotv::<4, $t>(wr, xs, nb, yr, y_stride),
+                            4 => iqg_dotv::<4, $t>(wr, xs, nb, yr, y_stride),
+                            8 => iqg_dotv::<8, $t>(wr, xs, nb, yr, y_stride),
+                            _ => iqg_dotv::<16, $t>(wr, xs, nb, yr, y_stride),
                         }
                     };
                 }
@@ -2493,9 +2508,10 @@ pub unsafe fn iqg_matmul(
                     16 => go!(16),
                     17 => go!(17),
                     18 => go!(18),
-                    _ => go!(22),
+                    22 => go!(22),
+                    _ => go!(29),
                 }
-                v0 += 4;
+                v0 += n;
             }
         }
     }
@@ -2530,7 +2546,7 @@ unsafe fn iqg_dotv<const NV: usize, const T: u32>(
                 let l = vld1q_u8(lv.as_ptr().add(16 * h));
                 *qh = vreinterpretq_s8_u8(vsubq_u8(veorq_u8(l, m), m));
             }
-            let fd = crate::f16_to_f32(core::ptr::read_unaligned(blk as *const u16));
+            let fd = crate::f16_to_f32(crate::iqg_d::<T>(core::slice::from_raw_parts(blk, bb)));
             for v in 0..NV {
                 let xb = &*x.add(v * nb + b);
                 let mut si = vdupq_n_s32(0);

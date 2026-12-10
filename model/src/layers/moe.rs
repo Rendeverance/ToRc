@@ -184,8 +184,9 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             // IQ3_S SAFETY: as above
             return unsafe { kernels::neon::iq3s_matmul(w, rb, y.len(), x.k, 1, y.as_mut_ptr(), y.len()) };
         }
-        if kernels::iqg_covers(ty) && *KQ {
-            // IQ2_XXS / IQ2_XS / IQ3_XXS / IQ2_S, bit-identical to the portable kernels (parity test) SAFETY: as above
+        if kernels::iqg_on(ty) && *KQ {
+            // IQ2_XXS / IQ2_XS / IQ3_XXS / IQ2_S / IQ1_M, bit-identical to the portable kernels (parity test)
+            // SAFETY: as above
             return unsafe { kernels::neon::iqg_matmul(ty, w, rb, y.len(), x.k, 1, y.as_mut_ptr(), y.len()) };
         }
     }
@@ -756,7 +757,7 @@ unsafe fn dot_multi_rows(
         if matches!(ty, 11..=14) && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) } {
             return;
         }
-        if *MODE == 1 && matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 20 | 21 | 22 | 23) {
+        if *MODE == 1 && (matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 21 | 23) || kernels::iqg_on(ty)) {
             // SAFETY: FEAT_DotProd was checked; the kernels assert the sizes; y is as this function's contract says
             unsafe {
                 match ty {
@@ -769,7 +770,7 @@ unsafe fn dot_multi_rows(
                     11 => kernels::neon::q3k_matmul(wr, row_bytes, rows, x.k, nv, y, y_stride),
                     23 => kernels::neon::iq4xs_matmul(wr, row_bytes, rows, x.k, nv, y, y_stride),
                     21 => kernels::neon::iq3s_matmul(wr, row_bytes, rows, x.k, nv, y, y_stride),
-                    16 | 17 | 18 | 22 => kernels::neon::iqg_matmul(ty, wr, row_bytes, rows, x.k, nv, y, y_stride),
+                    16 | 17 | 18 | 22 | 29 => kernels::neon::iqg_matmul(ty, wr, row_bytes, rows, x.k, nv, y, y_stride),
                     _ => kernels::neon::iq4nl_matmul(wr, row_bytes, rows, x.g, nv, y, y_stride),
                 }
             }
@@ -854,9 +855,10 @@ unsafe fn native_multi(
     y_stride: usize,
 ) -> bool {
     let wr = &w[..rows * row_bytes];
-    // Q2_K, IQ1_M and Q2_0 have no vector kernel on either CPU yet, so they run through this crate's portable ones -
-    // the same definitions the parity tests check the vector kernels against. IQ2_XXS, IQ2_XS, IQ3_XXS and IQ2_S have
-    // one on both (taken before this point); they come here only on a CPU without it, or with TORC_MULTI=pervec.
+    // Q2_K and Q2_0 have no vector kernel on either CPU yet, so they run through this crate's portable ones -
+    // the same definitions the parity tests check the vector kernels against. IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S and IQ1_M
+    // have one on both, taken before this point with TORC_IQG=1; they come here without it, on a CPU without the
+    // kernels, or with TORC_MULTI=pervec.
     if matches!(ty, 10 | 16 | 17 | 18 | 22 | 29 | 42) {
         // SAFETY: y[v * y_stride + r] is writable for v < nv and r < rows (this function's contract), so the slice
         // up to the last of them is

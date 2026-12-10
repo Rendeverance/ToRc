@@ -1,10 +1,17 @@
-//! iqgrid.rs - the grid IQ types (IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS) read a block at a time for the vector passes
-//! (x86mm::iqg_pass, neon::iqg_matmul). A block comes out as its 256 unsigned levels, one sign byte per eight weights
-//! (bit j set: weight j of the eight is negative) and one integer scale per sixteen weights. With those, a block's dot
-//! is the exact integer sum of scale x (signed level . activation) over its sixteen runs, the sum the portable kernels
-//! in iq2_xxs.rs, iq2_xs.rs, iq2_s.rs and iq3_xxs.rs form; acc = fma(d x d8, sum, acc) and the final scale (1/8 for
-//! the IQ2 types, 1/4 for IQ3_XXS) follow as they do there, so the bits are the same (parity tests).
+//! iqgrid.rs - the grid IQ types (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ1_M) read a block at a time for the vector
+//! passes (x86mm::iqg_pass, neon::iqg_matmul). A block comes out as its 256 unsigned levels, one sign byte per eight
+//! weights (bit j set: weight j of the eight is negative) and one integer scale per sixteen weights. With those, a
+//! block's dot is the exact integer sum of scale x (signed level . activation) over its sixteen runs, the sum the
+//! portable kernels in iq2_xxs.rs, iq2_xs.rs, iq2_s.rs and iq3_xxs.rs form; acc = fma(d x d8, sum, acc) and the final
+//! scale (1/8 for the IQ2 types, 1/4 for IQ3_XXS) follow as they do there, so the bits are the same (parity tests).
+//!
+//! IQ1_M (iq1_m.rs) fits the same form: its portable dot is sumi1 + sumi2 / 8, sumi1 the grid values (-1, 0, 1) and
+//! sumi2 the sub-block's shift sign, each times the run's scale. One signed level per weight, 8 x grid + shift (so
+//! -9..9), gives the integer 8 x sumi1 + sumi2 exactly, and 1/8 as the final factor gives the same bits: every one of
+//! those sums is far below 2^24, so the float steps are exact, and scaling by a power of two commutes with the fma.
 
+use crate::quant::iq1_m::IQ1_M_BLOCK;
+use crate::quant::iq1s_grid::IQ1S_GRID;
 use crate::quant::iq2s_grid::IQ2S_GRID;
 use crate::quant::iq2xs_grid::IQ2XS_GRID;
 use crate::quant::iq2xxs_grid::IQ2XXS_GRID;
@@ -12,16 +19,25 @@ use crate::quant::iq3xxs_grid::IQ3XXS_GRID;
 use crate::quant::ksigns::KSIGNS_IQ2XS;
 use crate::{IQ2_S_BLOCK, IQ2_XS_BLOCK, IQ2_XXS_BLOCK, IQ3_XXS_BLOCK};
 
-/// ggml's type numbers for the four.
+/// ggml's type numbers for the five.
 pub const GGML_IQ2_XXS: u32 = 16;
 pub const GGML_IQ2_XS: u32 = 17;
 pub const GGML_IQ3_XXS: u32 = 18;
 pub const GGML_IQ2_S: u32 = 22;
+pub const GGML_IQ1_M: u32 = 29;
 
-/// Whether ty is one of the four.
+/// Whether ty is one of the five.
 #[inline(always)]
 pub fn iqg_covers(ty: u32) -> bool {
-    matches!(ty, 16 | 17 | 18 | 22)
+    matches!(ty, 16 | 17 | 18 | 22 | 29)
+}
+
+/// Whether the engine takes these vector passes for ty: one of the five, with TORC_IQG=1. Off by default until
+/// they have been measured on every model that reaches them; off, the portable kernels run, with the same bits.
+#[inline(always)]
+pub fn iqg_on(ty: u32) -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_IQG"));
+    iqg_covers(ty) && *ON
 }
 
 /// The bytes of one block of type T.
@@ -31,14 +47,27 @@ pub const fn iqg_block_bytes(t: u32) -> usize {
         16 => IQ2_XXS_BLOCK,
         17 => IQ2_XS_BLOCK,
         18 => IQ3_XXS_BLOCK,
+        29 => IQ1_M_BLOCK,
         _ => IQ2_S_BLOCK,
     }
 }
 
-/// The factor the whole dot is scaled by at the end: the grids hold 8x (IQ2) or 4x (IQ3_XXS) the weights.
+/// The factor the whole dot is scaled by at the end: the grids hold 8x (IQ2) or 4x (IQ3_XXS) the weights, and IQ1_M's
+/// levels are 8x its own (see the top of this file).
 #[inline(always)]
 pub const fn iqg_final(t: u32) -> f32 {
     if t == 18 { 0.25 } else { 0.125 }
+}
+
+/// The fp16 bits of block blk's scale: its first two bytes, or for IQ1_M the top nibbles of its four scale words.
+#[inline(always)]
+pub fn iqg_d<const T: u32>(blk: &[u8]) -> u16 {
+    if T == 29 {
+        let sc = |i: usize| u16::from_le_bytes([blk[48 + 2 * i], blk[49 + 2 * i]]);
+        (sc(0) >> 12) | ((sc(1) >> 8) & 0x00f0) | ((sc(2) >> 4) & 0x0f00) | (sc(3) & 0xf000)
+    } else {
+        u16::from_le_bytes([blk[0], blk[1]])
+    }
 }
 
 /// Block blk of type T into its levels (lv), sign bytes (sb) and the scale of each run of sixteen (sc).
@@ -87,6 +116,29 @@ pub fn iqg_unpack<const T: u32>(blk: &[u8], lv: &mut [u8; 256], sb: &mut [u8; 32
                 }
             }
         }
+        // IQ1_M: per 32 weights, four index bytes, two bytes of three more index bits and a shift sign per eight
+        // weights, and two 3-bit scales (one per 16) in the scale words; the level is |8 x grid value + shift|, its
+        // sign the sign
+        29 => {
+            let w16 = |i: usize| u16::from_le_bytes([blk[48 + 2 * i], blk[49 + 2 * i]]);
+            for ib in 0..8 {
+                let s = w16(ib / 2) >> (6 * (ib % 2));
+                (sc[2 * ib], sc[2 * ib + 1]) = ((2 * (s & 7) + 1) as i16, (2 * ((s >> 3) & 7) + 1) as i16);
+                for l in 0..4 {
+                    let h = blk[32 + 2 * ib + l / 2] as usize;
+                    let idx = blk[4 * ib + l] as usize | ((h << (8 - 4 * (l % 2))) & 0x700);
+                    let shift = if (h >> (3 + 4 * (l % 2))) & 1 == 1 { -1i32 } else { 1 };
+                    let g = IQ1S_GRID[idx].to_le_bytes();
+                    let (o, mut bits) = (32 * ib + 8 * l, 0u8);
+                    for j in 0..8 {
+                        let v = 8 * (g[j] as i8 as i32) + shift;
+                        lv[o + j] = v.unsigned_abs() as u8;
+                        bits |= ((v < 0) as u8) << j;
+                    }
+                    sb[4 * ib + l] = bits;
+                }
+            }
+        }
         // IQ2_S: 32 index bytes, their 32 sign bytes, 8 bytes of two top index bits each, 8 bytes of two exponents
         _ => {
             for ib in 0..8 {
@@ -108,7 +160,14 @@ pub fn iqg_unpack<const T: u32>(blk: &[u8], lv: &mut [u8; 256], sb: &mut [u8; 32
 pub(crate) fn iqg_test_block(t: u32, next: &mut impl FnMut() -> u64) -> Vec<u8> {
     let mut b: Vec<u8> = (0..iqg_block_bytes(t)).map(|_| next() as u8).collect();
     let h = (next() as u16 & 0x83ff) | ((((next() % 12) + 6) as u16) << 10);
-    b[..2].copy_from_slice(&h.to_le_bytes());
+    if t == 29 {
+        // IQ1_M: the scale's four nibbles are the top nibbles of the four scale words (bytes 49, 51, 53, 55)
+        for i in 0..4 {
+            b[49 + 2 * i] = (b[49 + 2 * i] & 0x0f) | ((((h >> (4 * i)) & 15) as u8) << 4);
+        }
+    } else {
+        b[..2].copy_from_slice(&h.to_le_bytes());
+    }
     b
 }
 
@@ -126,7 +185,7 @@ mod tests {
             s ^= s << 17;
             s
         };
-        for t in [16u32, 17, 18, 22] {
+        for t in [16u32, 17, 18, 22, 29] {
             for _ in 0..50 {
                 let blk = iqg_test_block(t, &mut next);
                 let x: Vec<f32> = (0..256).map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect();
@@ -138,7 +197,8 @@ mod tests {
                     16 => iqg_unpack::<16>(&blk, &mut lv, &mut sb, &mut sc),
                     17 => iqg_unpack::<17>(&blk, &mut lv, &mut sb, &mut sc),
                     18 => iqg_unpack::<18>(&blk, &mut lv, &mut sb, &mut sc),
-                    _ => iqg_unpack::<22>(&blk, &mut lv, &mut sb, &mut sc),
+                    22 => iqg_unpack::<22>(&blk, &mut lv, &mut sb, &mut sc),
+                    _ => iqg_unpack::<29>(&blk, &mut lv, &mut sb, &mut sc),
                 }
                 let mut sum = 0i64;
                 for e in 0..256 {
@@ -146,7 +206,8 @@ mod tests {
                     let w = if neg { -(lv[e] as i64) } else { lv[e] as i64 };
                     sum += sc[e / 16] as i64 * w * xa.qs[e] as i64;
                 }
-                let d = crate::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * xa.d;
+                let dh = if t == 29 { iqg_d::<29>(&blk) } else { iqg_d::<16>(&blk) };
+                let d = crate::f16_to_f32(dh) * xa.d;
                 let want = d.mul_add(sum as f32, 0.0) * iqg_final(t);
                 let mut y = [0f32; 1];
                 let k = std::slice::from_ref(xa);
@@ -154,7 +215,8 @@ mod tests {
                     16 => crate::iq2xxs_matmul_scalar(&blk, blk.len(), 1, k, 1, &mut y, 1),
                     17 => crate::iq2xs_matmul_scalar(&blk, blk.len(), 1, k, 1, &mut y, 1),
                     18 => crate::iq3xxs_matmul_scalar(&blk, blk.len(), 1, k, 1, &mut y, 1),
-                    _ => crate::iq2s_matmul_scalar(&blk, blk.len(), 1, k, 1, &mut y, 1),
+                    22 => crate::iq2s_matmul_scalar(&blk, blk.len(), 1, k, 1, &mut y, 1),
+                    _ => crate::iq1m_matmul_scalar(&blk, blk.len(), 1, k, 1, &mut y, 1),
                 }
                 assert_eq!(want.to_bits(), y[0].to_bits(), "type {t}");
             }

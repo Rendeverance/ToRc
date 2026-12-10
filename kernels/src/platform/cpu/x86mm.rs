@@ -779,7 +779,7 @@ unsafe fn iqg_pass<const NV: usize, const VNNI: u8, const T: u32>(
                     *tv = wssd::<VNNI>(*tv, p, sv);
                 }
             }
-            let d = crate::f16_to_f32(core::ptr::read_unaligned(blk as *const u16));
+            let d = crate::f16_to_f32(crate::iqg_d::<T>(core::slice::from_raw_parts(blk, bb)));
             acc = _mm256_fmadd_ps(
                 _mm256_mul_ps(_mm256_set1_ps(d), d8s::<NV>(x, nb, b)),
                 _mm256_cvtepi32_ps(totals(&t)),
@@ -811,7 +811,7 @@ unsafe fn each_row<const VNNI: u8>(
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
             let mut v0 = 0;
-            while *WIDE && matches!(ty, 11 | 12 | 13 | 14 | 16 | 17 | 18 | 21 | 22 | 23) && v0 < nv {
+            while *WIDE && matches!(ty, 11 | 12 | 13 | 14 | 16 | 17 | 18 | 21 | 22 | 23 | 29) && v0 < nv {
                 let (xs, yr) = (x.k.as_ptr().add(v0 * nb), y.add(v0 * ys + r));
                 macro_rules! go8 {
                     ($n:literal) => {
@@ -823,6 +823,7 @@ unsafe fn each_row<const VNNI: u8>(
                             17 => iqg_pass::<$n, VNNI, 17>(wr, xs, nb, yr, ys),
                             18 => iqg_pass::<$n, VNNI, 18>(wr, xs, nb, yr, ys),
                             22 => iqg_pass::<$n, VNNI, 22>(wr, xs, nb, yr, ys),
+                            29 => iqg_pass::<$n, VNNI, 29>(wr, xs, nb, yr, ys),
                             12 => q45k_pass::<$n, VNNI, false>(wr, xs, nb, yr, ys),
                             13 => q45k_pass::<$n, VNNI, true>(wr, xs, nb, yr, ys),
                             _ => q6k_pass::<$n, VNNI>(wr, xs, nb, yr, ys),
@@ -859,6 +860,7 @@ unsafe fn each_row<const VNNI: u8>(
                             17 => iqg_pass::<$n, VNNI, 17>(wr, xs, nb, yr, ys),
                             18 => iqg_pass::<$n, VNNI, 18>(wr, xs, nb, yr, ys),
                             22 => iqg_pass::<$n, VNNI, 22>(wr, xs, nb, yr, ys),
+                            29 => iqg_pass::<$n, VNNI, 29>(wr, xs, nb, yr, ys),
                             12 => q45k_pass::<$n, VNNI, false>(wr, xs, nb, yr, ys),
                             13 => q45k_pass::<$n, VNNI, true>(wr, xs, nb, yr, ys),
                             _ => q6k_pass::<$n, VNNI>(wr, xs, nb, yr, ys),
@@ -905,9 +907,9 @@ pub fn vnni() -> u8 {
     *V
 }
 
-/// Whether matmul takes this type.
+/// Whether the engine sends this type to matmul (the grid IQ types only with TORC_IQG=1: crate::iqg_on).
 pub fn covers(ty: u32) -> bool {
-    matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 20 | 21 | 22 | 23 | 39)
+    matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 21 | 23 | 39) || crate::iqg_on(ty)
 }
 
 /// Rows of Q8_0 (ty 8), Q4_1 (3), Q5_0 (6), Q5_1 (7), IQ4_NL (20), MXFP4 (39), Q6_K (14), Q3_K (11), Q4_K (12), Q5_K
@@ -933,7 +935,7 @@ pub unsafe fn matmul(ty: u32, w: &[u8], row_bytes: usize, rows: usize, x: Q8s, n
         11 => crate::Q3_K_BLOCK,
         23 => crate::IQ4_XS_BLOCK,
         21 => crate::IQ3_S_BLOCK,
-        16 | 17 | 18 | 22 => crate::iqg_block_bytes(ty),
+        16 | 17 | 18 | 22 | 29 => crate::iqg_block_bytes(ty),
         13 => Q5_K_BLOCK,
         _ => panic!("x86mm: type {ty}"),
     };
@@ -965,24 +967,27 @@ mod tests {
             s ^= s << 17;
             s
         };
-        for ty in [16u32, 17, 18, 22] {
+        for ty in [16u32, 17, 18, 22, 29] {
             let bb = crate::iqg_block_bytes(ty);
             for nb in [1usize, 3] {
                 for rows in [1usize, 5, 16] {
-                    let w: Vec<u8> = (0..rows * nb).flat_map(|_| crate::quant::iqgrid::iqg_test_block(ty, &mut next)).collect();
+                    let w: Vec<u8> =
+                        (0..rows * nb).flat_map(|_| crate::quant::iqgrid::iqg_test_block(ty, &mut next)).collect();
                     for nv in (1..=9usize).chain([17]) {
                         let x: Vec<f32> =
                             (0..nv * nb * 256).map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect();
                         let mut xq = crate::Q8::new(nv * nb);
                         crate::q8k::quantize(&x, xq.view_mut());
                         let stride = rows + 1;
-                        let (mut a, mut b, mut c) = (vec![0f32; nv * stride], vec![0f32; nv * stride], vec![0f32; nv * stride]);
+                        let (mut a, mut b, mut c) =
+                            (vec![0f32; nv * stride], vec![0f32; nv * stride], vec![0f32; nv * stride]);
                         let k = xq.view().k;
                         match ty {
                             16 => crate::iq2xxs_matmul_scalar(&w, nb * bb, rows, k, nv, &mut a, stride),
                             17 => crate::iq2xs_matmul_scalar(&w, nb * bb, rows, k, nv, &mut a, stride),
                             18 => crate::iq3xxs_matmul_scalar(&w, nb * bb, rows, k, nv, &mut a, stride),
-                            _ => crate::iq2s_matmul_scalar(&w, nb * bb, rows, k, nv, &mut a, stride),
+                            22 => crate::iq2s_matmul_scalar(&w, nb * bb, rows, k, nv, &mut a, stride),
+                            _ => crate::iq1m_matmul_scalar(&w, nb * bb, rows, k, nv, &mut a, stride),
                         }
                         unsafe {
                             matmul(ty, &w, nb * bb, rows, xq.view(), nv, b.as_mut_ptr(), stride);
