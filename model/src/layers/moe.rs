@@ -292,7 +292,7 @@ fn use_iqgmm(ty: u32, nv: usize) -> bool {
             if !std::arch::is_aarch64_feature_detected!("i8mm") {
                 return usize::MAX;
             }
-            crate::switches::num("TORC_IQG_MIN").unwrap_or(8).max(2)
+            crate::switches::num("TORC_IQG_MIN").unwrap_or(4).max(2)
         });
         // iqg_on(18): the TORC_IQG switch itself, for IQ3_S
         return (kernels::iqg_on(ty) || ty == 21 && kernels::iqg_on(18)) && nv >= *MIN;

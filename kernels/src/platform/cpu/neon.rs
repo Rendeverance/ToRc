@@ -2574,11 +2574,11 @@ unsafe fn iqg_dotv<const NV: usize, const T: u32>(
     }
 }
 
-/// One block of a grid IQ type T (or IQ3_S, 21) as 16 registers of signed weights (register k holds weights
-/// 16k..16k+15, formed as iqg_dotv / iq3s_dotv form them; IQ1_M's are eight times the weight) and the scale of each run
-/// of 16.
-#[inline]
-unsafe fn iqg_block<const T: u32>(bs: &[u8], q: &mut [int8x16_t; 16], sc: &mut [i32; 16]) {
+/// Group g (32 weights) of a block of a grid IQ type T (or IQ3_S, 21) as two registers of signed weights (weights
+/// 32g..32g+15 and 32g+16..32g+31, formed as iqg_dotv / iq3s_dotv form them; IQ1_M's are eight times the weight) and the
+/// scale of each of the two runs of 16.
+#[inline(always)]
+unsafe fn iqg_group_regs<const T: u32>(bs: &[u8], g: usize) -> ([int8x16_t; 2], [i32; 2]) {
     unsafe {
         const SPREAD: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
         const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
@@ -2589,26 +2589,19 @@ unsafe fn iqg_block<const T: u32>(bs: &[u8], q: &mut [int8x16_t; 16], sc: &mut [
             let l = vld1q_u8(lv);
             vreinterpretq_s8_u8(vsubq_u8(veorq_u8(l, m), m))
         };
-        for g in 0..8 {
-            let s = if T == 21 {
-                // IQ3_S: one scale for the group's 32 weights, as iq3s_dotv uses it
-                let (l, b) = crate::iq3s_group(bs, g);
-                (q[2 * g], q[2 * g + 1]) = (signed(l.as_ptr(), b as u16), signed(l.as_ptr().add(16), (b >> 16) as u16));
-                let sg = crate::iq3s_group_scale(bs, g);
-                (sc[2 * g], sc[2 * g + 1]) = (sg, sg);
-                continue;
-            } else if T == 29 {
-                let (gr, sh, s) = crate::iq1m_parts(bs, g);
-                let v = |a: u64, b: u64| vcombine_s8(vcreate_s8(a), vcreate_s8(b));
-                let w = |i: usize| vaddq_s8(vshlq_n_s8::<3>(v(gr[i], gr[i + 1])), v(sh[i], sh[i + 1]));
-                (q[2 * g], q[2 * g + 1]) = (w(0), w(2));
-                s
-            } else {
-                let (l, b, s) = crate::iqg_group::<T>(bs, g);
-                (q[2 * g], q[2 * g + 1]) = (signed(l.as_ptr(), b as u16), signed(l.as_ptr().add(16), (b >> 16) as u16));
-                s
-            };
-            (sc[2 * g], sc[2 * g + 1]) = (s[0] as i32, s[1] as i32);
+        if T == 21 {
+            // IQ3_S: one scale for the group's 32 weights, as iq3s_dotv uses it
+            let (l, b) = crate::iq3s_group(bs, g);
+            let sg = crate::iq3s_group_scale(bs, g);
+            ([signed(l.as_ptr(), b as u16), signed(l.as_ptr().add(16), (b >> 16) as u16)], [sg, sg])
+        } else if T == 29 {
+            let (gr, sh, s) = crate::iq1m_parts(bs, g);
+            let v = |a: u64, b: u64| vcombine_s8(vcreate_s8(a), vcreate_s8(b));
+            let w = |i: usize| vaddq_s8(vshlq_n_s8::<3>(v(gr[i], gr[i + 1])), v(sh[i], sh[i + 1]));
+            ([w(0), w(2)], [s[0] as i32, s[1] as i32])
+        } else {
+            let (l, b, s) = crate::iqg_group::<T>(bs, g);
+            ([signed(l.as_ptr(), b as u16), signed(l.as_ptr().add(16), (b >> 16) as u16)], [s[0] as i32, s[1] as i32])
         }
     }
 }
@@ -2674,24 +2667,51 @@ unsafe fn gemm_iqg_t<const T: u32>(
             heap.resize(np * 2, vdupq_n_f32(0.0));
             &mut heap
         };
+        // isum[p * 2 + t]: the block's integer sums of tile t, pair p, built up group by group
+        let mut istack = core::mem::MaybeUninit::<[int32x4_t; 128]>::uninit();
+        let mut iheap = Vec::new();
+        let isum: &mut [int32x4_t] = if np <= 64 {
+            crate::zeroed_prefix(&mut istack, np * 2)
+        } else {
+            iheap.resize(np * 2, vdupq_n_s32(0));
+            &mut iheap
+        };
         for r0 in (0..rows).step_by(4) {
             acc.fill(vdupq_n_f32(0.0));
             for b in 0..nb {
                 let blk = |i: usize| core::slice::from_raw_parts(w.as_ptr().add((r0 + i) * row_bytes + b * bb), bb);
-                let mut q = [[vdupq_n_s8(0); 16]; 4];
-                let mut s = [[0i32; 16]; 4];
-                for i in 0..4 {
-                    iqg_block::<T>(blk(i), &mut q[i], &mut s[i]);
-                }
-                // for each tile and run: the A halves, and the scale per lane as [s_i, s_i, s_j, s_j]
-                let mut a = [[[vdupq_n_s8(0); 2]; 16]; 2];
-                let mut sc = [[vdupq_n_s32(0); 16]; 2];
-                for t in 0..2 {
-                    for k in 0..16 {
-                        let (lo, hi) = pair64(q[2 * t][k], q[2 * t + 1][k]);
-                        a[t][k] = [lo, hi];
-                        let sv = [s[2 * t][k], s[2 * t][k], s[2 * t + 1][k], s[2 * t + 1][k]];
-                        sc[t][k] = vld1q_s32(sv.as_ptr());
+                isum.fill(vdupq_n_s32(0));
+                // a group (two runs of 16) at a time: the four rows' weights, the A halves and the scales of its two
+                // runs stay in registers while every pair of vectors goes past
+                for g in 0..8 {
+                    let mut q = [[vdupq_n_s8(0); 2]; 4];
+                    let mut s = [[0i32; 2]; 4];
+                    for i in 0..4 {
+                        (q[i], s[i]) = iqg_group_regs::<T>(blk(i), g);
+                    }
+                    let mut a = [[[vdupq_n_s8(0); 2]; 2]; 2];
+                    let mut sc = [[vdupq_n_s32(0); 2]; 2];
+                    for t in 0..2 {
+                        for h in 0..2 {
+                            let (lo, hi) = pair64(q[2 * t][h], q[2 * t + 1][h]);
+                            a[t][h] = [lo, hi];
+                            let sv = [s[2 * t][h], s[2 * t][h], s[2 * t + 1][h], s[2 * t + 1][h]];
+                            sc[t][h] = vld1q_s32(sv.as_ptr());
+                        }
+                    }
+                    for p in 0..np {
+                        let e = pk.get_unchecked(p * nb + b);
+                        for t in 0..2 {
+                            let is = isum.as_mut_ptr().add(p * 2 + t);
+                            let mut v = *is;
+                            for h in 0..2 {
+                                let k = 2 * g + h;
+                                let m =
+                                    smmla(smmla(vdupq_n_s32(0), a[t][h][0], e.b[2 * k]), a[t][h][1], e.b[2 * k + 1]);
+                                v = vmlaq_s32(v, m, sc[t][h]);
+                            }
+                            *is = v;
+                        }
                     }
                 }
                 let d16 = |s: &[u8]| if T == 21 { u16::from_le_bytes([s[0], s[1]]) } else { crate::iqg_d::<T>(s) };
@@ -2701,13 +2721,8 @@ unsafe fn gemm_iqg_t<const T: u32>(
                 for p in 0..np {
                     let e = pk.get_unchecked(p * nb + b);
                     for t in 0..2 {
-                        let mut isum = vdupq_n_s32(0);
-                        for k in 0..16 {
-                            let m = smmla(smmla(vdupq_n_s32(0), a[t][k][0], e.b[2 * k]), a[t][k][1], e.b[2 * k + 1]);
-                            isum = vmlaq_s32(isum, m, sc[t][k]);
-                        }
                         let ac = acc.as_mut_ptr().add(p * 2 + t);
-                        *ac = vfmaq_f32(*ac, vmulq_f32(dt[t], e.d), vcvtq_f32_s32(isum));
+                        *ac = vfmaq_f32(*ac, vmulq_f32(dt[t], e.d), vcvtq_f32_s32(isum[p * 2 + t]));
                     }
                 }
             }
