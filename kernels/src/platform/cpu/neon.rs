@@ -2574,6 +2574,152 @@ unsafe fn iqg_dotv<const NV: usize, const T: u32>(
     }
 }
 
+/// One block of a grid IQ type T as 16 registers of signed weights (register k holds weights 16k..16k+15, formed as
+/// iqg_dotv forms them; IQ1_M's are eight times the weight) and the scale of each run of 16.
+#[inline]
+unsafe fn iqg_block<const T: u32>(bs: &[u8], q: &mut [int8x16_t; 16], sc: &mut [i32; 16]) {
+    unsafe {
+        const SPREAD: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+        const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let (sp, bit) = (vld1q_u8(SPREAD.as_ptr()), vld1q_u8(BIT.as_ptr()));
+        let signed = |lv: *const u8, bits: u16| {
+            let sv = vreinterpretq_u8_u16(vdupq_n_u16(bits));
+            let m = vtstq_u8(vqtbl1q_u8(sv, sp), bit);
+            let l = vld1q_u8(lv);
+            vreinterpretq_s8_u8(vsubq_u8(veorq_u8(l, m), m))
+        };
+        for g in 0..8 {
+            let s = if T == 29 {
+                let (gr, sh, s) = crate::iq1m_parts(bs, g);
+                let v = |a: u64, b: u64| vcombine_s8(vcreate_s8(a), vcreate_s8(b));
+                let w = |i: usize| vaddq_s8(vshlq_n_s8::<3>(v(gr[i], gr[i + 1])), v(sh[i], sh[i + 1]));
+                (q[2 * g], q[2 * g + 1]) = (w(0), w(2));
+                s
+            } else {
+                let (l, b, s) = crate::iqg_group::<T>(bs, g);
+                (q[2 * g], q[2 * g + 1]) = (signed(l.as_ptr(), b as u16), signed(l.as_ptr().add(16), (b >> 16) as u16));
+                s
+            };
+            (sc[2 * g], sc[2 * g + 1]) = (s[0] as i32, s[1] as i32);
+        }
+    }
+}
+
+/// Rows of a grid IQ type (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ2_S 22 or IQ1_M 29) against many vectors by SMMLA, 4
+/// rows (two 2x2 tiles) a pass, with the vectors packed as for gemm_q6k (pack_q6). Each (row, vector) pair gets
+/// iqg_dotv's integer sum per block (each run's dot by its scale; exact, so the order is free), then acc = fma(d_w *
+/// d_x, float(sum), acc), and the type's final factor at the end. The bits are the same as iqg_matmul. rows must be a
+/// multiple of 4; the outputs go to y[v * y_stride + r].
+///
+/// # Safety
+/// FEAT_I8MM; w holds rows * row_bytes (row_bytes >= nb x the block size); pk is pack_q6 of nv vectors of nb blocks; y
+/// is valid for writes at v * y_stride + r, and nothing else touches those elements during the call.
+#[target_feature(enable = "i8mm")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_iqg(
+    ty: u32,
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    pk: &[PackedQ6],
+    nv: usize,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    assert!(crate::iqg_covers(ty));
+    unsafe {
+        match ty {
+            16 => gemm_iqg_t::<16>(w, row_bytes, rows, pk, nv, nb, y, y_stride),
+            17 => gemm_iqg_t::<17>(w, row_bytes, rows, pk, nv, nb, y, y_stride),
+            18 => gemm_iqg_t::<18>(w, row_bytes, rows, pk, nv, nb, y, y_stride),
+            22 => gemm_iqg_t::<22>(w, row_bytes, rows, pk, nv, nb, y, y_stride),
+            _ => gemm_iqg_t::<29>(w, row_bytes, rows, pk, nv, nb, y, y_stride),
+        }
+    }
+}
+
+#[target_feature(enable = "i8mm")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_iqg_t<const T: u32>(
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    pk: &[PackedQ6],
+    nv: usize,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    let bb = crate::iqg_block_bytes(T);
+    assert!(nv > 0 && rows.is_multiple_of(4) && row_bytes >= nb * bb && pk.len() >= pack_q6_len(nv, nb));
+    assert!(w.len() >= rows * row_bytes);
+    let np = nv.div_ceil(2);
+    unsafe {
+        // acc[p * 2 + t] is tile t (rows r0 + 2t and r0 + 2t + 1) of pair p, lanes [r_i v0, r_i v1, r_j v0, r_j v1]
+        let mut stack = core::mem::MaybeUninit::<[float32x4_t; 128]>::uninit();
+        let mut heap = Vec::new();
+        let acc: &mut [float32x4_t] = if np <= 64 {
+            crate::zeroed_prefix(&mut stack, np * 2)
+        } else {
+            heap.resize(np * 2, vdupq_n_f32(0.0));
+            &mut heap
+        };
+        for r0 in (0..rows).step_by(4) {
+            acc.fill(vdupq_n_f32(0.0));
+            for b in 0..nb {
+                let blk = |i: usize| core::slice::from_raw_parts(w.as_ptr().add((r0 + i) * row_bytes + b * bb), bb);
+                let mut q = [[vdupq_n_s8(0); 16]; 4];
+                let mut s = [[0i32; 16]; 4];
+                for i in 0..4 {
+                    iqg_block::<T>(blk(i), &mut q[i], &mut s[i]);
+                }
+                // for each tile and run: the A halves, and the scale per lane as [s_i, s_i, s_j, s_j]
+                let mut a = [[[vdupq_n_s8(0); 2]; 16]; 2];
+                let mut sc = [[vdupq_n_s32(0); 16]; 2];
+                for t in 0..2 {
+                    for k in 0..16 {
+                        let (lo, hi) = pair64(q[2 * t][k], q[2 * t + 1][k]);
+                        a[t][k] = [lo, hi];
+                        let sv = [s[2 * t][k], s[2 * t][k], s[2 * t + 1][k], s[2 * t + 1][k]];
+                        sc[t][k] = vld1q_s32(sv.as_ptr());
+                    }
+                }
+                let dv = [0, 1, 2, 3].map(|i| crate::f16_to_f32(crate::iqg_d::<T>(blk(i))));
+                let dw = vld1q_f32(dv.as_ptr());
+                let dt = [vzip1q_f32(dw, dw), vzip2q_f32(dw, dw)];
+                for p in 0..np {
+                    let e = pk.get_unchecked(p * nb + b);
+                    for t in 0..2 {
+                        let mut isum = vdupq_n_s32(0);
+                        for k in 0..16 {
+                            let m = smmla(smmla(vdupq_n_s32(0), a[t][k][0], e.b[2 * k]), a[t][k][1], e.b[2 * k + 1]);
+                            isum = vmlaq_s32(isum, m, sc[t][k]);
+                        }
+                        let ac = acc.as_mut_ptr().add(p * 2 + t);
+                        *ac = vfmaq_f32(*ac, vmulq_f32(dt[t], e.d), vcvtq_f32_s32(isum));
+                    }
+                }
+            }
+            let fin = crate::iqg_final(T);
+            for p in 0..np {
+                let (v0, v1) = (2 * p, 2 * p + 1);
+                for t in 0..2 {
+                    let mut o = [0.0f32; 4];
+                    vst1q_f32(o.as_mut_ptr(), acc[p * 2 + t]);
+                    let row = r0 + 2 * t;
+                    *y.add(v0 * y_stride + row) = o[0] * fin;
+                    *y.add(v0 * y_stride + row + 1) = o[2] * fin;
+                    if v1 < nv {
+                        *y.add(v1 * y_stride + row) = o[1] * fin;
+                        *y.add(v1 * y_stride + row + 1) = o[3] * fin;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Rows of Q6_K against nv vectors (x is nv x nb blocks, and vector v's outputs go to y[v * y_stride + r]), a row a
 /// pass, each block unpacked once for up to 8 vectors. Each vector follows q6k_dot_rows' steps (an exact integer sum
 /// per block, then acc = fma(d_w * d_x, float(sum), acc)), so the bits are the same (parity test).

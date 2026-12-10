@@ -296,6 +296,34 @@ fn iq_grid_vector_matches_portable() {
     }
 }
 
+/// ARM with I8MM: the SMMLA grid IQ rows (gemm_iqg, vectors packed by pack_q6) give the portable kernels' bits, every
+/// type, odd vector counts included.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn gemm_iqg_matches_portable() {
+    if !native() || !std::arch::is_aarch64_feature_detected!("i8mm") {
+        return;
+    }
+    use kernels::neon;
+    let mut rng = Rng(0x9e11_4c2b_07d3_51a8);
+    for ty in [16u32, 17, 18, 22, 29] {
+        for (nb, rows) in [(1usize, 4usize), (3, 64), (8, 36)] {
+            let (w, rb) = weights(&mut rng, ty, rows, nb);
+            for nv in [1usize, 2, 3, 4, 5, 8, 9, 16, 17, 40] {
+                let xq = quantized(&mut rng, nv, nb);
+                let mut slow = vec![0f32; nv * rows];
+                portable(ty, &w, rb, rows, xq.view(), nv, &mut slow);
+                let mut pk = vec![neon::PackedQ6::default(); neon::pack_q6_len(nv, nb)];
+                neon::pack_q6(&xq.k, nv, &mut pk);
+                let mut y = vec![0f32; nv * rows];
+                // SAFETY: I8MM checked; rows a multiple of 4; pk is pack_q6 of xq; y holds nv x rows
+                unsafe { neon::gemm_iqg(ty, &w, rb, rows, &pk, nv, nb, y.as_mut_ptr(), rows) };
+                assert_eq!(bits(&y), bits(&slow), "gemm_iqg type {ty} nb {nb} rows {rows} nv {nv}");
+            }
+        }
+    }
+}
+
 /// The correctness check has teeth: Q4_0 products against the IQ4_NL reading of the same bytes (the same block
 /// layout, other values) must fail it.
 #[cfg(any(
@@ -1660,6 +1688,19 @@ fn bench_iq_grid() {
                 let mut y = vec![0f32; nv * rows];
                 let s = time(&mut || portable(ty, &w, rb, rows, xq.view(), nv, &mut y));
                 line += &format!("  scalar {:6.2}  x{:.1}", macs / s / 1e9, s / f);
+            }
+            // ARM with I8MM: the SMMLA rows (gemm_iqg) over the same vectors, packing included
+            #[cfg(target_arch = "aarch64")]
+            if ty != 21 && nv >= 2 && std::arch::is_aarch64_feature_detected!("i8mm") {
+                use kernels::neon;
+                let mut y = vec![0f32; nv * rows];
+                let mut pk = vec![neon::PackedQ6::default(); neon::pack_q6_len(nv, nb)];
+                let g = time(&mut || {
+                    neon::pack_q6(&xq.k, nv, &mut pk);
+                    // SAFETY: I8MM checked; rows a multiple of 4; pk packs xq; y holds nv x rows
+                    unsafe { neon::gemm_iqg(ty, &w, rb, rows, &pk, nv, nb, y.as_mut_ptr(), rows) };
+                });
+                line += &format!("  smmla {:6.2}", macs / g / 1e9);
             }
             println!("{line}  (GMAC/s)");
         }

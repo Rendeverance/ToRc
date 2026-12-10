@@ -280,9 +280,32 @@ pub type Pk6 = kernels::neon::PackedQ6;
 #[cfg(not(target_arch = "aarch64"))]
 pub type Pk6 = u8;
 
-/// Whether Q6_K products over nv vectors go by SMMLA (ARM with FEAT_I8MM, from TORC_MMLA_MIN vectors).
+/// Whether products of a grid IQ type (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S, IQ1_M) over nv vectors go by SMMLA
+/// (kernels::neon::gemm_iqg, the vectors packed as for Q6_K): ARM with FEAT_I8MM and the grid kernels on (TORC_IQG),
+/// from TORC_IQG_MIN vectors (default 8; below that the dot kernels are faster).
+#[allow(unused_variables)]
+fn use_iqgmm(ty: u32, nv: usize) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        static MIN: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            if !std::arch::is_aarch64_feature_detected!("i8mm") {
+                return usize::MAX;
+            }
+            crate::switches::num("TORC_IQG_MIN").unwrap_or(8).max(2)
+        });
+        return kernels::iqg_on(ty) && nv >= *MIN;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// Whether Q6_K products over nv vectors go by SMMLA (ARM with FEAT_I8MM, from TORC_MMLA_MIN vectors), or a grid IQ
+/// type's (use_iqgmm), which takes the same packed vectors.
 #[allow(unused_variables)]
 fn use_q6(ty: u32, nv: usize) -> bool {
+    if use_iqgmm(ty, nv) {
+        return true;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         // TORC_Q6_MIN: the vocabulary head's own threshold (151,936 Q6_K rows, where SMMLA from 2 vectors nearly
@@ -557,6 +580,20 @@ unsafe fn dot_multi_rows(
         let (r4, nb) = (rows / 4 * 4, x.len() / nv);
         unsafe {
             kernels::neon::gemm_q3_lay(lay, r4, pk6, nv, nb, y, y_stride);
+            if r4 < rows {
+                rest_multi(ty, &w[r4 * row_bytes..], row_bytes, rows - r4, x, nv, y.add(r4), y_stride);
+            }
+        }
+        return;
+    }
+    // a grid IQ type with the vectors packed (use_iqgmm): gemm_iqg, with iqg_matmul's bits
+    #[cfg(target_arch = "aarch64")]
+    if !pk6.is_empty() && kernels::iqg_covers(ty) {
+        let (r4, nb) = (rows / 4 * 4, x.len() / nv);
+        unsafe {
+            if r4 > 0 {
+                kernels::neon::gemm_iqg(ty, &w[..r4 * row_bytes], row_bytes, r4, pk6, nv, nb, y, y_stride);
+            }
             if r4 < rows {
                 rest_multi(ty, &w[r4 * row_bytes..], row_bytes, rows - r4, x, nv, y.add(r4), y_stride);
             }
@@ -859,6 +896,13 @@ unsafe fn native_multi(
     // the same definitions the parity tests check the vector kernels against. IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S and IQ1_M
     // have one on both, taken before this point; they come here with TORC_IQG=0, on a CPU without the kernels, or
     // with TORC_MULTI=pervec.
+    // BF16 (GSQ-RCO Qwen4's attention K and V): kernels::bf16_matmul_q8k, the same bits on every CPU
+    if ty == 30 {
+        // SAFETY: as below
+        let ys = unsafe { std::slice::from_raw_parts_mut(y, (nv - 1) * y_stride + rows) };
+        kernels::bf16_matmul_q8k(wr, row_bytes, rows, x.k, nv, ys, y_stride);
+        return true;
+    }
     if matches!(ty, 10 | 16 | 17 | 18 | 22 | 29 | 42) {
         // SAFETY: y[v * y_stride + r] is writable for v < nv and r < rows (this function's contract), so the slice
         // up to the last of them is
