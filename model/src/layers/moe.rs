@@ -325,8 +325,8 @@ fn use_q6(ty: u32, nv: usize) -> bool {
 }
 
 /// use_q6 for a dense matrix: also true for a Q6_K or Q3_K matrix with a laid-out copy (TORC_KLAY_HEAD=1 for the Q6_K
-/// vocabulary head; every layer's own Q3_K matrix with TORC_KLAY, weights::klay_dense_mats) from 4 vectors, whose
-/// products then go through gemm_q6_lay / gemm_q3_lay (1-3 vectors through q6_lay_matmul / q3k_lay_matmul in
+/// vocabulary head; each layer's own Q3_K and Q6_K matrices with TORC_KLAY, weights::klay_dense_mats) from 4 vectors,
+/// whose products then go through gemm_q6_lay / gemm_q3_lay (1-3 vectors through q6_lay_matmul / q3k_lay_matmul in
 /// dot_multi_rows), with the same bits.
 fn use_q6m(m: &Mat, nv: usize) -> bool {
     #[cfg(target_arch = "aarch64")]

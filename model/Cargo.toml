@@ -71,6 +71,10 @@ name = "torc-kl"
 path = "src/bin/dev/torc-kl.rs"
 
 [[bin]]
+name = "torc-kld"
+path = "src/bin/dev/torc-kld.rs"
+
+[[bin]]
 name = "torc-probe"
 path = "src/bin/dev/torc-probe.rs"
 

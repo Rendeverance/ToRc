@@ -800,6 +800,139 @@ unsafe fn iqg_pass<const NV: usize, const VNNI: u8, const T: u32>(
     }
 }
 
+/// Group g of an IQ row block (bs) as the passes above use it: [the 32 unsigned levels, the register whose signs go
+/// onto the activations, the int16 scales (the low 128 bits for weights 0-15, the high for 16-31)]. The values are
+/// the ones iq4xs_pass (T 23), iq3s_pass (T 21) and iqg_pass (the grid types and IQ1_M) make.
+#[inline(always)]
+unsafe fn iq_group_x86<const T: u32>(bs: &[u8], g: usize) -> [__m256i; 3] {
+    unsafe {
+        let one = _mm256_set1_epi8(1);
+        match T {
+            23 => {
+                let m15 = _mm_set1_epi8(15);
+                let lv = _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::IQ4_LEVELS.as_ptr().cast()));
+                let b16 = _mm_loadu_si128(bs.as_ptr().add(8 + 16 * g).cast());
+                let nib = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16::<4>(b16), m15), _mm_and_si128(b16, m15));
+                let q = _mm256_shuffle_epi8(lv, nib);
+                let sc = crate::iq4xs_scales(&bs[..8]);
+                [_mm256_abs_epi8(q), q, _mm256_set1_epi16(sc[g] as i16)]
+            }
+            21 => {
+                let (l, s) = crate::iq3s_group(bs, g);
+                let sv = _mm256_set1_epi16(crate::iq3s_group_scale(bs, g) as i16);
+                [_mm256_loadu_si256(l.as_ptr().cast()), _mm256_or_si256(bits32(s), one), sv]
+            }
+            29 => {
+                let (gr, sh, sc) = crate::iq1m_parts(bs, g);
+                let v = |q: [u64; 4]| _mm256_set_epi64x(q[3] as i64, q[2] as i64, q[1] as i64, q[0] as i64);
+                let g2 = _mm256_add_epi8(v(gr), v(gr));
+                let g8 = _mm256_add_epi8(_mm256_add_epi8(g2, g2), _mm256_add_epi8(g2, g2));
+                let w8 = _mm256_add_epi8(g8, v(sh));
+                [_mm256_abs_epi8(w8), w8, _mm256_set_m128i(_mm_set1_epi16(sc[1]), _mm_set1_epi16(sc[0]))]
+            }
+            _ => {
+                let (l, s, sc) = crate::iqg_group::<T>(bs, g);
+                let sv = _mm256_set_m128i(_mm_set1_epi16(sc[1]), _mm_set1_epi16(sc[0]));
+                [_mm256_loadu_si256(l.as_ptr().cast()), _mm256_or_si256(bits32(s), one), sv]
+            }
+        }
+    }
+}
+
+/// One row (w, nb blocks) of an IQ type unpacked once into gs (8 groups a block, iq_group_x86) and ds (each block's
+/// d), for a row that many passes of vectors go over: each pass then reads them instead of making them again.
+#[inline(always)]
+unsafe fn iq_unpack<const T: u32>(w: *const u8, nb: usize, gs: &mut Vec<[__m256i; 3]>, ds: &mut Vec<f32>) {
+    unsafe {
+        let bb = match T {
+            21 => crate::IQ3_S_BLOCK,
+            23 => crate::IQ4_XS_BLOCK,
+            _ => crate::iqg_block_bytes(T),
+        };
+        gs.clear();
+        ds.clear();
+        for b in 0..nb {
+            let bs = core::slice::from_raw_parts(w.add(b * bb), bb);
+            for g in 0..8 {
+                gs.push(iq_group_x86::<T>(bs, g));
+            }
+            let d16 = if T == 21 || T == 23 { u16::from_le_bytes([bs[0], bs[1]]) } else { crate::iqg_d::<T>(bs) };
+            ds.push(crate::f16_to_f32(d16));
+        }
+    }
+}
+
+/// iq4xs_pass / iq3s_pass / iqg_pass over a row unpacked by iq_unpack: the same steps on the same values, so the same
+/// bits, with the final factor fin (1 for IQ4_XS and IQ3_S, which is exact).
+#[inline(always)]
+unsafe fn iqu_pass<const NV: usize, const VNNI: u8>(
+    gs: &[[__m256i; 3]],
+    ds: &[f32],
+    x: *const BlockQ8K,
+    nb: usize,
+    y: *mut f32,
+    ys: usize,
+    fin: f32,
+) {
+    unsafe {
+        let mut acc = _mm256_setzero_ps();
+        for b in 0..nb {
+            let mut t = [_mm256_setzero_si256(); NV];
+            for g in 0..8 {
+                let [l, sg, sv] = *gs.get_unchecked(8 * b + g);
+                for (v, tv) in t.iter_mut().enumerate() {
+                    let a = _mm256_loadu_si256((*x.add(v * nb + b)).qs.as_ptr().add(32 * g).cast());
+                    let p = _mm256_maddubs_epi16(l, _mm256_sign_epi8(a, sg));
+                    *tv = wssd::<VNNI>(*tv, p, sv);
+                }
+            }
+            acc = _mm256_fmadd_ps(
+                _mm256_mul_ps(_mm256_set1_ps(*ds.get_unchecked(b)), d8s::<NV>(x, nb, b)),
+                _mm256_cvtepi32_ps(totals(&t)),
+                acc,
+            );
+        }
+        store_nv::<NV>(_mm256_mul_ps(acc, _mm256_set1_ps(fin)), y, ys);
+    }
+}
+
+/// Rows of an IQ type (IQ4_XS, IQ3_S, the grid types, IQ1_M) against more than 8 vectors: each row unpacked once
+/// (iq_unpack), then 8 vectors a pass over it (iqu_pass), with each_row's bits.
+#[inline(always)]
+unsafe fn iq_rows_unpacked<const T: u32, const VNNI: u8>(
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: Q8s,
+    nv: usize,
+    y: *mut f32,
+    ys: usize,
+) {
+    let nb = x.len() / nv;
+    let fin = if T == 21 || T == 23 { 1.0 } else { crate::iqg_final(T) };
+    let (mut gs, mut ds) = (Vec::with_capacity(8 * nb), Vec::with_capacity(nb));
+    unsafe {
+        for r in 0..rows {
+            iq_unpack::<T>(w.as_ptr().add(r * row_bytes), nb, &mut gs, &mut ds);
+            let mut v0 = 0;
+            while v0 < nv {
+                let (xs, yr) = (x.k.as_ptr().add(v0 * nb), y.add(v0 * ys + r));
+                match nv - v0 {
+                    1 => iqu_pass::<1, VNNI>(&gs, &ds, xs, nb, yr, ys, fin),
+                    2 => iqu_pass::<2, VNNI>(&gs, &ds, xs, nb, yr, ys, fin),
+                    3 => iqu_pass::<3, VNNI>(&gs, &ds, xs, nb, yr, ys, fin),
+                    4 => iqu_pass::<4, VNNI>(&gs, &ds, xs, nb, yr, ys, fin),
+                    5 => iqu_pass::<5, VNNI>(&gs, &ds, xs, nb, yr, ys, fin),
+                    6 => iqu_pass::<6, VNNI>(&gs, &ds, xs, nb, yr, ys, fin),
+                    7 => iqu_pass::<7, VNNI>(&gs, &ds, xs, nb, yr, ys, fin),
+                    _ => iqu_pass::<8, VNNI>(&gs, &ds, xs, nb, yr, ys, fin),
+                }
+                v0 += 8;
+            }
+        }
+    }
+}
+
 /// Rows of type ty against nv vectors: the K and IQ types (Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S and the grid types
 /// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS) up to 8 a pass, with the float steps done across the vectors (TORC_X86_WIDE=0
 /// makes it 4), and the block-position types up to 4.
@@ -817,6 +950,21 @@ unsafe fn each_row<const VNNI: u8>(
     let nb = x.len() / nv;
     // TORC_X86_WIDE=0: the K and IQ types take 4 vectors a pass
     static WIDE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_X86_WIDE", "0"));
+    // TORC_X86_IQU=0: IQ2_XS, IQ3_XXS, IQ3_S and IQ1_M make each group again for every 8 vectors instead of unpacking
+    // the row once. Those four cost the most to make; for IQ2_XXS, IQ2_S and IQ4_XS reading the unpacked groups back
+    // is slower than making them again in registers.
+    static IQU: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_X86_IQU", "0"));
+    if *WIDE && *IQU && nv > 8 {
+        unsafe {
+            match ty {
+                17 => return iq_rows_unpacked::<17, VNNI>(w, row_bytes, rows, x, nv, y, ys),
+                18 => return iq_rows_unpacked::<18, VNNI>(w, row_bytes, rows, x, nv, y, ys),
+                21 => return iq_rows_unpacked::<21, VNNI>(w, row_bytes, rows, x, nv, y, ys),
+                29 => return iq_rows_unpacked::<29, VNNI>(w, row_bytes, rows, x, nv, y, ys),
+                _ => {}
+            }
+        }
+    }
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);

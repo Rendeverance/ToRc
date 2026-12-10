@@ -877,22 +877,23 @@ impl Weights {
         Ok(mats)
     }
 
-    /// TORC_KLAY=1: the layers' own Q3_K matrices (and a Q3_K output head), as (bytes, rows, cols, type), for the
-    /// same layout as the experts' Q3_K. Not the token embeddings, which are looked up a row at a time.
+    /// TORC_KLAY=1: the layers' own matrices of the laid-out types (Q3_K, Q4_K, Q5_K, Q6_K; and a Q3_K output head), as
+    /// (bytes, rows, cols, type), for the same layout as the experts'. TORC_KLAY_DENSE=0 keeps it to Q3_K. Not the
+    /// token embeddings, which are looked up a row at a time, nor a Q6_K head (TORC_KLAY_HEAD's).
     #[cfg(target_arch = "aarch64")]
     fn klay_dense_mats(&self) -> Vec<(&[u8], usize, usize, u32)> {
-        if !crate::repack::klay_type_on(11) {
-            return Vec::new();
-        }
+        static ALL: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| !crate::switches::is("TORC_KLAY_DENSE", "0"));
         let mut mats = Vec::new();
         for t in &self.file.tensors {
-            if t.ty != 11 || !(t.name.starts_with("blk.") || t.name == "output.weight") {
+            let kind = crate::repack::klay_type_on(t.ty) && (t.ty == 11 || *ALL);
+            if !kind || !(t.name.starts_with("blk.") || t.ty == 11 && t.name == "output.weight") {
                 continue;
             }
             if let Some(r) = self.tensor(&t.name) {
                 let (cols, rows) = r.shape();
                 if rows % 4 == 0 {
-                    mats.push((r.data, rows, cols, 11));
+                    mats.push((r.data, rows, cols, t.ty));
                 }
             }
         }
@@ -942,8 +943,8 @@ impl Weights {
                             }
                         }
                     }
-                    // the layers' own Q3_K matrices too (the DeltaNet gates and the like, in Q3_K_S / Q3_K_M files),
-                    // whose prompts otherwise go a row at a time: laid out once, their mapped pages handed back
+                    // the layers' own K-quant matrices too (the DeltaNet gates and the like), whose products otherwise
+                    // unpack every block on every call: laid out once, their mapped pages handed back
                     let dense = self.klay_dense_mats();
                     if !dense.is_empty() {
                         let t1 = std::time::Instant::now();
@@ -952,7 +953,7 @@ impl Weights {
                             drop_pages(d);
                         }
                         eprintln!(
-                            "klay: {} of the layers' own Q3_K matrices, {:.0} MB in {:.0} ms",
+                            "klay: {} of the layers' own K-quant matrices, {:.0} MB in {:.0} ms",
                             dense.len(),
                             b as f64 / 1e6,
                             t1.elapsed().as_secs_f64() * 1e3
