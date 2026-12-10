@@ -33,7 +33,7 @@ every kernel it fits, then. Starting a kernel from first principles has cost us 
 | 3 | Rows in lanes, 8 at a time (x86) | 8 rows transposed so each int32 lane is a row; a packed panel per thread with VNNI. | Q4_0, Q8_0, IQ4_NL, MXFP4 (`x86_gemm`), Q6_K, Q4_K/Q5_K (`x86::*_gemm8`) |
 | 4 | Laid out at load | Rows copied once at load into the order the kernel reads (4 rows interleaved), same bytes per weight, no unpacking left but a mask and a shift. | ARM: Q4_0 (`q4_0_repack4`, `TORC_Q4X4`), Q8_0 (`q8_0_lay4`), Q4_K/Q5_K, Q6_K, Q3_K (`lay.rs`, `TORC_KLAY`; non-expert matrices too, `TORC_KLAY_DENSE`); IQ3_S as nibbles (`iq3s_lay4`, `TORC_KLAY_IQ3S`: on by itself where the file with the copy still fits in 80% of the RAM, 1.22x the bytes: its odd levels 1-15 with a sign are 16 values, so lossless; one-vector kernel 4.2x, experts -25% on the IQ3 Qwen4, but the copy needs RAM the 32 GB boxes lack beside that model) |
 | 5 | Rows in lanes for decode | 1-3 vectors against 4 laid-out rows, one row per lane, so the scales and the final sums are vector work. | ARM: Q4_0 (`q4x4_matmul`), Q8_0 (`x4_matmul`), Q4_K/Q5_K/Q6_K/Q3_K (`*_lay_matmul`) |
-| 6 | R rows a pass for decode | 2 or 4 rows side by side against one vector, so their loads and sums overlap. Helps where a row is waiting on memory or a long chain; does nothing where the core is busy every cycle. | ARM: Q4_0, Q4_1, IQ4_NL (`*_dot_rows`); `q8_0_dot_rows` exists but is not dispatched; x86: Q4_0 (`x86dot::rows_pass`). Tried on the ARM grid types: 2 rows -3% to +8% by type, 4 rows slower (their decode is bound by its instruction count) |
+| 6 | R rows a pass for decode | 2 or 4 rows side by side against one vector, so their loads and sums overlap. Helps where a row is waiting on memory or a long chain; does nothing where the core is busy every cycle. | ARM: Q4_0, Q4_1, IQ4_NL (`*_dot_rows`); Q8_0 a row at a time on purpose (two rows lose the hardware prefetcher on long rows); x86: Q4_0 (`x86dot::rows_pass`). Tried on the ARM grid types: 2 rows -3% to +8% by type, 4 rows slower (their decode is bound by its instruction count) |
 | 7 | Software prefetch for decode | Ask for the block a few blocks ahead, every 64-byte line. | x86: every `x86mm` pass (`ask_ahead`), `x86dot`, `x86::prefetch_block`; ARM: an option of `q4_0_dot_rows_var` only, off in the engine. Tried on the ARM IQ one-vector kernels (10 Dec, real model): 4 or 8 blocks ahead made the experts 25% slower, 16 no change; the Snapdragon's own prefetcher streams these rows (patch kept in the work notes) |
 | 8 | Groups built in registers | A group's levels go straight from the grid words into a register (`set_epi64x` / `vcombine`), never through a byte array: narrow stores read back as a wide load stall the core. | ARM: grid types and IQ3_S's SMMLA kernel (`iqg_group_regs`); x86: grid types (`iqg_group_reg`), IQ1_M (`iq1m_group_reg`). IQ3_S's 1-4 vector kernels keep the byte array: built in registers they measured slower on both CPUs (ARM -6 to -9%) |
 | 9 | Sign tables | Each 7-bit sign code read as eight bytes of -1 or 1 (`ksigns::KSIGNS64`), one load, then a multiply (ARM) or `sign_epi8` (x86), in place of spreading bits. IQ1_M's four shift bits use a 16-entry table (`SH16`). | ARM and x86: IQ2_XXS, IQ2_XS, IQ3_XXS (ARM since d413a28); x86: IQ1_M shifts |
@@ -54,7 +54,7 @@ apply. A gap is a candidate, not a promise: it has to be measured.
 | Type | ARM prompt (SMMLA, #2) | x86 prompt (#3) | ARM decode (#5 or #6) | ARM decode prefetch (#7) | Laid out at load (#4) |
 |---|---|---|---|---|---|
 | Q4_0 | yes | yes | yes | option, off | ARM yes |
-| Q8_0 | yes | yes | **no** (1 row; `q8_0_dot_rows` not dispatched) | no | ARM layout exists, decode does not use it |
+| Q8_0 | yes | yes | 1 row by design (see below) | no | ARM layout exists, decode does not use it |
 | Q4_1 | **no** | **no** | yes (#6) | no | no |
 | Q5_0, Q5_1 | **no** | **no** | **no** (1 row) | no | no |
 | IQ4_NL | yes | yes | yes (#6) | no | no |
@@ -81,10 +81,11 @@ Ordered by what the models we serve spend their time on.
 3. **x86 prompt kernels for Q3_K, IQ4_XS, IQ3_S and the grid types (#3):** they top out where each 8-vector pass
    rebuilds the groups.
 4. **Q4_1, Q5_0, Q5_1 prompt kernels on both CPUs (#2, #3).**
-5. **ARM Q8_0 decode (#6):** dispatch `q8_0_dot_rows` (Qwen's attention k/v and the DeltaNet output are Q8_0 in
-   Qwen's own files) after measuring it against `q8_0_matmul` over one vector.
-6. **Prefetch for the ARM decode paths (#7)**, measured one type at a time.
-7. **x86 laid-out copies (#4, #5)** for the K-quants, if x86 decode measures short of its memory bandwidth.
+5. **x86 laid-out copies (#4, #5)** for the K-quants, if x86 decode measures short of its memory bandwidth.
+
+Not gaps, by design: ARM Q8_0 decode goes a row at a time because two rows a pass lose the hardware prefetcher on
+long rows (moe.rs `dot_rows`; Flash Next's MTP head and attention are Q8_0), and ARM decode has no software prefetch
+because the hardware's does better (#7). Read the comment at the dispatch before calling something missing.
 
 ## Adding a kernel
 
