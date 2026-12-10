@@ -29,6 +29,7 @@ fn main() {
         eprintln!("usage: torc-run <model.torc> <tokens.int32> [n] [threads|auto] [dump=logits.f32]");
         std::process::exit(2);
     }
+    eprintln!("torc-run: switches {}", model::switches::listed());
     let dump = args.iter().find_map(|a| a.strip_prefix("dump="));
     // block=N: read the tokens in blocks of N (Model::prefill, with every position's logits) rather than one by one.
     // Unset, a run that only needs the last row's logits reads the way the server does, with its block (TORC_BLOCK,

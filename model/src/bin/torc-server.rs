@@ -1253,6 +1253,7 @@ fn main() {
     let asked: usize = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
     let threads = model::pool::init(asked).threads as i32;
     eprintln!("torc-server: threads {threads}{}", if asked == 0 { " (auto: the fastest cores)" } else { "" });
+    eprintln!("torc-server: switches {}", model::switches::listed());
     let ctx: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(8192);
     // each family answers through its own module (serve.rs), chosen by the file's architecture
     let meta = format::read::Model::open(&a[1]).ok().and_then(|f| format::meta::Meta::parse(&f.metadata).ok());

@@ -46,6 +46,18 @@ pub fn num<T: FromStr>(name: &str) -> Option<T> {
     all().read().unwrap().get(name).and_then(|v| v.parse().ok())
 }
 
+/// Every switch set, as NAME=value in name order, or "none". The programs print it when they start, so a log or a
+/// bug report says what the run was given.
+pub fn listed() -> String {
+    let all = all().read().unwrap();
+    let mut v: Vec<String> = all.iter().map(|(k, x)| format!("{k}={x}")).collect();
+    if v.is_empty() {
+        return "none".to_string();
+    }
+    v.sort();
+    v.join(" ")
+}
+
 /// Sets a switch for the rest of the run. For a program that fixes one for the code under it; call it before that
 /// code first runs, since much of it reads its switches once and keeps the answer.
 pub fn set(name: &str, value: &str) {
@@ -72,5 +84,6 @@ mod tests {
         set("TORC_TEST_SWITCH", "fast");
         assert_eq!(num::<usize>("TORC_TEST_SWITCH"), None);
         assert!(!on("TORC_TEST_SWITCH"));
+        assert!(listed().split(' ').any(|s| s == "TORC_TEST_SWITCH=fast"), "{}", listed());
     }
 }
