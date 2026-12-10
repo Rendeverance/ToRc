@@ -276,6 +276,42 @@ static SIGNS64: [u64; 128] = {
     t
 };
 
+/// IQ1_M's shifts for a group from its four shift bits (bit k for weights 8k .. 8k + 7): eight bytes of -1 where the
+/// bit is set and 1 where it is not, so one load gives the register in place of four picks.
+static SH16: [[u64; 4]; 16] = {
+    let mut t = [[0u64; 4]; 16];
+    let mut n = 0;
+    while n < 16 {
+        let mut k = 0;
+        while k < 4 {
+            t[n][k] = if (n >> k) & 1 == 1 { u64::MAX } else { 0x0101_0101_0101_0101 };
+            k += 1;
+        }
+        n += 1;
+    }
+    t
+};
+
+/// IQ1_M group g as [|w|, w, the int16 scale of each run of sixteen (low 128 bits for weights 0-15)], with w = 8 x
+/// grid + shift (never 0) made in a register: crate::iq1m_parts' values, its shifts from SH16 in one load.
+#[inline(always)]
+unsafe fn iq1m_group_reg(blk: &[u8], g: usize) -> [__m256i; 3] {
+    use crate::quant::iq1s_grid::IQ1S_GRID;
+    unsafe {
+        let (h0, h1) = (blk[32 + 2 * g] as usize, blk[33 + 2 * g] as usize);
+        let gr = |k: usize, h: usize| IQ1S_GRID[blk[4 * g + k] as usize | ((h << (8 - 4 * (k % 2))) & 0x700)] as i64;
+        let grid = _mm256_set_epi64x(gr(3, h1), gr(2, h1), gr(1, h0), gr(0, h0));
+        let n = ((h0 >> 3) & 1) | ((h0 >> 6) & 2) | ((h1 >> 1) & 4) | ((h1 >> 4) & 8);
+        let sh = _mm256_loadu_si256(SH16[n].as_ptr().cast());
+        let g2 = _mm256_add_epi8(grid, grid);
+        let g4 = _mm256_add_epi8(g2, g2);
+        let w8 = _mm256_add_epi8(_mm256_add_epi8(g4, g4), sh);
+        let e = u16::from_le_bytes([blk[48 + 2 * (g / 2)], blk[49 + 2 * (g / 2)]]) >> (6 * (g % 2));
+        let (s0, s1) = ((2 * (e & 7) + 1) as i16, (2 * ((e >> 3) & 7) + 1) as i16);
+        [_mm256_abs_epi8(w8), w8, _mm256_set_m128i(_mm_set1_epi16(s1), _mm_set1_epi16(s0))]
+    }
+}
+
 /// Group g of a grid IQ block of type T (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S) as [its 32 levels, -1 or 1 for each
 /// weight's sign, the int16 scale of each run of sixteen (low 128 bits for weights 0-15)]: crate::iqg_group's values,
 /// with the grid words and sign words set into the registers directly, as ggml's AVX2 IQ3_XXS dot does (MIT), so
@@ -837,19 +873,8 @@ unsafe fn iqg_pass<const NV: usize, const VNNI: u8, const T: u32>(
             let bs = core::slice::from_raw_parts(blk, bb);
             let mut t = [_mm256_setzero_si256(); NV];
             for g in 0..8 {
-                let (l, sg, sv) = if T == 29 {
-                    // IQ1_M: w = 8 x grid + shift (never 0) in a register; |w| and the sign of w do the rest
-                    let (gr, sh, sc) = crate::iq1m_parts(bs, g);
-                    let v = |q: [u64; 4]| _mm256_set_epi64x(q[3] as i64, q[2] as i64, q[1] as i64, q[0] as i64);
-                    let g2 = _mm256_add_epi8(v(gr), v(gr));
-                    let g8 = _mm256_add_epi8(_mm256_add_epi8(g2, g2), _mm256_add_epi8(g2, g2));
-                    let w8 = _mm256_add_epi8(g8, v(sh));
-                    // the low 128 bits hold the run of weights 0-15, the high 128 bits weights 16-31
-                    (_mm256_abs_epi8(w8), w8, _mm256_set_m128i(_mm_set1_epi16(sc[1]), _mm_set1_epi16(sc[0])))
-                } else {
-                    let [l, sg, sv] = iqg_group_reg::<T>(bs, g);
-                    (l, sg, sv)
-                };
+                // IQ1_M: |w| and the sign of w do the rest
+                let [l, sg, sv] = if T == 29 { iq1m_group_reg(bs, g) } else { iqg_group_reg::<T>(bs, g) };
                 for (v, tv) in t.iter_mut().enumerate() {
                     let a = _mm256_loadu_si256((*x.add(v * nb + b)).qs.as_ptr().add(32 * g).cast());
                     let p = _mm256_maddubs_epi16(l, _mm256_sign_epi8(a, sg));
@@ -889,14 +914,7 @@ unsafe fn iq_group_x86<const T: u32>(bs: &[u8], g: usize) -> [__m256i; 3] {
                 let sv = _mm256_set1_epi16(crate::iq3s_group_scale(bs, g) as i16);
                 [_mm256_loadu_si256(l.as_ptr().cast()), _mm256_or_si256(bits32(s), one), sv]
             }
-            29 => {
-                let (gr, sh, sc) = crate::iq1m_parts(bs, g);
-                let v = |q: [u64; 4]| _mm256_set_epi64x(q[3] as i64, q[2] as i64, q[1] as i64, q[0] as i64);
-                let g2 = _mm256_add_epi8(v(gr), v(gr));
-                let g8 = _mm256_add_epi8(_mm256_add_epi8(g2, g2), _mm256_add_epi8(g2, g2));
-                let w8 = _mm256_add_epi8(g8, v(sh));
-                [_mm256_abs_epi8(w8), w8, _mm256_set_m128i(_mm_set1_epi16(sc[1]), _mm_set1_epi16(sc[0]))]
-            }
+            29 => iq1m_group_reg(bs, g),
             _ => iqg_group_reg::<T>(bs, g),
         }
     }
