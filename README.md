@@ -88,9 +88,9 @@ on your hardware.
 | Inkling 2 Mini (one box or two) | `inkling2_loop` | its own template's format |
 | Ling-3.0-tiny | `bailingmoe3` | its own template's format |
 
-Quant types: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, IQ4_XS, IQ3_S, Q3_K, Q4_K, Q5_K, Q6_K, MXFP4, and Q2_K, Q2_0,
-IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ1_M through portable kernels that run on any CPU (Q2_K and Q2_0 with vector code
-on x86 and ARM; the others are slower than the types with kernels of their own).
+Quant types: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, Q3_K,
+Q4_K, Q5_K, Q6_K and MXFP4, with vector kernels on x86 and ARM, and Q2_K and Q2_0 through portable kernels (with vector
+code on x86 and ARM).
 
 Any GGUF of a supported architecture should work, including fine-tunes and abliterated versions, as long as its quant
 types are in the list. The app checks before converting that the model will run and tells you why if it won't;
