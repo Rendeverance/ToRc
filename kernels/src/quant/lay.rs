@@ -237,3 +237,37 @@ pub fn iq3s_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
         }
     }
 }
+
+/// The 16 values a laid-out IQ3_XXS nibble n stands for: the grid's eight levels (4, 12, .. 52 and 62) by n & 7,
+/// negative when bit 3 is set. IQ3_XXS's grid holds only these eight, so with its sign every weight is one of the 16,
+/// and the nibble loses nothing.
+pub const IQ3XXS_LAY_LEVELS: [i8; 16] = [4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62];
+
+/// Lays out 4 IQ3_XXS rows the way iq3s_lay4 lays out IQ3_S (the same block of IQ3S_LAY_BLOCK bytes: fp16 d, the
+/// eight 4-bit scale exponents two to a byte, group g's in bits 4(g % 2) of byte 2 + g / 2, then the nibbles), for
+/// neon::iq3xxs_lay_matmul. The integers, scales and d are the source's, so products over it have its bits.
+pub fn iq3xxs_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
+    let bb = crate::IQ3_XXS_BLOCK;
+    assert!(src.len() >= 3 * row_bytes + nb * bb && out.len() >= 4 * nb * IQ3S_LAY_BLOCK);
+    for r in 0..4 {
+        for b in 0..nb {
+            let bs = &src[r * row_bytes + b * bb..r * row_bytes + (b + 1) * bb];
+            let o = &mut out[(r * nb + b) * IQ3S_LAY_BLOCK..(r * nb + b + 1) * IQ3S_LAY_BLOCK];
+            o[..2].copy_from_slice(&bs[..2]);
+            o[2..6].fill(0);
+            for g in 0..8 {
+                let aux = u32::from_le_bytes([bs[66 + 4 * g], bs[67 + 4 * g], bs[68 + 4 * g], bs[69 + 4 * g]]);
+                o[2 + g / 2] |= ((aux >> 28) as u8) << (4 * (g % 2));
+                let (l, s, _) = crate::iqg_group::<18>(bs, g);
+                let code = |e: usize| {
+                    let n = IQ3XXS_LAY_LEVELS[..8].iter().position(|&v| v as u8 == l[e]);
+                    let n = n.unwrap_or_else(|| panic!("IQ3_XXS level {} is not one of the grid's eight", l[e]));
+                    n as u8 | ((((s >> e) & 1) as u8) << 3)
+                };
+                for j in 0..16 {
+                    o[6 + 16 * g + j] = code(j) | code(16 + j) << 4;
+                }
+            }
+        }
+    }
+}

@@ -167,6 +167,9 @@ pub trait MmlaBlock {
     /// MIN means the block has an fp16 min m after its scale (Q4_1), so m x the activations' sum is added, on its own
     /// accumulators as q4_1_dotv keeps it.
     const MIN: bool = false;
+    /// E8M0 means the scale is one E8M0 byte at the block's start (MXFP4), halved as crate::e8m0_half does, not an
+    /// fp16.
+    const E8M0: bool = false;
     /// # Safety
     /// p must be valid for SIZE bytes.
     unsafe fn load(p: *const u8) -> (int8x16_t, int8x16_t);
@@ -271,6 +274,24 @@ impl MmlaBlock for IQ4NL {
         unsafe {
             let lv = vld1q_s8(IQ4NL_LEVELS.as_ptr());
             let q = vld1q_u8(p.add(2));
+            (vqtbl1q_s8(lv, vandq_u8(q, vdupq_n_u8(15))), vqtbl1q_s8(lv, vshrq_n_u8::<4>(q)))
+        }
+    }
+}
+
+/// MXFP4 (17-byte blocks: one E8M0 scale byte, 16 bytes of nibbles): the nibbles looked up in MXFP4_LEVELS (ggml's
+/// doubled E2M1 values) and the scale halved, as mxfp4_dotv takes them, so the bits are mxfp4_matmul's (gpt-oss's
+/// experts).
+pub struct MXFP4;
+impl MmlaBlock for MXFP4 {
+    const SIZE: usize = crate::MXFP4_BLOCK;
+    const BIAS: bool = false;
+    const E8M0: bool = true;
+    #[inline]
+    unsafe fn load(p: *const u8) -> (int8x16_t, int8x16_t) {
+        unsafe {
+            let lv = vld1q_s8(crate::MXFP4_LEVELS.as_ptr());
+            let q = vld1q_u8(p.add(1));
             (vqtbl1q_s8(lv, vandq_u8(q, vdupq_n_u8(15))), vqtbl1q_s8(lv, vshrq_n_u8::<4>(q)))
         }
     }
@@ -453,8 +474,13 @@ unsafe fn gemm_mmla_tiles<B: MmlaBlock, const T: usize>(
                         let mut mk = [vdupq_n_f32(0.0); T];
                         let mut a = [[vdupq_n_s8(0); 4]; T];
                         for q in 0..T / 2 {
-                            let hv = [h(4 * q, 0), h(4 * q + 1, 0), h(4 * q + 2, 0), h(4 * q + 3, 0)];
-                            let d = fcvtl(vld1_u16(hv.as_ptr()));
+                            let d = if B::E8M0 {
+                                let e: [f32; 4] = core::array::from_fn(|i| crate::e8m0_half(*at(4 * q + i)));
+                                vld1q_f32(e.as_ptr())
+                            } else {
+                                let hv = [h(4 * q, 0), h(4 * q + 1, 0), h(4 * q + 2, 0), h(4 * q + 3, 0)];
+                                fcvtl(vld1_u16(hv.as_ptr()))
+                            };
                             dk[2 * q] = vzip1q_f32(d, d);
                             dk[2 * q + 1] = vzip2q_f32(d, d);
                             if B::MIN {
@@ -2557,6 +2583,22 @@ unsafe fn iq3s_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize
 /// FEAT_DotProd; y[v * y_stride + r] must be writable for v < nv and r < rows. (The sizes are asserted.)
 #[target_feature(enable = "dotprod")]
 pub unsafe fn iq3s_lay_matmul(lay: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y: *mut f32, y_stride: usize) {
+    unsafe { lay_matmul_t::<21>(lay, rows, x, nv, y, y_stride) }
+}
+
+/// Rows of IQ3_XXS laid out by iq3xxs_lay4 against 1-3 vectors, as iq3s_lay_matmul over IQ3XXS_LAY_LEVELS, then
+/// iqg_dotv's final factor (1/4), so the bits are iqg_matmul's (parity test).
+///
+/// # Safety
+/// As iq3s_lay_matmul.
+#[target_feature(enable = "dotprod")]
+pub unsafe fn iq3xxs_lay_matmul(lay: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y: *mut f32, y_stride: usize) {
+    unsafe { lay_matmul_t::<18>(lay, rows, x, nv, y, y_stride) }
+}
+
+#[inline]
+#[target_feature(enable = "dotprod")]
+unsafe fn lay_matmul_t<const T: u32>(lay: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y: *mut f32, y_stride: usize) {
     let nb = x.len() / nv.max(1);
     let rb = nb * IQ3S_LAY_BLOCK;
     assert!((1..=3).contains(&nv) && x.len() == nv * nb && rows.is_multiple_of(4) && lay.len() >= rows * rb);
@@ -2564,20 +2606,28 @@ pub unsafe fn iq3s_lay_matmul(lay: &[u8], rows: usize, x: &[BlockQ8K], nv: usize
         for r in 0..rows {
             let (wr, yr) = (lay.as_ptr().add(r * rb), y.add(r));
             match nv {
-                1 => iq3s_lay_dotv::<1>(wr, x.as_ptr(), nb, yr, y_stride),
-                2 => iq3s_lay_dotv::<2>(wr, x.as_ptr(), nb, yr, y_stride),
-                _ => iq3s_lay_dotv::<3>(wr, x.as_ptr(), nb, yr, y_stride),
+                1 => iq3s_lay_dotv::<1, T>(wr, x.as_ptr(), nb, yr, y_stride),
+                2 => iq3s_lay_dotv::<2, T>(wr, x.as_ptr(), nb, yr, y_stride),
+                _ => iq3s_lay_dotv::<3, T>(wr, x.as_ptr(), nb, yr, y_stride),
             }
         }
     }
 }
 
-/// iq3s_lay_matmul's pass: one laid-out row (w) against NV vectors (x, nb blocks each) into y[v * y_stride].
+/// iq3s_lay_matmul's pass: one laid-out row (w) of IQ3_S (T 21) or IQ3_XXS (18) against NV vectors (x, nb blocks
+/// each) into y[v * y_stride].
 #[inline]
 #[target_feature(enable = "dotprod")]
-unsafe fn iq3s_lay_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize, y: *mut f32, y_stride: usize) {
+unsafe fn iq3s_lay_dotv<const NV: usize, const T: u32>(
+    w: *const u8,
+    x: *const BlockQ8K,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
     unsafe {
-        let (m4, lv) = (vdupq_n_u8(15), vld1q_s8(IQ3S_LAY_LEVELS.as_ptr()));
+        let levels = if T == 18 { IQ3XXS_LAY_LEVELS.as_ptr() } else { IQ3S_LAY_LEVELS.as_ptr() };
+        let (m4, lv) = (vdupq_n_u8(15), vld1q_s8(levels));
         let mut acc = [0f32; NV];
         for b in 0..nb {
             let blk = w.add(b * IQ3S_LAY_BLOCK);
@@ -2605,8 +2655,9 @@ unsafe fn iq3s_lay_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: u
                 acc[v] = (fd * xb.d).mul_add(vaddvq_s32(si) as f32, acc[v]);
             }
         }
+        // IQ3_XXS: iqg_dotv's final factor; IQ3_S has none
         for v in 0..NV {
-            *y.add(v * y_stride) = acc[v];
+            *y.add(v * y_stride) = if T == 18 { acc[v] * crate::iqg_final(18) } else { acc[v] };
         }
     }
 }
@@ -2796,9 +2847,10 @@ unsafe fn iqg_group_regs<const T: u32>(bs: &[u8], g: usize) -> ([int8x16_t; 2], 
                 let sg = (((bs[4 + g / 2] >> (4 * (g % 2))) & 15) as i32 | (((sh >> (2 * g)) & 3) << 4)) - 32;
                 ([lo, hi], [sg, sg])
             }
-            IQ3S_LAID => {
-                // IQ3_S laid out as nibbles (iq3s_lay4): IQ4_XS's lookup over IQ3_S's 16 signed levels, its scale 2s + 1
-                let lv = vld1q_s8(IQ3S_LAY_LEVELS.as_ptr());
+            IQ3S_LAID | IQ3XXS_LAID => {
+                // IQ3_S or IQ3_XXS laid out as nibbles (iq3s_lay4, iq3xxs_lay4): IQ4_XS's lookup over the type's 16
+                // signed levels, its scale 2s + 1
+                let lv = vld1q_s8(if T == IQ3XXS_LAID { IQ3XXS_LAY_LEVELS.as_ptr() } else { IQ3S_LAY_LEVELS.as_ptr() });
                 let q = vld1q_u8(bs.as_ptr().add(6 + 16 * g));
                 let (lo, hi) = (vqtbl1q_s8(lv, vandq_u8(q, vdupq_n_u8(15))), vqtbl1q_s8(lv, vshrq_n_u8::<4>(q)));
                 let sg = 1 + 2 * ((bs[2 + g / 2] >> (4 * (g % 2))) & 15) as i32;
@@ -2857,8 +2909,9 @@ pub unsafe fn gemm_iqg(
     }
 }
 
-/// gemm_iqg's type number for IQ3_S laid out by iq3s_lay4 (not a ggml type).
+/// gemm_iqg's type numbers for IQ3_S and IQ3_XXS laid out by iq3s_lay4 / iq3xxs_lay4 (not ggml types).
 const IQ3S_LAID: u32 = 121;
+const IQ3XXS_LAID: u32 = 118;
 
 /// gemm_iqg over IQ3_S rows laid out by iq3s_lay4 (lay: rows / 4 groups of 4 * nb * IQ3S_LAY_BLOCK bytes, row r at r *
 /// nb * IQ3S_LAY_BLOCK), with gemm_iqg's bits for the source rows: the same integers, scales and d.
@@ -2878,6 +2931,24 @@ pub unsafe fn gemm_iq3s_lay(
     unsafe { gemm_iqg_t::<IQ3S_LAID>(lay, nb * IQ3S_LAY_BLOCK, rows, pk, nv, nb, y, y_stride) }
 }
 
+/// gemm_iqg over IQ3_XXS rows laid out by iq3xxs_lay4, with gemm_iqg's bits for the source rows (its final factor
+/// included).
+///
+/// # Safety
+/// As gemm_iqg, with lay in place of w.
+#[target_feature(enable = "i8mm")]
+pub unsafe fn gemm_iq3xxs_lay(
+    lay: &[u8],
+    rows: usize,
+    pk: &[PackedQ6],
+    nv: usize,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    unsafe { gemm_iqg_t::<IQ3XXS_LAID>(lay, nb * IQ3S_LAY_BLOCK, rows, pk, nv, nb, y, y_stride) }
+}
+
 #[target_feature(enable = "i8mm")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn gemm_iqg_t<const T: u32>(
@@ -2892,11 +2963,11 @@ unsafe fn gemm_iqg_t<const T: u32>(
 ) {
     // the types whose group has one scale for both its runs: d at the block's start, no final factor
     let plain = T == 21 || T == 23 || T == IQ3S_LAID;
-    let one_scale = plain || T == 16 || T == 18;
+    let one_scale = plain || T == 16 || T == 18 || T == IQ3XXS_LAID;
     let bb = match T {
         21 => crate::IQ3_S_BLOCK,
         23 => crate::IQ4_XS_BLOCK,
-        IQ3S_LAID => IQ3S_LAY_BLOCK,
+        IQ3S_LAID | IQ3XXS_LAID => IQ3S_LAY_BLOCK,
         _ => crate::iqg_block_bytes(T),
     };
     assert!(nv > 0 && rows.is_multiple_of(4) && row_bytes >= nb * bb && pk.len() >= pack_q6_len(nv, nb));
@@ -2977,7 +3048,11 @@ unsafe fn gemm_iqg_t<const T: u32>(
                     }
                 }
             }
-            let fin = if plain { 1.0 } else { crate::iqg_final(T) };
+            let fin = match T {
+                _ if plain => 1.0,
+                IQ3XXS_LAID => crate::iqg_final(18),
+                _ => crate::iqg_final(T),
+            };
             for p in 0..np {
                 let (v0, v1) = (2 * p, 2 * p + 1);
                 for t in 0..2 {
@@ -3530,7 +3605,7 @@ unsafe fn gemm_q45k_t<const FIVE: bool>(
     }
 }
 
-pub use crate::lay::{IQ3S_LAY_BLOCK, IQ3S_LAY_LEVELS, iq3s_lay4};
+pub use crate::lay::{IQ3S_LAY_BLOCK, IQ3S_LAY_LEVELS, IQ3XXS_LAY_LEVELS, iq3s_lay4, iq3xxs_lay4};
 pub use crate::lay::{Q3_LAY_BYTES, Q6_LAY_BYTES, q3k_lay4, q6_lay4, q45k_lay_bytes, q45k_lay4};
 
 /// Q5_K: each operand's fifth bit (bit 4) is ORed in from the sub-block's fifth-bit register h (tile t's operand n is

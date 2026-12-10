@@ -180,8 +180,11 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             // IQ4_XS SAFETY: as above
             return unsafe { kernels::neon::iq4xs_matmul(w, rb, y.len(), x.k, 1, y.as_mut_ptr(), y.len()) };
         }
-        // a laid-out copy of these rows (TORC_KLAY_IQ3S=1) goes through iq3s_lay_matmul, with the same bits
-        if ty == 21 && unsafe { klay_matmul(ty, &w[..y.len() * rb], y.len(), x, 1, y.as_mut_ptr(), y.len()) } {
+        // a nibble copy of these rows (repack::iq3_nibbles) goes through iq3s_lay_matmul / iq3xxs_lay_matmul, with the
+        // same bits
+        if (ty == 21 || ty == 18)
+            && unsafe { klay_matmul(ty, &w[..y.len() * rb], y.len(), x, 1, y.as_mut_ptr(), y.len()) }
+        {
             return;
         }
         if ty == 21 && *KQ {
@@ -429,11 +432,16 @@ fn use_mmla(ty: u32, nv: usize) -> bool {
         // Q5_0 and Q5_1: neon::Q50 / Q51, bit-identical to q5_0_matmul / dm_matmul (parity test); TORC_MMLA_Q5=0 keeps
         // them on the dot kernels
         static Q5: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_MMLA_Q5", "0"));
+        // MXFP4 (gpt-oss's experts): neon::MXFP4, bit-identical to mxfp4_matmul (parity test); TORC_MMLA_MXFP4=0 keeps
+        // it on the dot kernels
+        static MX: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| !crate::switches::is("TORC_MMLA_MXFP4", "0"));
         return (((ty == kernels::GGML_Q4_0 && !grouped(nv))
             || ty == 8
             || ty == 20
             || ty == 3 && *Q41
-            || (ty == 6 || ty == 7) && *Q5)
+            || (ty == 6 || ty == 7) && *Q5
+            || ty == 39 && *MX)
             && nv >= (*MIN).max(2)
             && *ON)
             || nv >= 4 && q4x4(ty, nv);
@@ -610,11 +618,13 @@ unsafe fn dot_multi_rows(
         let (r4, nb) = (rows / 4 * 4, x.len() / nv);
         unsafe {
             if r4 > 0 {
-                // a laid-out copy of IQ3_S rows (repack::iq3s_on) goes through gemm_iq3s_lay, with the same bits
-                let lay = (ty == 21 && crate::repack::klay_on())
+                // a nibble copy of IQ3_S or IQ3_XXS rows (repack::iq3_nibbles) goes through gemm_iq3s_lay /
+                // gemm_iq3xxs_lay, with the same bits
+                let lay = ((ty == 21 || ty == 18) && crate::repack::klay_on())
                     .then(|| crate::repack::find(&w[..r4 * row_bytes], r4))
                     .flatten();
                 match lay {
+                    Some(lay) if ty == 18 => kernels::neon::gemm_iq3xxs_lay(lay, r4, pk6, nv, nb, y, y_stride),
                     Some(lay) => kernels::neon::gemm_iq3s_lay(lay, r4, pk6, nv, nb, y, y_stride),
                     None => kernels::neon::gemm_iqg(ty, &w[..r4 * row_bytes], row_bytes, r4, pk6, nv, nb, y, y_stride),
                 }
@@ -644,7 +654,7 @@ unsafe fn dot_multi_rows(
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if !pk.is_empty() && (ty == kernels::GGML_Q4_0 || matches!(ty, 3 | 6 | 7 | 8 | 20)) {
+    if !pk.is_empty() && (ty == kernels::GGML_Q4_0 || matches!(ty, 3 | 6 | 7 | 8 | 20 | 39)) {
         let r4 = rows / 4 * 4;
         let nb = x.len() / nv;
         unsafe {
@@ -658,6 +668,8 @@ unsafe fn dot_multi_rows(
                     kernels::neon::gemm_mmla_packed::<kernels::neon::Q50>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
                 } else if ty == 7 {
                     kernels::neon::gemm_mmla_packed::<kernels::neon::Q51>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
+                } else if ty == 39 {
+                    kernels::neon::gemm_mmla_packed::<kernels::neon::MXFP4>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
                 } else if ty == 20 {
                     kernels::neon::gemm_mmla_packed::<kernels::neon::IQ4NL>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
                 } else {
@@ -850,8 +862,9 @@ unsafe fn dot_multi_rows(
         });
         let wr = &w[..rows * row_bytes];
         // a laid-out copy of these K-quant rows (TORC_KLAY=1) goes through q45k_lay_matmul / q6_lay_matmul /
-        // q3k_lay_matmul for 1-3 vectors, and of IQ3_S rows (TORC_KLAY_IQ3S=1) iq3s_lay_matmul, with the same bits
-        if matches!(ty, 11..=14 | 21) && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) } {
+        // q3k_lay_matmul for 1-3 vectors, and of IQ3_S / IQ3_XXS rows (repack::iq3_nibbles) iq3s_lay_matmul /
+        // iq3xxs_lay_matmul, with the same bits
+        if matches!(ty, 11..=14 | 18 | 21) && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) } {
             return;
         }
         if *MODE == 1 && (matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 21 | 23) || kernels::iqg_on(ty)) {
@@ -896,7 +909,8 @@ unsafe fn dot_multi_rows(
 /// As for dot_multi_rows.
 #[cfg(target_arch = "aarch64")]
 unsafe fn klay_matmul(ty: u32, w: &[u8], rows: usize, x: Q8s, nv: usize, y: *mut f32, y_stride: usize) -> bool {
-    if !(matches!(ty, 11..=14 | 21) && (1..=3).contains(&nv) && rows.is_multiple_of(4) && crate::repack::klay_on()) {
+    if !(matches!(ty, 11..=14 | 18 | 21) && (1..=3).contains(&nv) && rows.is_multiple_of(4) && crate::repack::klay_on())
+    {
         return false;
     }
     match crate::repack::find(w, rows) {
@@ -904,6 +918,8 @@ unsafe fn klay_matmul(ty: u32, w: &[u8], rows: usize, x: Q8s, nv: usize, y: *mut
         Some(lay) => unsafe {
             if ty == 21 {
                 kernels::neon::iq3s_lay_matmul(lay, rows, x.k, nv, y, y_stride)
+            } else if ty == 18 {
+                kernels::neon::iq3xxs_lay_matmul(lay, rows, x.k, nv, y, y_stride)
             } else if ty == 14 {
                 kernels::neon::q6_lay_matmul(lay, rows, x.k, nv, y, y_stride)
             } else if ty == 11 {

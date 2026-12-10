@@ -213,40 +213,43 @@ pub fn klay_kind(ty: u32) -> Option<(usize, usize)> {
         12 => Some((Q4_K_BLOCK, q45k_lay_bytes(false))),
         13 => Some((Q5_K_BLOCK, q45k_lay_bytes(true))),
         14 => Some((Q6_K_BLOCK, Q6_LAY_BYTES)),
-        // IQ3_S as nibbles (lay.rs iq3s_lay4): the 4 rows one after another, each of its own laid-out blocks
+        // IQ3_S and IQ3_XXS as nibbles (lay.rs iq3s_lay4, iq3xxs_lay4): the 4 rows one after another, each of its own
+        // laid-out blocks
         21 => Some((kernels::IQ3_S_BLOCK, 4 * kernels::neon::IQ3S_LAY_BLOCK)),
+        18 => Some((kernels::IQ3_XXS_BLOCK, 4 * kernels::neon::IQ3S_LAY_BLOCK)),
         _ => None,
     }
 }
 
-/// Whether matrices of type ty are laid out: it must be a klay_kind; for Q6_K, TORC_KLAY_Q6 must not be 0; IQ3_S as
-/// iq3s_on says.
+/// Whether matrices of type ty are laid out: it must be a klay_kind; for Q6_K, TORC_KLAY_Q6 must not be 0; IQ3_S and
+/// IQ3_XXS as iq3_nibbles says.
 #[cfg(target_arch = "aarch64")]
 pub fn klay_type_on(ty: u32) -> bool {
     static Q6: LazyLock<bool> = LazyLock::new(|| crate::switches::get("TORC_KLAY_Q6").as_deref() != Some("0"));
-    klay_kind(ty).is_some() && (ty != 14 || *Q6) && (ty != 21 || iq3s_on())
+    klay_kind(ty).is_some() && (ty != 14 || *Q6) && (ty != 21 && ty != 18 || iq3_nibbles())
 }
 
 #[cfg(target_arch = "aarch64")]
-static IQ3S_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IQ3_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// What the load found for IQ3_S's laid-out copy (weights.rs): whether the model still fits with it in place of the
-/// IQ3_S matrices. Call it before the first layer is laid out.
+/// What the load found for the IQ3_S and IQ3_XXS nibble copies (weights.rs): whether the model still fits with them in
+/// place of those matrices. Call it before the first layer is laid out.
 #[cfg(target_arch = "aarch64")]
-pub fn set_iq3s_room(fits: bool) {
-    IQ3S_ROOM.store(fits, Ordering::Relaxed);
+pub fn set_iq3_room(fits: bool) {
+    IQ3_ROOM.store(fits, Ordering::Relaxed);
 }
 
-/// Whether IQ3_S matrices are laid out as nibbles: TORC_KLAY_IQ3S=1 or 0 decides; unset, only when the load found room
-/// for the copy (1.22x the source), since it lives beside the mapped file until the originals' pages are handed back.
+/// Whether IQ3_S and IQ3_XXS matrices are laid out as nibbles: TORC_KLAY_IQ3=1 or 0 decides; unset, only when the
+/// load found room for the copies (1.22x the IQ3_S source, 1.37x the IQ3_XXS), since they live beside the mapped file
+/// until the originals' pages are handed back.
 #[cfg(target_arch = "aarch64")]
-pub fn iq3s_on() -> bool {
-    static SET: LazyLock<Option<bool>> = LazyLock::new(|| match crate::switches::get("TORC_KLAY_IQ3S").as_deref() {
+pub fn iq3_nibbles() -> bool {
+    static SET: LazyLock<Option<bool>> = LazyLock::new(|| match crate::switches::get("TORC_KLAY_IQ3").as_deref() {
         Some("1") => Some(true),
         Some("0") => Some(false),
         _ => None,
     });
-    SET.unwrap_or_else(|| IQ3S_ROOM.load(Ordering::Relaxed))
+    SET.unwrap_or_else(|| IQ3_ROOM.load(Ordering::Relaxed))
 }
 
 /// 4 rows of type ty (a klay_kind), laid out.
@@ -257,6 +260,7 @@ fn lay4(ty: u32, src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
         14 => kernels::neon::q6_lay4(src, row_bytes, nb, out),
         11 => kernels::neon::q3k_lay4(src, row_bytes, nb, out),
         21 => kernels::neon::iq3s_lay4(src, row_bytes, nb, out),
+        18 => kernels::neon::iq3xxs_lay4(src, row_bytes, nb, out),
         _ => unreachable!("klay type {ty}"),
     }
 }

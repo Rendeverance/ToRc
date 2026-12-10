@@ -649,10 +649,11 @@ impl Weights {
         if crate::repack::klay_on() && w.cache.is_none() {
             w.klay = (0..w.file.experts.len()).map(|_| std::sync::OnceLock::new()).collect();
             eprintln!("klay: on, each layer's experts laid out at its first use");
-            // IQ3_S as nibbles (repack::iq3s_on): when TORC_KLAY_IQ3S is unset, only if what this machine touches,
-            // with the copies in place of its IQ3_S matrices, still fits the way the mapping is judged to (80% of the
-            // installed memory). A pipeline machine (pipe::own_layers) counts its own layers: their IQ3_S, and their
-            // share of the file plus 1 GB for the embeddings and the head, as the expert cache's budget does
+            // IQ3_S and IQ3_XXS as nibbles (repack::iq3_nibbles): when TORC_KLAY_IQ3 is unset, only if what this
+            // machine touches, with the copies in place of those matrices, still fits the way the mapping is judged to
+            // (80% of the installed memory). A pipeline machine (pipe::own_layers) counts its own layers: their IQ3
+            // matrices, and their share of the file plus 1 GB for the embeddings and the head, as the expert cache's
+            // budget does
             #[cfg(target_arch = "aarch64")]
             {
                 let nl = w.file.blocks.iter().map(|b| b.layer + 1).max().unwrap_or(1).max(1) as usize;
@@ -665,32 +666,41 @@ impl Weights {
                         (w.file.resident.bytes + w.file.expert_region.bytes) * k / nl as u64 + (1 << 30)
                     }
                 };
-                let iq3s: u64 = w
-                    .file
-                    .experts
-                    .iter()
-                    .filter(|x| mine(x.layer))
-                    .map(|x| {
-                        let one: u64 = x
-                            .pack
-                            .pieces()
-                            .into_iter()
-                            .filter(|m| m.ty == 21 && m.rows % 4 == 0)
-                            .map(|m| m.rows as u64 * (m.cols as u64 / kernels::QK as u64) * kernels::IQ3_S_BLOCK as u64)
-                            .sum();
-                        one * x.n_expert as u64
-                    })
-                    .sum();
-                if iq3s > 0 {
-                    let (lb, sb) = (kernels::neon::IQ3S_LAY_BLOCK as u64, kernels::IQ3_S_BLOCK as u64);
-                    let extra = iq3s * (lb - sb) / sb;
+                // the bytes of this machine's expert matrices of type ty (bb bytes a block)
+                let of = |ty: u32, bb: usize| -> u64 {
+                    w.file
+                        .experts
+                        .iter()
+                        .filter(|x| mine(x.layer))
+                        .map(|x| {
+                            let one: u64 = x
+                                .pack
+                                .pieces()
+                                .into_iter()
+                                .filter(|m| m.ty == ty && m.rows % 4 == 0)
+                                .map(|m| m.rows as u64 * (m.cols as u64 / kernels::QK as u64) * bb as u64)
+                                .sum();
+                            one * x.n_expert as u64
+                        })
+                        .sum()
+                };
+                let (s3, x3) = (of(21, kernels::IQ3_S_BLOCK), of(18, kernels::IQ3_XXS_BLOCK));
+                if s3 + x3 > 0 {
+                    let lb = kernels::neon::IQ3S_LAY_BLOCK as u64;
+                    let grow = |bytes: u64, sb: usize| bytes * (lb - sb as u64) / sb as u64;
+                    let extra = grow(s3, kernels::IQ3_S_BLOCK) + grow(x3, kernels::IQ3_XXS_BLOCK);
                     let room = total_phys().is_some_and(|t| touched + extra <= t / 10 * 8);
-                    crate::repack::set_iq3s_room(room);
+                    crate::repack::set_iq3_room(room);
+                    let kinds = match (s3 > 0, x3 > 0) {
+                        (true, true) => "IQ3_S and IQ3_XXS",
+                        (true, false) => "IQ3_S",
+                        _ => "IQ3_XXS",
+                    };
                     eprintln!(
-                        "klay: IQ3_S experts as nibbles {} ({} MB more than the {} MB of IQ3_S{}{})",
-                        if crate::repack::iq3s_on() { "on" } else { "off" },
+                        "klay: {kinds} experts as nibbles {} ({} MB more than the {} MB of {kinds}{}{})",
+                        if crate::repack::iq3_nibbles() { "on" } else { "off" },
                         extra >> 20,
-                        iq3s >> 20,
+                        (s3 + x3) >> 20,
                         own.map_or(String::new(), |(a, b)| format!(" in layers {a}-{b}")),
                         if room { "" } else { "; no room for it" }
                     );
