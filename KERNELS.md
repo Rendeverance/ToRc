@@ -32,12 +32,16 @@ every kernel it fits, then. Starting a kernel from first principles has cost us 
 | 5 | Rows in lanes for decode | 1-3 vectors against 4 laid-out rows, one row per lane, so the scales and the final sums are vector work. | ARM: Q4_0 (`q4x4_matmul`), Q8_0 (`x4_matmul`), Q4_K/Q5_K/Q6_K/Q3_K (`*_lay_matmul`) |
 | 6 | R rows a pass for decode | 2 or 4 rows side by side against one vector, so their loads and sums overlap. Helps where a row is waiting on memory or a long chain; does nothing where the core is busy every cycle. | ARM: Q4_0, Q4_1, IQ4_NL (`*_dot_rows`); `q8_0_dot_rows` exists but is not dispatched; x86: Q4_0 (`x86dot::rows_pass`). Tried on the ARM grid types: 2 rows -3% to +8% by type, 4 rows slower (their decode is bound by its instruction count) |
 | 7 | Software prefetch for decode | Ask for the block a few blocks ahead, every 64-byte line. | x86: every `x86mm` pass (`ask_ahead`), `x86dot`, `x86::prefetch_block`; ARM: an option of `q4_0_dot_rows_var` only, off in the engine |
-| 8 | Groups built in registers | A group's levels go straight from the grid words into a register (`set_epi64x` / `vcombine`), never through a byte array: narrow stores read back as a wide load stall the core. | ARM: grid types and IQ3_S (`iqg_group_regs`); x86: grid types (`iqg_group_reg`), IQ1_M (`iq1m_group_reg`) |
+| 8 | Groups built in registers | A group's levels go straight from the grid words into a register (`set_epi64x` / `vcombine`), never through a byte array: narrow stores read back as a wide load stall the core. | ARM: grid types and IQ3_S's SMMLA kernel (`iqg_group_regs`); x86: grid types (`iqg_group_reg`), IQ1_M (`iq1m_group_reg`). IQ3_S's 1-4 vector kernels keep the byte array: built in registers they measured slower on both CPUs (ARM -6 to -9%) |
 | 9 | Sign tables | Each 7-bit sign code read as eight bytes of -1 or 1 (`ksigns::KSIGNS64`), one load, then a multiply (ARM) or `sign_epi8` (x86), in place of spreading bits. IQ1_M's four shift bits use a 16-entry table (`SH16`). | ARM and x86: IQ2_XXS, IQ2_XS, IQ3_XXS (ARM since d413a28); x86: IQ1_M shifts |
 | 10 | One scale, one multiply | Where a group of 32 has one scale, both halves are summed first and multiplied once (exact in int32). | ARM SMMLA (IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_XS); ARM decode (the same four); x86 needs none (one `wssd` a group already) |
 | 11 | Rows unpacked once for many passes (x86) | For more than 8 vectors, each row's groups are unpacked once into registers kept in memory, and every 8-vector pass reads them. | x86: IQ2_XS, IQ3_XXS, IQ3_S, IQ1_M (`iq_rows_unpacked`, `TORC_X86_IQU`) |
 | 12 | VNNI | `vpdpbusd` / `vpdpwssd` where the CPU has AVX-VNNI or AVX512-VNNI (on 256-bit registers). | x86: every kernel through `dp` / `wssd` |
 | 13 | Signed activations, unsigned weights | Weights kept unsigned (or as levels), the sign or the offset moved to the activations or taken off afterwards with the block sums, so one `maddubs` / `sdot` does the work. | x86 and ARM: Q4_0, Q4_1, Q5_x, MXFP4, Q3_K, IQ types |
+| 14 | Words in one load | A 32-bit field read with one unaligned load, not built from four indexed bytes: the compiler keeps the four byte loads and stitches them (the ARM IQ3_XXS group spent about 8 of its 58 instructions on it). Measure per type: it is not always a win. | ARM `iqg_group_regs` for IQ2_XXS and IQ3_XXS (IQ2_S, IQ3_S measured slower with it); x86 not measured yet |
+
+Read the compiled loop (`cargo rustc --release -p torc-kernels --lib -- --emit asm`, then find the function by the
+tables it loads and the `.loc` source lines) before guessing what a kernel spends its time on.
 
 ## Where each trick is missing
 
@@ -80,6 +84,9 @@ Ordered by what the models we serve spend their time on.
 
 ## Adding a kernel
 
+0. **Know what the model runs.** `torc info model.torc` lists each expert matrix's type. A file named for one quant
+   can keep its experts in others (the GSQ-RCO "IQ3_XXS" Qwen4 has IQ2_XXS gate/up and IQ3_S down experts, no
+   IQ3_XXS ones), so speed up the kernels its time goes to.
 1. **Find the nearest kernel** in the tables above: same block shape, same kind of levels (nibbles, grid, K-quant
    scales). Copy its structure, not just its maths.
 2. **List the tricks it should get** from the table, for both CPUs. Write them in the commit or the PR.

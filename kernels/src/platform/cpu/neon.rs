@@ -2420,7 +2420,8 @@ unsafe fn iq3s_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize
             let bs = core::slice::from_raw_parts(blk, crate::IQ3_S_BLOCK);
             let sc: [i32; 8] = core::array::from_fn(|g| crate::iq3s_group_scale(bs, g));
             let (sc0, sc1) = (vld1q_s32(sc.as_ptr()), vld1q_s32(sc.as_ptr().add(4)));
-            // the signed levels: (level ^ m) - m, with m all ones where the sign bit is set
+            // the signed levels: (level ^ m) - m, with m all ones where the sign bit is set (through iq3s_group's
+            // byte array: building them in registers, as gemm_iqg does, measured slower here)
             let mut q = [vdupq_n_s8(0); 16];
             for g in 0..8 {
                 let (l, s) = crate::iq3s_group(bs, g);
@@ -2577,7 +2578,16 @@ unsafe fn iqg_group_regs<const T: u32>(bs: &[u8], g: usize) -> ([int8x16_t; 2], 
         // scales, without its byte array: narrow stores read back as a wide load stall the core)
         use crate::quant::{iq2s_grid::IQ2S_GRID, iq2xs_grid::IQ2XS_GRID, iq2xxs_grid::IQ2XXS_GRID};
         use crate::quant::{iq3s_grid::IQ3S_GRID, iq3xxs_grid::IQ3XXS_GRID, ksigns::KSIGNS64};
-        let word = |at: usize| u32::from_le_bytes([bs[at], bs[at + 1], bs[at + 2], bs[at + 3]]);
+        // IQ2_XXS's and IQ3_XXS's words in one load (from four bytes the compiler keeps four loads and stitches them);
+        // the other types measured slower that way and keep the four bytes
+        let word = |at: usize| {
+            if T == 16 || T == 18 {
+                assert!(at + 4 <= bs.len());
+                u32::from_le(core::ptr::read_unaligned(bs.as_ptr().add(at).cast::<u32>()))
+            } else {
+                u32::from_le_bytes([bs[at], bs[at + 1], bs[at + 2], bs[at + 3]])
+            }
+        };
         let u = |a: u64, b: u64| vcombine_u8(vcreate_u8(a), vcreate_u8(b));
         let w2 = |a: u32, b: u32| a as u64 | (b as u64) << 32;
         let pair = |lo: uint8x16_t, hi: uint8x16_t, s: u32| [signed(lo, s as u16), signed(hi, (s >> 16) as u16)];
