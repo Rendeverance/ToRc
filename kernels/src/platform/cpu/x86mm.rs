@@ -258,6 +258,77 @@ unsafe fn bits32(m: u32) -> __m256i {
     }
 }
 
+/// The 128 seven-bit sign codes of IQ2_XXS, IQ2_XS and IQ3_XXS (KSIGNS_IQ2XS: the seven bits and their parity) as
+/// eight bytes each, -1 where the weight is negative and 1 elsewhere, so four table reads give the register
+/// _mm256_sign_epi8 takes (ggml's keven_signs_q2xs, MIT).
+static SIGNS64: [u64; 128] = {
+    let mut t = [0u64; 128];
+    let mut k = 0;
+    while k < 128 {
+        let s = k as u32 | ((k as u32).count_ones() & 1) << 7;
+        let mut j = 0;
+        while j < 8 {
+            t[k] |= (if (s >> j) & 1 == 1 { 0xff } else { 1 }) << (8 * j);
+            j += 1;
+        }
+        k += 1;
+    }
+    t
+};
+
+/// Group g of a grid IQ block of type T (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S) as [its 32 levels, -1 or 1 for each
+/// weight's sign, the int16 scale of each run of sixteen (low 128 bits for weights 0-15)]: crate::iqg_group's values,
+/// with the grid words and sign words set into the registers directly, as ggml's AVX2 IQ3_XXS dot does (MIT), so
+/// nothing goes through memory on the way.
+#[inline(always)]
+unsafe fn iqg_group_reg<const T: u32>(blk: &[u8], g: usize) -> [__m256i; 3] {
+    use crate::quant::iq3xxs_grid::IQ3XXS_GRID;
+    use crate::quant::{iq2s_grid::IQ2S_GRID, iq2xs_grid::IQ2XS_GRID, iq2xxs_grid::IQ2XXS_GRID};
+    unsafe {
+        let word = |at: usize| u32::from_le_bytes([blk[at], blk[at + 1], blk[at + 2], blk[at + 3]]);
+        let q64 = |a: u64, b: u64, c: u64, d: u64| _mm256_set_epi64x(d as i64, c as i64, b as i64, a as i64);
+        let s4 = |c: u32| {
+            let s = |k: u32| SIGNS64[((c >> (7 * k)) & 127) as usize];
+            q64(s(0), s(1), s(2), s(3))
+        };
+        let runs = |a: i16, b: i16| _mm256_set_m128i(_mm_set1_epi16(b), _mm_set1_epi16(a));
+        match T {
+            16 => {
+                let (a0, a1) = (word(2 + 8 * g), word(6 + 8 * g));
+                let gr = |k: u32| IQ2XXS_GRID[((a0 >> (8 * k)) & 255) as usize];
+                let ls = (2 * (a1 >> 28) + 1) as i16;
+                [q64(gr(0), gr(1), gr(2), gr(3)), s4(a1), _mm256_set1_epi16(ls)]
+            }
+            17 => {
+                let e = blk[66 + g];
+                let q = |k: usize| u16::from_le_bytes([blk[2 + 2 * (4 * g + k)], blk[3 + 2 * (4 * g + k)]]) as usize;
+                let (q0, q1, q2, q3) = (q(0), q(1), q(2), q(3));
+                let s = |q: usize| SIGNS64[q >> 9];
+                [
+                    q64(IQ2XS_GRID[q0 & 511], IQ2XS_GRID[q1 & 511], IQ2XS_GRID[q2 & 511], IQ2XS_GRID[q3 & 511]),
+                    q64(s(q0), s(q1), s(q2), s(q3)),
+                    runs((2 * (e & 15) + 1) as i16, (2 * (e >> 4) + 1) as i16),
+                ]
+            }
+            18 => {
+                let aux = word(66 + 4 * g);
+                let gr = |i: usize| IQ3XXS_GRID[blk[2 + 8 * g + i] as usize] as i32;
+                let l = _mm256_set_epi32(gr(7), gr(6), gr(5), gr(4), gr(3), gr(2), gr(1), gr(0));
+                [l, s4(aux), _mm256_set1_epi16((2 * (aux >> 28) + 1) as i16)]
+            }
+            _ => {
+                let (h, e) = (blk[66 + g] as usize, blk[74 + g]);
+                let gr = |k: usize| IQ2S_GRID[blk[2 + 4 * g + k] as usize | ((h << (8 - 2 * k)) & 0x300)];
+                [
+                    q64(gr(0), gr(1), gr(2), gr(3)),
+                    _mm256_or_si256(bits32(word(34 + 4 * g)), _mm256_set1_epi8(1)),
+                    runs((1 + 2 * (e & 15)) as i16, (1 + 2 * (e >> 4)) as i16),
+                ]
+            }
+        }
+    }
+}
+
 /// One row (w) of Q8_0 (K = 0), Q4_1 (1), IQ4_NL (2), Q5_1 (3), Q5_0 (4) or MXFP4 (5) against NV vectors (x, nb blocks
 /// each), into y[v * ys]: q8_0_dotv / q4_1_dotv / iq4nl_dotv, with both halves of a block of 256 in one register.
 /// Q5_0's weights are unpacked to q - 16 (exactly a Q8_0 weight under the same scale) and then go Q8_0's way. MXFP4's
@@ -757,7 +828,6 @@ unsafe fn iqg_pass<const NV: usize, const VNNI: u8, const T: u32>(
     ys: usize,
 ) {
     unsafe {
-        let one = _mm256_set1_epi8(1);
         let bb = crate::iqg_block_bytes(T);
         let mut acc = _mm256_setzero_ps();
         let ahead = lookahead_blocks(NV);
@@ -767,22 +837,19 @@ unsafe fn iqg_pass<const NV: usize, const VNNI: u8, const T: u32>(
             let bs = core::slice::from_raw_parts(blk, bb);
             let mut t = [_mm256_setzero_si256(); NV];
             for g in 0..8 {
-                let (l, sg, sc) = if T == 29 {
+                let (l, sg, sv) = if T == 29 {
                     // IQ1_M: w = 8 x grid + shift (never 0) in a register; |w| and the sign of w do the rest
                     let (gr, sh, sc) = crate::iq1m_parts(bs, g);
                     let v = |q: [u64; 4]| _mm256_set_epi64x(q[3] as i64, q[2] as i64, q[1] as i64, q[0] as i64);
                     let g2 = _mm256_add_epi8(v(gr), v(gr));
                     let g8 = _mm256_add_epi8(_mm256_add_epi8(g2, g2), _mm256_add_epi8(g2, g2));
                     let w8 = _mm256_add_epi8(g8, v(sh));
-                    (_mm256_abs_epi8(w8), w8, sc)
+                    // the low 128 bits hold the run of weights 0-15, the high 128 bits weights 16-31
+                    (_mm256_abs_epi8(w8), w8, _mm256_set_m128i(_mm_set1_epi16(sc[1]), _mm_set1_epi16(sc[0])))
                 } else {
-                    // the group's levels straight into a register, built where they are used (crate::iqg_group)
-                    let (l, s, sc) = crate::iqg_group::<T>(bs, g);
-                    // -1 where the weight is negative, else 1
-                    (_mm256_loadu_si256(l.as_ptr().cast()), _mm256_or_si256(bits32(s), one), sc)
+                    let [l, sg, sv] = iqg_group_reg::<T>(bs, g);
+                    (l, sg, sv)
                 };
-                // the low 128 bits hold the run of weights 0-15, the high 128 bits weights 16-31
-                let sv = _mm256_set_m128i(_mm_set1_epi16(sc[1]), _mm_set1_epi16(sc[0]));
                 for (v, tv) in t.iter_mut().enumerate() {
                     let a = _mm256_loadu_si256((*x.add(v * nb + b)).qs.as_ptr().add(32 * g).cast());
                     let p = _mm256_maddubs_epi16(l, _mm256_sign_epi8(a, sg));
@@ -830,11 +897,7 @@ unsafe fn iq_group_x86<const T: u32>(bs: &[u8], g: usize) -> [__m256i; 3] {
                 let w8 = _mm256_add_epi8(g8, v(sh));
                 [_mm256_abs_epi8(w8), w8, _mm256_set_m128i(_mm_set1_epi16(sc[1]), _mm_set1_epi16(sc[0]))]
             }
-            _ => {
-                let (l, s, sc) = crate::iqg_group::<T>(bs, g);
-                let sv = _mm256_set_m128i(_mm_set1_epi16(sc[1]), _mm_set1_epi16(sc[0]));
-                [_mm256_loadu_si256(l.as_ptr().cast()), _mm256_or_si256(bits32(s), one), sv]
-            }
+            _ => iqg_group_reg::<T>(bs, g),
         }
     }
 }
@@ -1110,6 +1173,17 @@ pub unsafe fn matmul(ty: u32, w: &[u8], row_bytes: usize, rows: usize, x: Q8s, n
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SIGNS64 is ggml's sign table byte for byte: -1 where KSIGNS_IQ2XS has the bit, 1 elsewhere.
+    #[test]
+    fn signs64_match_ksigns() {
+        for (k, &v) in SIGNS64.iter().enumerate() {
+            let s = crate::quant::ksigns::KSIGNS_IQ2XS[k];
+            for j in 0..8 {
+                assert_eq!((v >> (8 * j)) as u8, if (s >> j) & 1 == 1 { 0xff } else { 1 }, "code {k} byte {j}");
+            }
+        }
+    }
 
     /// The grid IQ types (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S) give exactly the portable kernels' bits, for 1 to 9 and 17
     /// vectors, through matmul (VNNI where this CPU has it) and through the AVX2 form.
