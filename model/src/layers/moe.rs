@@ -423,8 +423,12 @@ fn use_mmla(ty: u32, nv: usize) -> bool {
         static MIN: std::sync::LazyLock<usize> =
             std::sync::LazyLock::new(|| crate::switches::num("TORC_MMLA_MIN").unwrap_or(16));
         // IQ4_NL (Flash Next): neon::IQ4NL, bit-identical (parity test) (and Q4_0 over a repacked copy from 4 vectors,
-        // since gemm_q4x4 takes the packed vectors too)
-        return (((ty == kernels::GGML_Q4_0 && !grouped(nv)) || ty == 8 || ty == 20) && nv >= (*MIN).max(2) && *ON)
+        // since gemm_q4x4 takes the packed vectors too). Q4_1 (Qwen 3.6's expert down) with TORC_MMLA_Q41=1:
+        // neon::Q41, bit-identical to q4_1_matmul (parity test)
+        static Q41: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_MMLA_Q41"));
+        return (((ty == kernels::GGML_Q4_0 && !grouped(nv)) || ty == 8 || ty == 20 || ty == 3 && *Q41)
+            && nv >= (*MIN).max(2)
+            && *ON)
             || nv >= 4 && q4x4(ty, nv);
     }
     #[allow(unreachable_code)]
@@ -633,7 +637,7 @@ unsafe fn dot_multi_rows(
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if !pk.is_empty() && (ty == kernels::GGML_Q4_0 || ty == 8 || ty == 20) {
+    if !pk.is_empty() && (ty == kernels::GGML_Q4_0 || ty == 8 || ty == 20 || ty == 3) {
         let r4 = rows / 4 * 4;
         let nb = x.len() / nv;
         unsafe {
@@ -641,6 +645,8 @@ unsafe fn dot_multi_rows(
                 let w4 = &w[..r4 * row_bytes];
                 if ty == 8 {
                     kernels::neon::gemm_mmla_packed::<kernels::neon::Q80>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
+                } else if ty == 3 {
+                    kernels::neon::gemm_mmla_packed::<kernels::neon::Q41>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
                 } else if ty == 20 {
                     kernels::neon::gemm_mmla_packed::<kernels::neon::IQ4NL>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
                 } else {

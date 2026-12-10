@@ -164,9 +164,28 @@ unsafe fn pair64(a: int8x16_t, b: int8x16_t) -> (int8x16_t, int8x16_t) {
 pub trait MmlaBlock {
     const SIZE: usize;
     const BIAS: bool;
+    /// MIN means the block has an fp16 min m after its scale (Q4_1), so m x the activations' sum is added, on its own
+    /// accumulators as q4_1_dotv keeps it.
+    const MIN: bool = false;
     /// # Safety
     /// p must be valid for SIZE bytes.
     unsafe fn load(p: *const u8) -> (int8x16_t, int8x16_t);
+}
+
+/// Q4_1 (20-byte blocks: fp16 d, fp16 m, 16 bytes of nibbles): the nibbles unsigned, no bias, and m x the activations'
+/// sum on accumulators of its own (Qwen 3.6's Q4_0 experts' down matrices).
+pub struct Q41;
+impl MmlaBlock for Q41 {
+    const SIZE: usize = Q4_1_BLOCK;
+    const BIAS: bool = false;
+    const MIN: bool = true;
+    #[inline]
+    unsafe fn load(p: *const u8) -> (int8x16_t, int8x16_t) {
+        unsafe {
+            let q = vld1q_u8(p.add(4));
+            (vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(15))), vreinterpretq_s8_u8(vshrq_n_u8::<4>(q)))
+        }
+    }
 }
 
 pub struct Q40;
@@ -352,6 +371,17 @@ unsafe fn gemm_mmla_tiles<B: MmlaBlock, const T: usize>(
             heap.resize(np * 8 * T, vdupq_n_f32(0.0));
             &mut heap
         };
+        // B::MIN (Q4_1): accm holds m x the activations' sum the same way, added to acc's total at the end
+        let mut mstack = core::mem::MaybeUninit::<[float32x4_t; 1024]>::uninit();
+        let mut mheap = Vec::new();
+        let accm: &mut [float32x4_t] = if !B::MIN {
+            &mut []
+        } else if np * 8 * T <= 1024 {
+            crate::zeroed_prefix(&mut mstack, np * 8 * T)
+        } else {
+            mheap.resize(np * 8 * T, vdupq_n_f32(0.0));
+            &mut mheap
+        };
         // the pairs go a panel at a time (TORC_MMLA_PANEL pairs, default 16; 0 takes them all at once), so a panel's
         // sums stay in L1 across all the blocks instead of streaming through it (with many vectors, as in a prompt's
         // dense products), at the cost of unpacking the rows' blocks again for each panel. The order of every sum is
@@ -361,20 +391,29 @@ unsafe fn gemm_mmla_tiles<B: MmlaBlock, const T: usize>(
         let panel = if *PANEL == 0 { np } else { (*PANEL).min(np) };
         for r0 in (0..rows).step_by(2 * T) {
             acc.fill(vdupq_n_f32(0.0));
+            accm.fill(vdupq_n_f32(0.0));
             for p0 in (0..np).step_by(panel) {
                 let p1 = (p0 + panel).min(np);
                 for b in 0..nb {
                     for k in 0..8 {
                         let at = |i: usize| w.as_ptr().add((r0 + i) * row_bytes + (b * 8 + k) * B::SIZE);
-                        // each tile's scales as [d_i d_i d_j d_j], widened 4 at a time (FCVTL, exact, as f16_to_f32)
-                        let h = |i: usize| u16::from_le_bytes([*at(i), *at(i).add(1)]);
+                        // each tile's scales as [d_i d_i d_j d_j], widened 4 at a time (FCVTL, exact, as f16_to_f32);
+                        // the mins the same way from byte 2
+                        let h = |i: usize, o: usize| u16::from_le_bytes([*at(i).add(o), *at(i).add(o + 1)]);
                         let mut dk = [vdupq_n_f32(0.0); T];
+                        let mut mk = [vdupq_n_f32(0.0); T];
                         let mut a = [[vdupq_n_s8(0); 4]; T];
                         for q in 0..T / 2 {
-                            let hv = [h(4 * q), h(4 * q + 1), h(4 * q + 2), h(4 * q + 3)];
+                            let hv = [h(4 * q, 0), h(4 * q + 1, 0), h(4 * q + 2, 0), h(4 * q + 3, 0)];
                             let d = fcvtl(vld1_u16(hv.as_ptr()));
                             dk[2 * q] = vzip1q_f32(d, d);
                             dk[2 * q + 1] = vzip2q_f32(d, d);
+                            if B::MIN {
+                                let mv = [h(4 * q, 2), h(4 * q + 1, 2), h(4 * q + 2, 2), h(4 * q + 3, 2)];
+                                let m = fcvtl(vld1_u16(mv.as_ptr()));
+                                mk[2 * q] = vzip1q_f32(m, m);
+                                mk[2 * q + 1] = vzip2q_f32(m, m);
+                            }
                         }
                         for t in 0..T {
                             let (li, hi) = B::load(at(2 * t));
@@ -396,6 +435,10 @@ unsafe fn gemm_mmla_tiles<B: MmlaBlock, const T: usize>(
                                     s = vsubq_s32(s, bias);
                                 }
                                 *ac.add(t) = vfmaq_f32(*ac.add(t), vmulq_f32(dk[t], q.d), vcvtq_f32_s32(s));
+                                if B::MIN {
+                                    let am = accm.as_mut_ptr().add((p * 8 + k) * T + t);
+                                    *am = vfmaq_f32(*am, vmulq_f32(mk[t], q.d), vcvtq_f32_s32(q.sum));
+                                }
                             }
                         }
                     }
@@ -404,11 +447,15 @@ unsafe fn gemm_mmla_tiles<B: MmlaBlock, const T: usize>(
             for p in 0..np {
                 let (v0, v1) = (2 * p, 2 * p + 1);
                 for t in 0..T {
-                    let a = |k: usize| acc[(p * 8 + k) * T + t];
-                    let r = vaddq_f32(
-                        vaddq_f32(vaddq_f32(a(0), a(4)), vaddq_f32(a(2), a(6))),
-                        vaddq_f32(vaddq_f32(a(1), a(5)), vaddq_f32(a(3), a(7))),
-                    );
+                    let fold = |s: &[float32x4_t]| {
+                        let a = |k: usize| s[(p * 8 + k) * T + t];
+                        vaddq_f32(
+                            vaddq_f32(vaddq_f32(a(0), a(4)), vaddq_f32(a(2), a(6))),
+                            vaddq_f32(vaddq_f32(a(1), a(5)), vaddq_f32(a(3), a(7))),
+                        )
+                    };
+                    // q4_1_dotv's last step: the d sums' total plus the m sums' total
+                    let r = if B::MIN { vaddq_f32(fold(acc), fold(accm)) } else { fold(acc) };
                     let mut o = [0.0f32; 4];
                     vst1q_f32(o.as_mut_ptr(), r);
                     let row = r0 + 2 * t;
