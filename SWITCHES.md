@@ -165,6 +165,7 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_TRACE` | diagnostic | `1`: one line per layer about the hidden state (to see where two runs part) |
 | `TORC_DUMP` | diagnostic | a folder: each layer's state written there as `<layer>.f32`, to compare with a reference |
 | `TORC_TRACE_ROUTES` | diagnostic | `1`: each token's best six experts with their router logits |
+| `TORC_DUMP_ROUTER` | diagnostic | a folder: each layer's router logits for a block written there as `router<layer>.f32` (rows of tokens), to compare expert choices with a reference |
 | `TORC_ROUTER_F32` | diagnostic | `1`: router logits from an f32 copy of the router, a test of the fp16 copy's rounding (changes the bits) |
 | `TORC_BENCH_NT`, `TORC_BENCH_OFF` | diagnostic | the kernel benches in `kernels/tests`: threads, and the first CPU they are pinned from |
 | `TORC_METRICS` | diagnostic | server per-request timings |

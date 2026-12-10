@@ -1747,6 +1747,12 @@ fn moe_tokens_inner(
     if !ly.router32.is_empty() {
         logits_f32(ly, xn, dm, ne, n, &mut logits);
     }
+    // TORC_DUMP_ROUTER=dir: the block's router logits as dir/router<layer>.f32, n rows of ne (the last block per layer
+    // wins), to compare the experts a port picks with the ones a reference picks
+    if let Some(dir) = crate::switches::get("TORC_DUMP_ROUTER") {
+        let b: Vec<u8> = logits[..n * ne].iter().flat_map(|a| a.to_le_bytes()).collect();
+        let _ = std::fs::write(format!("{dir}/router{}.f32", ly.layer), b);
+    }
     let mut routes: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
     {
         let (lp, rp) = (SyncPtr::new(&mut logits), SyncPtr::new(&mut routes));
