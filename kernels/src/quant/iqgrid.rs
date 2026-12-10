@@ -70,8 +70,9 @@ pub fn iqg_d<const T: u32>(blk: &[u8]) -> u16 {
     }
 }
 
-/// Group g (weights 32g .. 32g + 31) of block blk of type T: its 32 unsigned levels, its 32 sign bits (bit e set: weight e is negative), and the scales of its two runs of sixteen. Small enough
-/// to stay in registers, so the passes build each group where they use it.
+/// Group g (weights 32g .. 32g + 31) of block blk of type T: its 32 unsigned levels, its 32 sign bits (bit e set:
+/// weight e is negative), and the scales of its two runs of sixteen. Small enough to stay in registers, so the
+/// passes build each group where they use it.
 #[inline(always)]
 pub fn iqg_group<const T: u32>(blk: &[u8], g: usize) -> ([u8; 32], u32, [i16; 2]) {
     let word = |at: usize| u32::from_le_bytes([blk[at], blk[at + 1], blk[at + 2], blk[at + 3]]);
