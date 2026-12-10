@@ -2700,6 +2700,14 @@ unsafe fn iqg_group_regs<const T: u32>(bs: &[u8], g: usize) -> ([int8x16_t; 2], 
                 let sg = (((bs[4 + g / 2] >> (4 * (g % 2))) & 15) as i32 | (((sh >> (2 * g)) & 3) << 4)) - 32;
                 ([lo, hi], [sg, sg])
             }
+            IQ3S_LAID => {
+                // IQ3_S laid out as nibbles (iq3s_lay4): IQ4_XS's lookup over IQ3_S's 16 signed levels, its scale 2s + 1
+                let lv = vld1q_s8(IQ3S_LAY_LEVELS.as_ptr());
+                let q = vld1q_u8(bs.as_ptr().add(6 + 16 * g));
+                let (lo, hi) = (vqtbl1q_s8(lv, vandq_u8(q, vdupq_n_u8(15))), vqtbl1q_s8(lv, vshrq_n_u8::<4>(q)));
+                let sg = 1 + 2 * ((bs[2 + g / 2] >> (4 * (g % 2))) & 15) as i32;
+                ([lo, hi], [sg, sg])
+            }
             29 => {
                 let (gr, sh, s) = crate::iq1m_parts(bs, g);
                 let v = |a: u64, b: u64| vcombine_s8(vcreate_s8(a), vcreate_s8(b));
@@ -2753,6 +2761,27 @@ pub unsafe fn gemm_iqg(
     }
 }
 
+/// gemm_iqg's type number for IQ3_S laid out by iq3s_lay4 (not a ggml type).
+const IQ3S_LAID: u32 = 121;
+
+/// gemm_iqg over IQ3_S rows laid out by iq3s_lay4 (lay: rows / 4 groups of 4 * nb * IQ3S_LAY_BLOCK bytes, row r at r *
+/// nb * IQ3S_LAY_BLOCK), with gemm_iqg's bits for the source rows: the same integers, scales and d.
+///
+/// # Safety
+/// As gemm_iqg, with lay in place of w.
+#[target_feature(enable = "i8mm")]
+pub unsafe fn gemm_iq3s_lay(
+    lay: &[u8],
+    rows: usize,
+    pk: &[PackedQ6],
+    nv: usize,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    unsafe { gemm_iqg_t::<IQ3S_LAID>(lay, nb * IQ3S_LAY_BLOCK, rows, pk, nv, nb, y, y_stride) }
+}
+
 #[target_feature(enable = "i8mm")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn gemm_iqg_t<const T: u32>(
@@ -2766,11 +2795,12 @@ unsafe fn gemm_iqg_t<const T: u32>(
     y_stride: usize,
 ) {
     // the types whose group has one scale for both its runs: d at the block's start, no final factor
-    let plain = T == 21 || T == 23;
+    let plain = T == 21 || T == 23 || T == IQ3S_LAID;
     let one_scale = plain || T == 16 || T == 18;
     let bb = match T {
         21 => crate::IQ3_S_BLOCK,
         23 => crate::IQ4_XS_BLOCK,
+        IQ3S_LAID => IQ3S_LAY_BLOCK,
         _ => crate::iqg_block_bytes(T),
     };
     assert!(nv > 0 && rows.is_multiple_of(4) && row_bytes >= nb * bb && pk.len() >= pack_q6_len(nv, nb));

@@ -599,7 +599,14 @@ unsafe fn dot_multi_rows(
         let (r4, nb) = (rows / 4 * 4, x.len() / nv);
         unsafe {
             if r4 > 0 {
-                kernels::neon::gemm_iqg(ty, &w[..r4 * row_bytes], row_bytes, r4, pk6, nv, nb, y, y_stride);
+                // a laid-out copy of IQ3_S rows (repack::iq3s_on) goes through gemm_iq3s_lay, with the same bits
+                let lay = (ty == 21 && crate::repack::klay_on())
+                    .then(|| crate::repack::find(&w[..r4 * row_bytes], r4))
+                    .flatten();
+                match lay {
+                    Some(lay) => kernels::neon::gemm_iq3s_lay(lay, r4, pk6, nv, nb, y, y_stride),
+                    None => kernels::neon::gemm_iqg(ty, &w[..r4 * row_bytes], row_bytes, r4, pk6, nv, nb, y, y_stride),
+                }
             }
             if r4 < rows {
                 rest_multi(ty, &w[r4 * row_bytes..], row_bytes, rows - r4, x, nv, y.add(r4), y_stride);
