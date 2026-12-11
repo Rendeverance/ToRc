@@ -74,7 +74,7 @@ ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF (experts IQ2_XXS, IQ3_XXS and IQ3_S, attentio
 
 | | short | 1k | 4k | 8k | 16k | 32k |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|
-| CPU | 121 / 26.3 | 137 / 26.5 | 150 / 25.1 | 147 / 24.6 | 141 / 24.2 | 133 / 23.2 |
+| CPU | 125 / 25.6 | 141 / 25.7 | 150 / 24.6 | 145 / 23.7 | 140 / 23.8 | 132 / 22.6 |
 
 **Workstation: Core i9-13900K (8P + 16E), 96 GB DDR5-6000**
 
