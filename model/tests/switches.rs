@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 /// The names in the code that are not switches: the switch module's own test name and this file's example.
-const NOT_SWITCHES: [&str; 2] = ["TORC_TEST_SWITCH", "TORC_NAME"];
+const NOT_SWITCHES: [&str; 3] = ["TORC_TEST_SWITCH", "TORC_TEST_API_KEY", "TORC_NAME"];
 
 /// Every "TORC_NAME" string in the Rust files under `dir`.
 fn in_code(dir: &Path, out: &mut BTreeSet<String>) {
