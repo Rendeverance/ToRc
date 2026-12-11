@@ -539,7 +539,9 @@ impl Weights {
         // resident weights and a margin
         let budget = match crate::switches::num::<u64>("TORC_CACHE_MB") {
             _ if !cache => 0,
-            Some(mb) => mb << 20,
+            // never more than the experts take: a bigger cache holds nothing more, and on large pages it would lock
+            // memory away from the system for nothing (issue #15: 98304 MB for 68 GB of experts starved a 112 GB box)
+            Some(mb) => (mb << 20).min(w.file.expert_region.bytes.max(2 << 30)),
             None if !fits && w.file.expert_region.bytes > 0 => {
                 let ple =
                     w.file.tensors.iter().find(|t| t.name == "per_layer_token_embd.weight").map_or(0, |t| t.bytes);
@@ -571,12 +573,15 @@ impl Weights {
         };
         if budget > 0 && w.file.expert_region.bytes > 0 {
             // the most of the cache that may be locked on large pages (ecache_own::set_lock_cap): the machine's memory
-            // less the resident weights, the NPU's room and 4 GB for the system, the rest of the cache on ordinary
-            // pages the system can trim
+            // less the resident weights, the NPU's room and 4 GB for the system, and never more than is free now less
+            // the same 4 GB, since other programs (a GPU's shared memory, say) hold memory the total doesn't show; the
+            // rest of the cache goes on ordinary pages the system can trim
             let resident: u64 =
                 if mapless { w.own.values().map(|o| o.len as u64).sum() } else { w.file.resident.bytes };
             if let Some(total) = total_phys() {
-                crate::ecache_own::set_lock_cap(total.saturating_sub(resident + npu_room() + (4u64 << 30)));
+                let by_total = total.saturating_sub(resident + npu_room() + (4u64 << 30));
+                let by_free = avail_phys().map_or(by_total, |a| a.saturating_sub(npu_room() + (4u64 << 30)));
+                crate::ecache_own::set_lock_cap(by_total.min(by_free));
             }
             let n_layer = w.file.blocks.iter().map(|b| b.layer + 1).max().unwrap_or(0);
             // the widest layer's: a model whose first layers are dense (one expert) keeps its usage rows that wide

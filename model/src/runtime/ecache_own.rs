@@ -696,7 +696,9 @@ impl OwnCache {
         for (a, &b) in sizes.iter().enumerate() {
             let users = layer_arena.iter().filter(|&&x| x == a).count();
             let share = budget as u128 * users as u128 / total_layers as u128;
-            let n = ((share / b as u128) as usize).max(16);
+            // never more slots than the arena's layers have experts: a budget past that is memory no expert can use
+            // (and on large pages, memory locked away from the system for nothing)
+            let n = ((share / b as u128) as usize).min((users * n_expert).max(16)).max(16);
             let (pieces, per) = new_pieces(n, b)?;
             let mut ar = Arena::new(b, n, pieces, per, n_expert);
             ar.layers = users.max(1);
@@ -714,15 +716,17 @@ impl OwnCache {
         );
         if large < all && CAPPED.load(Ordering::Relaxed) {
             eprintln!(
-                "expert cache (own): {} of {} MiB on large pages, the rest on ordinary pages, so the system keeps room \n                beside the resident weights and the NPU",
+                "expert cache (own): {} of {} MiB on large pages, the rest on ordinary pages, so the system keeps room \
+                beside the resident weights and the NPU",
                 large >> 20,
                 all >> 20
             );
         } else if large < all && large_wanted() {
             eprintln!(
-                "expert cache (own): WARNING only {} of {} MiB on large pages: Windows had too little unfragmented \
-                memory (often after several restarts; a reboot restores it). Without them the first prompt pays to fault \
-                the cache in (tens of seconds on a ~20 GB cache) and later prompts read a few % slower",
+                "expert cache (own): only {} of {} MiB on large pages: either this account lacks the 'Lock pages in \
+                memory' right (then none are used, which is fine), or Windows had too little unfragmented memory (often \
+                after several restarts; a reboot restores it). Without them the first prompt pays to fault the cache in \
+                (tens of seconds on a ~20 GB cache) and later prompts read a few % slower",
                 large >> 20,
                 all >> 20
             );

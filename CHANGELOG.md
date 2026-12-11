@@ -30,6 +30,10 @@
 - `torc-server` and `torc-run` now print the `TORC_` switches they were started with, so a log or a bug report shows
   them. The API key's value is never printed, only that it is set. With an expert cache, `torc-server` also prints
   its hit rate after each reply, as `torc-run` does.
+- **The expert cache can no longer starve the machine (issue #15).** A `TORC_CACHE_MB` bigger than the experts is cut
+  to their size, and on large pages the cache locks no more than is free when it starts (less 4 GB), so memory
+  another program holds, such as an integrated GPU's shared memory, is left alone. The warning about large pages
+  now names both reasons they can be missing.
 - Every new path has a `TORC_*` switch to turn it off (SWITCHES.md). KERNELS.md describes the speed tricks, where each
   one is used, and how to add a kernel.
 - PERFORMANCE.md has new sections for the IQ models (Snapdragon X box and Core i9-13900K) and gpt-oss on a
