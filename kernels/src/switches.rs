@@ -46,11 +46,18 @@ pub fn num<T: FromStr>(name: &str) -> Option<T> {
     all().read().unwrap().get(name).and_then(|v| v.parse().ok())
 }
 
+/// Whether a switch holds a secret (TORC_API_KEY, and any switch with KEY, SECRET or PASSWORD as a word of its name):
+/// its value never goes into a log, since logs get pasted into bug reports.
+fn secret(name: &str) -> bool {
+    name.split('_').any(|w| matches!(w, "KEY" | "SECRET" | "PASS" | "PASSWORD"))
+}
+
 /// Every switch set, as NAME=value in name order, or "none". The programs print it when they start, so a log or a
-/// bug report says what the run was given.
+/// bug report says what the run was given. A secret's value is shown only as "(set)".
 pub fn listed() -> String {
     let all = all().read().unwrap();
-    let mut v: Vec<String> = all.iter().map(|(k, x)| format!("{k}={x}")).collect();
+    let mut v: Vec<String> =
+        all.iter().map(|(k, x)| if secret(k) { format!("{k}=(set)") } else { format!("{k}={x}") }).collect();
     if v.is_empty() {
         return "none".to_string();
     }
@@ -85,5 +92,8 @@ mod tests {
         assert_eq!(num::<usize>("TORC_TEST_SWITCH"), None);
         assert!(!on("TORC_TEST_SWITCH"));
         assert!(listed().split(' ').any(|s| s == "TORC_TEST_SWITCH=fast"), "{}", listed());
+        set("TORC_TEST_API_KEY", "hunter2");
+        assert!(listed().split(' ').any(|s| s == "TORC_TEST_API_KEY=(set)"), "{}", listed());
+        assert!(!listed().contains("hunter2"), "{}", listed());
     }
 }

@@ -8,8 +8,8 @@
   kernel for, so it stopped on the first request. On one Snapdragon X box it reads a 1k prompt at 83 tok/s (90 with the
   NPU) and writes at 24.5, where llama.cpp b13019 reads 50 and writes 20.4.
 - **IQ quantisations are much faster.** IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS now have vector
-  kernels on ARM and x86, and on ARM long prompts go through SMMLA for all of them. Same results bit for bit. On one
-  Snapdragon X box, Qwen3.6-35B-A3B UD-IQ2_M reads a 1k prompt at 162 tok/s (0.1.13: 83, llama.cpp b13019: 73) and
+  kernels on ARM and x86, and on ARM long prompts go through SMMLA for the experts' down matrices and for dense
+  matrices. Same results bit for bit. On one Snapdragon X box, Qwen3.6-35B-A3B UD-IQ2_M reads a 1k prompt at 162 tok/s (0.1.13: 83, llama.cpp b13019: 73) and
   writes at 40 (0.1.13: 15.5, llama.cpp: 26.5), and the dense Qwen3.8-27B GSQ-RCO IQ3_S reads at 14.6 and writes at
   6.2 (0.1.13: 7.6 and 1.7). On a Core i9-13900K UD-IQ2_M reads 287 tok/s at 1k against llama.cpp's 131.
 - **IQ3_S experts are also kept as nibbles when there's room** (ARM): a lossless copy, about 1.2x the size of the IQ3_S
@@ -28,7 +28,7 @@
 - **Dense K-quant matrices laid out at load** (the attention and DeltaNet matrices of files that keep them in
   Q4_K/Q5_K/Q6_K), as the experts already were: GSQ-RCO Qwen4 reads about 13% faster. `TORC_KLAY_DENSE=0` turns it off.
 - `torc-server` and `torc-run` now print the `TORC_` switches they were started with, so a log or a bug report shows
-  them.
+  them. The API key's value is never printed, only that it is set.
 - Every new path has a `TORC_*` switch to turn it off (SWITCHES.md). KERNELS.md describes the speed tricks, where each
   one is used, and how to add a kernel.
 - PERFORMANCE.md has new sections for the IQ models (Snapdragon X box and Core i9-13900K) and gpt-oss on a
