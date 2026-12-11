@@ -685,6 +685,12 @@ impl Weights {
                         .sum()
                 };
                 let (s3, x3) = (of(21, kernels::IQ3_S_BLOCK), of(18, kernels::IQ3_XXS_BLOCK));
+                // IQ3_XXS copies only when asked for (repack::iq3xxs_nibbles), so the room is judged on what will be
+                // made
+                if x3 > 0 && !crate::repack::iq3xxs_nibbles() {
+                    eprintln!("klay: IQ3_XXS experts as nibbles off (TORC_KLAY_IQ3=1 turns it on)");
+                }
+                let x3 = if crate::repack::iq3xxs_nibbles() { x3 } else { 0 };
                 if s3 + x3 > 0 {
                     let lb = kernels::neon::IQ3S_LAY_BLOCK as u64;
                     let grow = |bytes: u64, sb: usize| bytes * (lb - sb as u64) / sb as u64;

@@ -180,8 +180,8 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             // IQ4_XS SAFETY: as above
             return unsafe { kernels::neon::iq4xs_matmul(w, rb, y.len(), x.k, 1, y.as_mut_ptr(), y.len()) };
         }
-        // a nibble copy of these rows (repack::iq3_nibbles) goes through iq3s_lay_matmul / iq3xxs_lay_matmul, with the
-        // same bits
+        // a nibble copy of these rows (repack::iq3_nibbles, iq3xxs_nibbles) goes through iq3s_lay_matmul /
+        // iq3xxs_lay_matmul, with the same bits
         if (ty == 21 || ty == 18)
             && unsafe { klay_matmul(ty, &w[..y.len() * rb], y.len(), x, 1, y.as_mut_ptr(), y.len()) }
         {

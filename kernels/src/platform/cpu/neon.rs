@@ -2693,7 +2693,7 @@ pub unsafe fn iqg_matmul(
             while v0 < nv {
                 let (xs, yr) = (x.as_ptr().add(v0 * nb), y.add(v0 * y_stride + r));
                 // up to 16 vectors a pass, so a block is unpacked once for as many of them as the portable kernels'
-                // chunk (10 Dec, box1: at 4 a pass the unpacking repeated and 16 vectors ran 0.8-0.9x the portable)
+                // chunk (on a Snapdragon X at 4 a pass the unpacking repeated; 16 vectors ran 0.8-0.9x the portable)
                 let n = match nv - v0 {
                     1 => 1,
                     2 => 2,

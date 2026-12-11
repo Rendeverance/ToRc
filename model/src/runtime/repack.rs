@@ -221,12 +221,31 @@ pub fn klay_kind(ty: u32) -> Option<(usize, usize)> {
     }
 }
 
-/// Whether matrices of type ty are laid out: it must be a klay_kind; for Q6_K, TORC_KLAY_Q6 must not be 0; IQ3_S and
-/// IQ3_XXS as iq3_nibbles says.
+/// Whether matrices of type ty are laid out: it must be a klay_kind; for Q6_K, TORC_KLAY_Q6 must not be 0; IQ3_S as
+/// iq3_nibbles says, IQ3_XXS as iq3xxs_nibbles says.
 #[cfg(target_arch = "aarch64")]
 pub fn klay_type_on(ty: u32) -> bool {
     static Q6: LazyLock<bool> = LazyLock::new(|| crate::switches::get("TORC_KLAY_Q6").as_deref() != Some("0"));
-    klay_kind(ty).is_some() && (ty != 14 || *Q6) && (ty != 21 && ty != 18 || iq3_nibbles())
+    klay_kind(ty).is_some() && (ty != 14 || *Q6) && (ty != 21 || iq3_nibbles()) && (ty != 18 || iq3xxs_nibbles())
+}
+
+/// TORC_KLAY_IQ3: Some(true) for 1, Some(false) for 0, None unset.
+#[cfg(target_arch = "aarch64")]
+fn iq3_set() -> Option<bool> {
+    static SET: LazyLock<Option<bool>> = LazyLock::new(|| match crate::switches::get("TORC_KLAY_IQ3").as_deref() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    *SET
+}
+
+/// Whether IQ3_XXS matrices are laid out as nibbles: only when TORC_KLAY_IQ3=1. Unset it stays off: on UD-IQ2_M the
+/// copy gave the same speed once warm, 159 / 37 tok/s at 1k either way, and cost about 4 s on the first prompt after a
+/// load while it was being made.
+#[cfg(target_arch = "aarch64")]
+pub fn iq3xxs_nibbles() -> bool {
+    iq3_set() == Some(true)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -239,17 +258,12 @@ pub fn set_iq3_room(fits: bool) {
     IQ3_ROOM.store(fits, Ordering::Relaxed);
 }
 
-/// Whether IQ3_S and IQ3_XXS matrices are laid out as nibbles: TORC_KLAY_IQ3=1 or 0 decides; unset, only when the
-/// load found room for the copies (1.22x the IQ3_S source, 1.37x the IQ3_XXS), since they live beside the mapped file
-/// until the originals' pages are handed back.
+/// Whether IQ3_S matrices are laid out as nibbles: TORC_KLAY_IQ3=1 or 0 decides; unset, only when the load found room
+/// for the copies (1.22x the IQ3_S source), since they live beside the mapped file until the originals' pages are
+/// handed back.
 #[cfg(target_arch = "aarch64")]
 pub fn iq3_nibbles() -> bool {
-    static SET: LazyLock<Option<bool>> = LazyLock::new(|| match crate::switches::get("TORC_KLAY_IQ3").as_deref() {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    });
-    SET.unwrap_or_else(|| IQ3_ROOM.load(Ordering::Relaxed))
+    iq3_set().unwrap_or_else(|| IQ3_ROOM.load(Ordering::Relaxed))
 }
 
 /// 4 rows of type ty (a klay_kind), laid out.

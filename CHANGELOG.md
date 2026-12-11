@@ -12,11 +12,12 @@
   Snapdragon X box, Qwen3.6-35B-A3B UD-IQ2_M reads a 1k prompt at 162 tok/s (0.1.13: 83, llama.cpp b13019: 73) and
   writes at 40 (0.1.13: 15.5, llama.cpp: 26.5), and the dense Qwen3.8-27B GSQ-RCO IQ3_S reads at 14.6 and writes at
   6.2 (0.1.13: 7.6 and 1.7). On a Core i9-13900K UD-IQ2_M reads 287 tok/s at 1k against llama.cpp's 131.
-- **IQ3_S and IQ3_XXS experts can also be kept as nibbles when there's room** (ARM): a lossless copy, about 1.2x the
-  IQ3_S experts and 1.4x the IQ3_XXS. On two boxes the GSQ-RCO Qwen4 writes about 7% faster with it; on UD-IQ2_M it
-  made no difference once warm. It switches itself on when the copy fits in 80% of memory (on two boxes, each box sizes
-  it for its own layers), and each layer's copy is made the first time the layer is used, so the first prompt after
-  loading takes a few seconds longer (about 4 s on UD-IQ2_M). `TORC_KLAY_IQ3=1` forces it on, `0` off.
+- **IQ3_S experts are also kept as nibbles when there's room** (ARM): a lossless copy, about 1.2x the size of the IQ3_S
+  experts, that they read faster from. On two boxes the GSQ-RCO Qwen4 writes about 7% faster with it. It switches
+  itself on when the copy fits in 80% of memory (on two boxes, each box sizes it for its own layers), and each layer's
+  copy is made the first time the layer is used, so the first prompt after loading takes a few seconds longer.
+  IQ3_XXS experts can be kept the same way (1.4x), but on UD-IQ2_M that made no difference once warm, so it is off
+  unless asked for. `TORC_KLAY_IQ3=1` turns both on, `0` both off.
 - **gpt-oss-20b reads prompts much faster on ARM:** its MXFP4 experts now go through SMMLA. On one Snapdragon X box it
   reads a 1k prompt at 167 tok/s (0.1.13: 95, llama.cpp b13019: 111) and writes at 29. From 4k up it also writes
   faster than llama.cpp: 25 against 14 at 8k, 17.6 against 2.7 at 32k.
