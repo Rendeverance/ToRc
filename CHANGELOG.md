@@ -28,7 +28,8 @@
 - **Dense K-quant matrices laid out at load** (the attention and DeltaNet matrices of files that keep them in
   Q4_K/Q5_K/Q6_K), as the experts already were: GSQ-RCO Qwen4 reads about 13% faster. `TORC_KLAY_DENSE=0` turns it off.
 - `torc-server` and `torc-run` now print the `TORC_` switches they were started with, so a log or a bug report shows
-  them. The API key's value is never printed, only that it is set.
+  them. The API key's value is never printed, only that it is set. With an expert cache, `torc-server` also prints
+  its hit rate after each reply, as `torc-run` does.
 - Every new path has a `TORC_*` switch to turn it off (SWITCHES.md). KERNELS.md describes the speed tricks, where each
   one is used, and how to add a kernel.
 - PERFORMANCE.md has new sections for the IQ models (Snapdragon X box and Core i9-13900K) and gpt-oss on a

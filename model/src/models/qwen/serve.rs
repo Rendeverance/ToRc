@@ -1058,7 +1058,18 @@ impl Engine {
         // the experts used so far go into the machine's usage file (a front end stops a server rather than letting it
         // exit)
         match &self.m.w.cache {
-            Some(c) => c.usage_flush(),
+            Some(c) => {
+                // the expert cache so far, the same line torc-run prints, so a server log shows whether it serves
+                let s = c.stats();
+                eprintln!(
+                    "torc-server: reply {rn}: expert cache: {} requests, {:.1}% hits, {:.0} MB read, waited {:.2} s",
+                    s.asked,
+                    100.0 * s.resident as f64 / s.asked.max(1) as f64,
+                    s.loaded_bytes as f64 / 1e6,
+                    s.blocked
+                );
+                c.usage_flush()
+            }
             None => crate::npu::usage_flush(&self.m.w, self.m.h.n_layer, self.m.h.n_expert),
         }
         if in_tool {
