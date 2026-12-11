@@ -57,6 +57,32 @@ The model (about 33 GB) is bigger than this laptop's memory, so part of it is re
 
 *The R9700 takes a share of attention only; the experts stay on the CPU.
 
+## Qwen4-35B-A3B GSQ-RCO (IQ3_XXS)
+
+ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF (experts IQ2_XXS, IQ3_XXS and IQ3_S, attention K and V in BF16), converted with
+`torc convert-gguf`. Tuned with Auto-tune.
+
+**One Snapdragon X mini PC: X1-26-100 (8 Oryon cores), 32 GB, Hexagon NPU, Adreno X1-45**
+
+| | short | 1k | 4k | 8k | 16k | 32k |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU | 81.0 / 24.6 | 83.4 / 24.5 | 80.2 / 23.9 | 77.7 / 23.7 | 74.7 / 22.8 | 69.9 / 21.1 |
+| CPU + NPU | 92.6 / 23.9 | 90.3 / 24.3 | 87.6 / 23.5 | 81.8 / 21.9 | 82.2 / 22.6 | 77.1 / 21.5 |
+| llama.cpp (CPU, 8 threads) | 49.8 / 20.7 | 50.0 / 20.4 | 48.9 / 19.0 | 47.2 / 18.1 | 44.5 / 17.0 | 39.9 / 16.9 |
+
+**Two Snapdragon X mini PCs over USB4: the same, 32 GB each**
+
+| | short | 1k | 4k | 8k | 16k | 32k |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU | 121 / 26.3 | 137 / 26.5 | 150 / 25.1 | 147 / 24.6 | 141 / 24.2 | 133 / 23.2 |
+
+**Workstation: Core i9-13900K (8P + 16E), 96 GB DDR5-6000**
+
+| | short | 1k | 4k | 8k | 16k | 32k |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU, 16 threads | 108 / 19.5 | 107 / 19.6 | 107 / 19.1 | 104 / 18.8 | 101 / 19.3 | 94.6 / 18.2 |
+| llama.cpp (CPU, 16 threads) | 97.8 / 20.4 | 99.1 / 20.1 | 97.4 / 19.2 | 92.6 / 18.5 | 85.8 / 18.1 | 74.5 / 17.7 |
+
 ## Qwen3.8 Flash Next on two boxes!!! (IQ4_NL)
 
 Read / write, tokens per second. A 107 GB model on two mini PCs with 64 GB of RAM between them: the experts that
@@ -195,6 +221,24 @@ there is none at 32k. On the 13900K, llama.cpp was measured to 8k only.
 
 *The R9700 takes a share of attention only; the experts stay on the CPU.
 
+## Qwen3.6-35B-A3B (UD-IQ2_M)
+
+Unsloth's UD-IQ2_M GGUF (experts IQ2_XXS and IQ3_XXS), converted with `torc convert-gguf`. Tuned with Auto-tune.
+
+**One Snapdragon X mini PC: X1-26-100 (8 Oryon cores), 32 GB, Hexagon NPU, Adreno X1-45**
+
+| | short | 1k | 4k | 8k | 16k | 32k |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU | 160 / 40.2 | 162 / 40.3 | 151 / 38.1 | 139 / 35.8 | 118 / 31.7 | 91.1 / 26.0 |
+| llama.cpp (CPU, 8 threads) | 72.4 / 27.1 | 72.5 / 26.5 | 70.3 / 21.7 | 67.2 / 15.9 | 62.0 / 9.3 | 53.0 / 4.9 |
+
+**Workstation: Core i9-13900K (8P + 16E), 96 GB DDR5-6000**
+
+| | short | 1k | 4k | 8k | 16k | 32k |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU, 16 threads | 289 / 31.3 | 287 / 33.7 | 277 / 31.4 | 249 / 31.1 | 209 / 29.0 | 165 / 25.9 |
+| llama.cpp (CPU, 16 threads) | 129 / 27.2 | 131 / 26.9 | 126 / 24.2 | 117 / 21.1 | 109 / 16.8 | 90.8 / 10.2 |
+
 ## Qwen3-30B-A3B-Instruct-2507 (Q4_0)
 
 **One Snapdragon X mini PC: X1-26-100 (8 Oryon cores), 32 GB, Hexagon NPU, Adreno X1-45**
@@ -242,6 +286,15 @@ with the other models here.
 | CPU + GPU (Radeon AI PRO R9700*) | 203 / 29.8 | 206 / 29.1 | 184 / 27.6 | 183 / 26.4 | 181 / 24.6 | 168 / 20.5 |
 
 ## gpt-oss-20b (MXFP4)
+
+Tuned with Auto-tune on the Snapdragon X box.
+
+**One Snapdragon X mini PC: X1-26-100 (8 Oryon cores), 32 GB, Hexagon NPU, Adreno X1-45**
+
+| | short | 1k | 4k | 8k | 16k | 32k |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU | 158 / 29.1 | 167 / 29.1 | 132 / 27.2 | 114 / 25.4 | 105 / 22.3 | 75.7 / 17.6 |
+| llama.cpp (CPU, 8 threads) | 112 / 32.3 | 111 / 31.1 | 102 / 24.1 | 90.7 / 14.1 | 73.0 / 6.1 | 51.7 / 2.7 |
 
 **Laptop: Ryzen 7 7840HS (8 cores), 32 GB DDR5-5600, RTX 4070 Laptop 8 GB**
 
@@ -315,6 +368,24 @@ with the other models here.
 | CPU | 408 / 50.4 | 406 / 50.1 | 384 / 48 | 350 / 46 | 306 / 42.3 | 237 / 36.4 |
 | CPU + GPU (RTX 4070 Laptop) | 414 / 50.2 | 400 / 49.7 | 377 / 48.2 | 352 / 45.5 | 343 / 41.9 | 342 / 35.9 |
 | llama.cpp (CPU) | 252 / 49.4 | 250 / 48.5 | 248 / 41.5 | 233 / 33 | 206 / 22.7 | 169 / 9.4 |
+
+## Qwen3.8-27B GSQ-RCO (IQ3_S)
+
+ISTA-DASLab's GSQ-RCO IQ3_S GGUF, converted with `torc convert-gguf`. Tuned with Auto-tune. A dense 27B reads every
+weight for every token, so it is slow on these machines; shown to 4k.
+
+**One Snapdragon X mini PC: X1-26-100 (8 Oryon cores), 32 GB, Hexagon NPU, Adreno X1-45**
+
+| | short | 1k | 4k |
+|---|:-:|:-:|:-:|
+| CPU | 14.5 / 6.1 | 14.6 / 6.2 | 14.3 / 5.9 |
+
+**Workstation: Core i9-13900K (8P + 16E), 96 GB DDR5-6000**
+
+| | short | 1k | 4k |
+|---|:-:|:-:|:-:|
+| CPU, 16 threads | 35.1 / 3.2 | 36.1 / 3.2 | 35.8 / 3.1 |
+| llama.cpp (CPU, 16 threads) | 36.3 / 5.1 | 36.7 / 5.0 | 36.6 / 4.8 |
 
 ## Qwen3.5-9B (Q4_0)
 

@@ -4,7 +4,8 @@
 
 [![CI](https://github.com/Rendeverance/ToRc/actions/workflows/ci.yml/badge.svg)](https://github.com/Rendeverance/ToRc/actions/workflows/ci.yml) [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#licence) [![Release](https://img.shields.io/github/v/release/Rendeverance/ToRc)](https://github.com/Rendeverance/ToRc/releases/latest) [![Works with ToolFunnel](https://img.shields.io/badge/works%20with-ToolFunnel-8250df)](https://github.com/Rendeverance/toolfunnel)
 
-***Now supports Qwen4-35B-A3B, Qwen3.6-35B vision, Inkling 2 Mini and Ling-3.0-tiny***
+***Now supports fast IQ quants (IQ1_M to IQ4_XS) on ARM and x86, Qwen4-35B-A3B (ISTA's GSQ-RCO IQ3 too),
+Qwen3.6-35B vision, Inkling 2 Mini and Ling-3.0-tiny***
 
 *By Rendeverance.*
 
@@ -51,7 +52,8 @@ system's WebKitGTK, which most desktops already have (if yours hasn't, on Ubuntu
    unzipping, run `xattr -dr com.apple.quarantine <the ToRc folder>` in Terminal.
 2. Open ToRc.
 3. Pick a model. A GGUF is converted once, in the app, to ToRc's format. GGUFs are on Hugging Face: search for the
-   model's name with "GGUF". Most of the speeds here are Q4_0, so that's a good place to start.
+   model's name with "GGUF". Most of the speeds here are Q4_0, so that's a good place to start. If memory is tight, the
+   smaller IQ files (IQ2 and IQ3) now run fast too.
 4. Run Auto-tune (optional, but well worth it). A model runs straight away on good defaults, so if you only want to
    see it working, skip this step and load it. Auto-tune measures your machine with that model and keeps the best your
    machine can do without manual tweaking. It takes a while, from about ten minutes to most of an hour depending on the
@@ -141,7 +143,9 @@ The top row is two machines working together. On one machine, expect the second 
 under a long load (thermals: we haven't seen that on the IdeaCentre mini PCs, but it can happen on a laptop).
 
 **New: Qwen4-35B-A3B (Q4_K_M), a 4k-token prompt: 174 tokens a second reading and 22 writing on the same two boxes
-with their NPUs, 96 and 24 on one of them, and 121 and 20 on a Core i9-13900K.**
+with their NPUs, 96 and 24 on one of them, and 121 and 20 on a Core i9-13900K. ISTA's smaller GSQ-RCO IQ3_XXS file
+of it, the same prompt: 150 and 25 on the two boxes (CPU only), 88 and 23.5 on one of them with its NPU, and 107 and
+19 on the 13900K.**
 
 **Bigger than memory: Qwen3.8 Flash Next, a 107 GB file, on the same two boxes with 64 GB of RAM between them, the
 experts that don't fit read from the SSDs as they are needed. About 69 tokens a second reading a 16k-token prompt and
@@ -315,7 +319,8 @@ now; with two, a chat that comes back is read again. It has no system-prompt mar
   access to suitable hardware or contributors can assist.
 - A fast attention option for long prompts, offered only once its agreement with the exact path is measured at longer
   contexts and the quality is acceptable.
-- Several replies written at once. The server writes one at a time today, and other requests wait their turn.
+- ~~Several replies written at once.~~ Done in 0.1.13: `TORC_SLOTS=N` holds N chats on one loaded model, and over two
+  boxes two chats write about 43 tokens a second between them.
 - File tools: the model writing files into the workspace folder, asking you before each write, built as ToolFunnel
   tools.
 - ~~Vision: models that read images, and pictures in the desktop app's chats.~~ Done: Qwen3.6-35B-A3B reads pictures

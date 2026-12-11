@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.1.14 (11 December 2026)
+
+**Faster IQ models on ARM and x86, gpt-oss faster on ARM, and the GSQ-RCO Qwen4 now runs** :)
+
+- **ISTA's GSQ-RCO Qwen4-35B-A3B (IQ3_XXS) now runs.** Its attention keeps K and V in BF16, which 0.1.13 had no
+  kernel for, so it stopped on the first request. On one Snapdragon X box it reads a 1k prompt at 83 tok/s (90 with the
+  NPU) and writes at 24.5, where llama.cpp b13019 reads 50 and writes 20.4.
+- **IQ quantisations are much faster.** IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS now have vector
+  kernels on ARM and x86, and on ARM long prompts go through SMMLA for all of them. Same results bit for bit. On one
+  Snapdragon X box, Qwen3.6-35B-A3B UD-IQ2_M reads a 1k prompt at 162 tok/s (0.1.13: 83, llama.cpp b13019: 73) and
+  writes at 40 (0.1.13: 15.5, llama.cpp: 26.5), and the dense Qwen3.8-27B GSQ-RCO IQ3_S reads at 14.6 and writes at
+  6.2 (0.1.13: 7.6 and 1.7). On a Core i9-13900K UD-IQ2_M reads 287 tok/s at 1k against llama.cpp's 131.
+- **IQ3_S and IQ3_XXS experts are also kept as nibbles when there's room** (ARM): a lossless copy, about 1.2x the
+  IQ3_S experts and 1.4x the IQ3_XXS, that both prompts and replies read faster. It switches itself on when the copy
+  fits in 80% of memory (on two boxes, each box sizes it for its own layers). `TORC_KLAY_IQ3=1` forces it on, `0` off.
+- **gpt-oss-20b reads prompts much faster on ARM:** its MXFP4 experts now go through SMMLA. On one Snapdragon X box it
+  reads a 1k prompt at 167 tok/s (0.1.13: 95, llama.cpp b13019: 111) and writes at 29. From 4k up it also writes
+  faster than llama.cpp: 25 against 14 at 8k, 17.6 against 2.7 at 32k.
+- **More SMMLA on ARM:** Q4_1, Q5_0 and Q5_1 matrices over long prompts (Qwen3.6 Q4_0's down experts are Q4_1).
+- **x86 prompt kernels** for Q4_1, Q5_0 and Q5_1, and for Q3_K and every IQ type (eight rows at once, with VNNI). On
+  a Core i9-13900K a 512-token prompt reads 3% faster on Qwen3.6 Q4_0, 12% on UD-IQ2_M and 74% on the 27B IQ3_S.
+  Same results.
+- **Dense K-quant matrices laid out at load** (the attention and DeltaNet matrices of files that keep them in
+  Q4_K/Q5_K/Q6_K), as the experts already were: GSQ-RCO Qwen4 reads about 13% faster. `TORC_KLAY_DENSE=0` turns it off.
+- `torc-server` and `torc-run` now print the `TORC_` switches they were started with, so a log or a bug report shows
+  them.
+- Every new path has a `TORC_*` switch to turn it off (SWITCHES.md). KERNELS.md describes the speed tricks, where each
+  one is used, and how to add a kernel.
+- PERFORMANCE.md has new sections for the IQ models (Snapdragon X box and Core i9-13900K) and gpt-oss on a
+  Snapdragon X box.
+
 ## 0.1.13 (9 December 2026)
 
 **Several chats at once!** :)
