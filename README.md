@@ -380,6 +380,7 @@ Unicode-3.0). Models keep their own licences; this repository ships no weights.
 
 With thanks to these projects and people:
 
+- [RainerSC](https://github.com/rainersc), for all his support, testing and contributions to the project.
 - [ggml](https://github.com/ggml-org/ggml) and [llama.cpp](https://github.com/ggml-org/llama.cpp): the GGUF file and the
   quantised formats ToRc reads, and the reference much of its maths is checked against.
 - [Strata](https://github.com/Niko1221/Strata): the idea of reading a prompt's experts ahead.
