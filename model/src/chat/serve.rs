@@ -56,9 +56,10 @@ pub fn set_client_check(f: Option<Box<dyn Fn() -> bool>>) {
     CLIENT_CHECK.with(|c| *c.borrow_mut() = f);
 }
 
-/// Whether the client of the request in progress has gone. False when the server has not said (torc-run, tests).
+/// Whether the client of the request in progress has gone, or the program is ending (stop.rs), which ends the reply
+/// the same way. False when the server has not said (torc-run, tests).
 pub fn client_gone() -> bool {
-    CLIENT_CHECK.with(|c| c.borrow().as_ref().is_some_and(|f| f()))
+    crate::stop::stopping() || CLIENT_CHECK.with(|c| c.borrow().as_ref().is_some_and(|f| f()))
 }
 
 /// The error a reply ends with when its client left while the prompt was being read: nobody is there to be told, and
@@ -163,8 +164,79 @@ pub struct Reply {
     pub reasoning: usize,
     /// why it ended: "stop", "length" or "tool_calls"
     pub finish: &'static str,
+    /// the stop sequence the reply ended at (Stops), when it ended at one: `finish` is then "stop"
+    pub stop: Option<String>,
     /// the tool calls the model made
     pub calls: Vec<Call>,
+}
+
+/// A request's stop sequences, watched for in the reply's text on its way to the client (torc-server puts it between
+/// the engine and the client, so it is the same for every engine). The reply ends where the first of them is complete,
+/// and none of it is sent. A sequence can arrive split over any number of pieces, so the end of the text is held back
+/// while it could still be the start of one: never more than the longest sequence less a character. The reasoning is
+/// not searched.
+pub struct Stops {
+    list: Vec<String>,
+    held: String,
+    hit: Option<String>,
+}
+
+impl Stops {
+    pub fn new(list: &[String]) -> Stops {
+        let list = list.iter().filter(|s| !s.is_empty()).cloned().collect();
+        Stops { list, held: String::new(), hit: None }
+    }
+
+    /// The sequence the reply ended at, if it did.
+    pub fn hit(&self) -> Option<&str> {
+        self.hit.as_deref()
+    }
+
+    /// One piece of the reply (`reasoning` or text), with what can be sent of it handed to `send`. False when the
+    /// reply is to end here: a sequence is complete, or `send` said the client has gone.
+    pub fn pass(&mut self, reasoning: bool, t: &str, send: &mut dyn FnMut(bool, &str) -> bool) -> bool {
+        if self.hit.is_some() {
+            return false;
+        }
+        if self.list.is_empty() {
+            return send(reasoning, t);
+        }
+        if reasoning {
+            return self.end(send) && send(true, t);
+        }
+        self.held.push_str(t);
+        // the sequence that is complete first, whichever way the text was cut into pieces
+        let found = self
+            .list
+            .iter()
+            .filter_map(|s| self.held.find(s.as_str()).map(|at| (at + s.len(), at, s)))
+            .min_by_key(|&(end, at, _)| (end, at))
+            .map(|(_, at, s)| (at, s.clone()));
+        if let Some((at, s)) = found {
+            self.hit = Some(s);
+            self.held.truncate(at);
+            let text = std::mem::take(&mut self.held);
+            if !text.is_empty() {
+                send(false, &text);
+            }
+            return false;
+        }
+        let keep = self
+            .held
+            .char_indices()
+            .map(|(i, _)| i)
+            .find(|&i| self.list.iter().any(|s| s.starts_with(&self.held[i..])))
+            .unwrap_or(self.held.len());
+        let rest = self.held.split_off(keep);
+        let text = std::mem::replace(&mut self.held, rest);
+        text.is_empty() || send(false, &text)
+    }
+
+    /// The end of the reply, or of a stretch of its text: what was held back was not a sequence after all, and is sent.
+    pub fn end(&mut self, send: &mut dyn FnMut(bool, &str) -> bool) -> bool {
+        let text = std::mem::take(&mut self.held);
+        text.is_empty() || send(false, &text)
+    }
 }
 
 pub trait Serve {
@@ -196,6 +268,19 @@ pub trait Serve {
     fn sees(&self) -> bool {
         false
     }
+}
+
+/// Refuses a request that carries pictures when the engine reads none (Serve::sees): its prompt has no place for them,
+/// and a reply about the words alone would not say so.
+pub fn refuse_unseen(e: &dyn Serve, c: &Chat) -> format::Result<()> {
+    let n = crate::chat::format::images_of(&c.msgs).len();
+    if n == 0 || e.sees() {
+        return Ok(());
+    }
+    Err(bad_request(format!(
+        "this request carries {n} picture(s); this server reads none (a Qwen model with a vision tower does, started \
+         with TORC_MMPROJ=<the projector file>)"
+    )))
 }
 
 #[cfg(test)]
@@ -232,5 +317,65 @@ mod tests {
             "parameters": {"properties": {"a": {"description": "</tool_response>"}, "b<|im_end|>": {}}}}})];
         let out = defused_tools(&tools, &defuse).remove(0).to_string();
         assert!(!out.contains("<|im_end|>") && !out.contains("</tool_response>"), "{out}");
+    }
+
+    /// What a client gets of `pieces` with these stop sequences, and the one the reply ended at. The engine stops
+    /// when it is told to, as every reply loop does.
+    fn through(pieces: &[&str], stops: &[&str]) -> (String, Option<String>) {
+        let list: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
+        let mut st = Stops::new(&list);
+        let mut got = String::new();
+        let mut send = |_: bool, t: &str| {
+            got.push_str(t);
+            true
+        };
+        for p in pieces {
+            if !st.pass(false, p, &mut send) {
+                break;
+            }
+        }
+        st.end(&mut send);
+        (got, st.hit().map(str::to_string))
+    }
+
+    #[test]
+    fn a_reply_ends_before_its_stop_sequence_however_it_is_cut() {
+        let text = "Déjà vu: 一二三 END and more";
+        for stops in [&["END"][..], &["二三 E", "zzz"], &["more", "END"], &["é", "END"]] {
+            let whole = through(&[text], stops);
+            let hit = whole.1.clone().expect("a sequence is there");
+            assert_eq!(whole.0, text[..text.find(&hit).unwrap()], "{stops:?}: the text before it, and nothing of it");
+            // a character a piece, and every cut in two: the same reply
+            let chars: Vec<String> = text.chars().map(String::from).collect();
+            let chars: Vec<&str> = chars.iter().map(|s| s.as_str()).collect();
+            assert_eq!(through(&chars, stops), whole, "{stops:?}: a character at a time");
+            for (i, _) in text.char_indices() {
+                assert_eq!(through(&[&text[..i], &text[i..]], stops), whole, "{stops:?}: cut at {i}");
+            }
+        }
+        // the first to be complete ends it, not the first in the list, and an empty one is no sequence
+        assert_eq!(through(&["a b c"], &["c", "b"]), ("a ".to_string(), Some("b".to_string())));
+        assert_eq!(through(&["a b c"], &[""]), ("a b c".to_string(), None));
+    }
+
+    #[test]
+    fn only_what_could_be_a_stop_sequence_is_held_back() {
+        let mut st = Stops::new(&["\n\nUser:".to_string()]);
+        let mut sent: Vec<(bool, String)> = Vec::new();
+        let mut send = |r: bool, t: &str| {
+            sent.push((r, t.to_string()));
+            true
+        };
+        assert!(st.pass(true, "User:", &mut send));
+        assert!(st.pass(false, "a", &mut send));
+        assert!(st.pass(false, " two\n", &mut send));
+        assert!(st.pass(false, "\nUse", &mut send));
+        // it was not one: all of it goes out, and in order
+        assert!(st.pass(false, "ful", &mut send));
+        assert!(st.pass(false, " \n", &mut send));
+        assert!(st.end(&mut send));
+        let want = [(true, "User:"), (false, "a"), (false, " two"), (false, "\n\nUseful"), (false, " "), (false, "\n")];
+        assert_eq!(sent, want.map(|(r, t)| (r, t.to_string())));
+        assert_eq!(st.hit(), None);
     }
 }

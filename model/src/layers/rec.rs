@@ -11,7 +11,7 @@
 use crate::act::silu;
 use crate::hparams::Hparams;
 use crate::moe::Mat;
-use crate::pool::SyncPtr;
+use crate::pool::{Stage, SyncPtr};
 use crate::weights::Weights;
 use format::{Result, err};
 use kernels::{Q8m, Q8s, QK, ops as kops};
@@ -548,10 +548,44 @@ fn kda_products(
     Ok(())
 }
 
+/// Whether an item of beta_alpha is 16 heads of a token (qwen4exp on a CPU of kernels::x86_512) and not one.
+fn heads16(ly: &RecLayer, nv: usize) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    return ly.hc && nv.is_multiple_of(16) && kernels::x86_512::on();
+    #[allow(unreachable_code)]
+    {
+        let _ = (ly, nv);
+        false
+    }
+}
+
+/// The items beta_alpha takes for one token.
+fn ba_items(ly: &RecLayer, nv: usize) -> usize {
+    if heads16(ly, nv) { nv / 16 } else { nv }
+}
+
 /// Item i = t * nv + h of the betas and decays for n tokens: head h's two f32 dots over token t's normed row (xn holds
 /// n rows). Each item makes the same calls on whichever thread runs it, so they can ride along in the products' sweep
 /// of the pool.
 fn beta_alpha(ly: &RecLayer, xn: &[f32], dm: usize, nv: usize, beta: SyncPtr<f32>, alpha: SyncPtr<f32>, i: usize) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    if heads16(ly, nv) {
+        // item i is 16 heads of one token: their sums side by side, then each head's number as below
+        let (t, h0) = (i / (nv / 16), i % (nv / 16) * 16);
+        let xt = &xn[t * dm..(t + 1) * dm];
+        let (mut b, mut al) = ([0.0f32; 16], [0.0f32; 16]);
+        crate::hc::x86::f32_rows(&ly.beta_w[h0 * dm..(h0 + 16) * dm], xt, &mut b);
+        crate::hc::x86::f32_rows(&ly.alpha_w[h0 * dm..(h0 + 16) * dm], xt, &mut al);
+        // SAFETY: item i owns these 16 entries of beta and alpha
+        let (bo, ao) = unsafe { (beta.slice(t * nv + h0, 16), alpha.slice(t * nv + h0, 16)) };
+        for k in 0..16 {
+            let al = al[k] + ly.dt_bias[h0 + k];
+            let sp = if al > 20.0 { al } else { (1.0 + al.exp()).ln() };
+            bo[k] = crate::ops::sigmoid(b[k]);
+            ao[k] = (sp * ly.a[h0 + k]).exp();
+        }
+        return;
+    }
     let (t, hh) = (i / nv, i % nv);
     let xt = &xn[t * dm..(t + 1) * dm];
     // qwen4exp: summed as ggml sums its bf16 matrices, with ggml's softplus, log(1 + exp)
@@ -611,9 +645,8 @@ pub fn rec_token(
         kda_products(w, h, ly, xq, xn, 1, &mut mixed, &mut z, &mut beta, &mut alpha)?;
     } else {
         let (tq, tz) = (w.layer(ly.l, "attn_qkv.weight")?, w.layer(ly.l, "attn_gate.weight")?);
-        crate::moe::apply_group_and(&mut [(Mat::of(&tq), &mut mixed[..]), (Mat::of(&tz), &mut z[..])], xq, nv, &|i| {
-            beta_alpha(ly, xn, dm, nv, bp, dp, i)
-        });
+        let jobs = &mut [(Mat::of(&tq), &mut mixed[..]), (Mat::of(&tz), &mut z[..])];
+        crate::moe::apply_group_and(jobs, xq, ba_items(ly, nv), &|i| beta_alpha(ly, xn, dm, nv, bp, dp, i));
     }
     prof.lap(0);
     // 2-4. the token's step through the state: the convolution with SiLU and the q/k L2 norms, the recurrence, and the
@@ -698,6 +731,41 @@ pub fn rec_block(
     let s = h.ssm.as_ref().unwrap();
     let (dm, d_inner) = (h.d_model as usize, s.d_inner as usize);
     let cc = conv_width(h);
+    if ly.hc && !ly.kda && !h.next && !st.log.active && crate::npu::layer_on("rec") && !NO_LAYER.get() {
+        // TORC_NPU_LAYER_CHECK=1: each layer's first NPU blocks are run on the CPU path too, from copies of the input
+        // and state, and the largest differences printed (a check of the graph, not for timing)
+        static CHECK: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| crate::switches::on("TORC_NPU_LAYER_CHECK"));
+        let before = CHECK.then(|| (st.clone(), x.to_vec()));
+        if rec_npu(w, h, ly, st, xn, x, n)? {
+            if let Some((mut st0, mut x0)) = before {
+                NO_LAYER.set(true);
+                let r = rec_block(w, h, ly, &mut st0, xn, xq, &mut x0, n);
+                NO_LAYER.set(false);
+                r?;
+                let md = |a: &[f32], b: &[f32]| {
+                    let (mut d, mut m) = (0f32, 0f32);
+                    for (p, q) in a.iter().zip(b) {
+                        d = d.max((p - q).abs());
+                        m = m.max(q.abs());
+                    }
+                    (d, m)
+                };
+                let f32s = |s: &RecState| {
+                    // SAFETY: the f32 state, 4-aligned (rec_npu checked)
+                    unsafe { std::slice::from_raw_parts(s.ssm.as_ptr() as *const f32, s.ssm.len() / 2) }.to_vec()
+                };
+                let (dx, mx) = md(x, &x0);
+                let (dc, mc) = md(&st.conv, &st0.conv);
+                let (ds, ms) = md(&f32s(st), &f32s(&st0));
+                eprintln!(
+                    "npu layer check: layer {} rows {n}: output diff {dx:.3e} of {mx:.3e}, window {dc:.3e} of {mc:.3e}, state {ds:.3e} of {ms:.3e}",
+                    ly.l
+                );
+            }
+            return Ok(());
+        }
+    }
     let mut prof = crate::Laps::start(&REC_NS);
     let mut mixed = crate::scratch::buf::<f32>("rec.mixed", n * cc);
     let mut z = crate::scratch::buf::<f32>("rec.z", n * d_inner);
@@ -715,9 +783,9 @@ pub fn rec_block(
         let (tq, tz) = (w.layer(ly.l, "attn_qkv.weight")?, w.layer(ly.l, "attn_gate.weight")?);
         let mut jobs = [(Mat::of(&tq), &mut mixed[..]), (Mat::of(&tz), &mut z[..])];
         if crate::npu::apply(&mut jobs, xn, n) {
-            crate::pool::par_for(n * nv, &bd);
+            crate::pool::par_for(n * ba_items(ly, nv), &bd);
         } else {
-            crate::moe::apply_group_multi_and(&mut jobs, xq, n, n * nv, &bd);
+            crate::moe::apply_group_multi_and(&mut jobs, xq, n, n * ba_items(ly, nv), &bd);
         }
     }
     prof.lap(0);
@@ -730,9 +798,10 @@ pub fn rec_block(
     if !crate::npu::apply(&mut jobs, &att, n) {
         let mut attq = crate::scratch::q8("rec.attq", n * nbi);
         let quant = if ly.hc { kops::q8k_quantize_gg } else { kops::q8k_quantize };
-        for t in 0..n {
-            quant(&att[t * d_inner..(t + 1) * d_inner], attq.sub_mut(t * nbi..(t + 1) * nbi));
-        }
+        let qp = crate::pool::Q8Ptr::new(attq.view_mut());
+        let row = |t: usize| &att[t * d_inner..(t + 1) * d_inner];
+        // SAFETY: item t owns row t's blocks
+        crate::pool::par_rows(n, &|t| quant(row(t), unsafe { qp.slice(t * nbi, nbi) }));
         prof.lap(4);
         crate::moe::apply_group_multi(&mut jobs, attq.view(), n);
     }
@@ -744,6 +813,243 @@ pub fn rec_block(
     }
     prof.lap(6);
     Ok(())
+}
+
+thread_local! {
+    /// set while TORC_NPU_LAYER_CHECK runs the CPU path of a block the NPU has just run
+    static NO_LAYER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// TORC_NPU_LAYER=rec: the whole layer for n rows on the NPU as one graph (tiers/npu.rs rec_layer), x += its output.
+/// Ok(false), with nothing changed, when the NPU does not take it (then the CPU path runs). qwen4exp only: the f32
+/// state, sigmoid-gated norm and the products as llama.cpp's builder has them.
+#[allow(clippy::too_many_arguments)]
+fn rec_npu(
+    w: &Weights,
+    h: &Hparams,
+    ly: &RecLayer,
+    st: &mut RecState,
+    xn: &[f32],
+    x: &mut [f32],
+    n: usize,
+) -> Result<bool> {
+    let dm = h.d_model as usize;
+    let Some((mats, spec, ssm)) = rec_spec(w, h, ly, st)? else { return Ok(false) };
+    let mut prof = crate::Laps::start(&REC_NS);
+    let mut out = crate::scratch::buf::<f32>("rec.out", n * dm);
+    // SAFETY: out holds n x dm (ssm_out's rows); the tables live in the layer (and the taps for the process); ssm is
+    // the state's f32 view (rec_spec)
+    if !unsafe { crate::npu::rec_layer(mats, spec, xn, dm, n, &mut out, &mut st.conv, &mut *ssm) } {
+        return Ok(false);
+    }
+    prof.lap(3);
+    for (xr, o) in x.chunks_exact_mut(dm).zip(out.chunks_exact(dm)) {
+        for i in 0..dm {
+            xr[i] += o[i];
+        }
+    }
+    prof.lap(6);
+    Ok(true)
+}
+
+/// A DeltaNet layer started on the NPU (rec_npu_begin): its output rows, which rec_npu_finish adds to x. Dropped
+/// without that, it waits for the graph (before `out` goes, since a struct's fields are dropped in order).
+pub struct RecPending {
+    graph: crate::npu::Started,
+    out: Vec<f32>,
+    dm: usize,
+}
+
+/// TORC_NPU_PIPE: the layer for n rows started on the NPU, to run while this thread does other work; the state is the
+/// NPU's until rec_npu_finish. None when the NPU does not take it (nothing started: run rec_block instead).
+pub fn rec_npu_begin(
+    w: &Weights,
+    h: &Hparams,
+    ly: &RecLayer,
+    st: &mut RecState,
+    xn: &[f32],
+    n: usize,
+) -> Result<Option<RecPending>> {
+    if !(ly.hc && !ly.kda && !ly.short && !h.next && !st.log.active && crate::npu::layer_on("rec")) {
+        return Ok(None);
+    }
+    let dm = h.d_model as usize;
+    let Some((mats, spec, ssm)) = rec_spec(w, h, ly, st)? else { return Ok(None) };
+    let mut out = vec![0f32; n * dm];
+    // SAFETY: out, st.conv and the state stay where they are until rec_npu_finish (the caller holds st and the
+    // pending block, and changes neither in between); the tables live in the layer
+    let started = unsafe { crate::npu::rec_begin(mats, spec, xn, dm, n, &mut out, &mut st.conv, &mut *ssm) };
+    Ok(started.then(|| RecPending { graph: crate::npu::layer_started(), out, dm }))
+}
+
+/// TORC_NPU_LAYER=hcl (with TORC_NPU_PIPE): the layer started on the NPU with its two mixes in the graph. res (n x hc
+/// x d_model streams) goes in and, at rec_npu_finish_hcl, comes back after the mixer's part; mixed1 (n x d_model) and
+/// inj1 (n x hc) get the experts' mix and its inject product. With res_out, a place for the same rows in the memory
+/// shared with the NPU (npu::arena), the streams come out there and res stays as it was. mix0 and mix1 are (down, up,
+/// inject addresses, norm) of the layer's two mixers. False when the NPU does not take it (nothing started).
+///
+/// # Safety
+/// res, mixed1 and inj1 hold n rows each and stay valid and untouched until rec_npu_finish_hcl; the norms live in the
+/// model.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn rec_hcl_begin(
+    w: &Weights,
+    h: &Hparams,
+    ly: &RecLayer,
+    st: &mut RecState,
+    mix0: ([usize; 3], *const f32),
+    mix1: ([usize; 3], *const f32),
+    res: &mut [f32],
+    res_out: Option<*mut f32>,
+    mixed1: &mut [f32],
+    inj1: &mut [f32],
+    n: usize,
+    dense: Option<(usize, &mut [f32], [usize; 3], &mut [f32])>,
+) -> Result<bool> {
+    if !(ly.hc && !ly.kda && !ly.short && !h.next && !st.log.active) {
+        return Ok(false);
+    }
+    let (dm, hc) = (h.d_model as usize, h.hc as usize);
+    if res.len() < n * hc * dm || mixed1.len() < n * dm || inj1.len() < n * hc {
+        return Ok(false);
+    }
+    let Some((mats, spec, ssm)) = rec_spec(w, h, ly, st)? else { return Ok(false) };
+    let args = crate::npu::HcArgs {
+        m0: mix0.0,
+        m1: mix1.0,
+        norm0: mix0.1,
+        norm1: mix1.1,
+        dm,
+        hc,
+        res: res.as_mut_ptr(),
+        res_out: res_out.unwrap_or(std::ptr::null_mut()),
+        mixed1: mixed1.as_mut_ptr(),
+        inj1: inj1.as_mut_ptr(),
+        router: 0,
+        logits: std::ptr::null_mut(),
+        shared: [0; 3],
+        shared_y: std::ptr::null_mut(),
+    };
+    // TORC_NPU_LAYER=moe: the router (its logits, n x experts) and the shared expert (n x dm) on mixed1 in the graph
+    let mut args = args;
+    if let Some((router, logits, shared, shared_y)) = dense {
+        if shared_y.len() < n * dm {
+            return Ok(false);
+        }
+        args.router = router;
+        args.logits = logits.as_mut_ptr();
+        args.shared = shared;
+        args.shared_y = shared_y.as_mut_ptr();
+    }
+    // SAFETY: by this function's contract; st.conv and the state stay put until the finish (rec_spec's view)
+    Ok(unsafe { crate::npu::hcl_begin(mats, spec, args, n, &mut st.conv, &mut *ssm) })
+}
+
+/// Waits for the layer rec_hcl_begin started (its outputs land where the begin said). False if it did not run: then
+/// nothing was written and the caller runs the layer's steps on the CPU.
+pub fn rec_npu_finish_hcl(graph: crate::npu::Started) -> bool {
+    let mut prof = crate::Laps::start(&REC_NS);
+    let ok = graph.finish();
+    prof.lap(3);
+    ok
+}
+
+/// Waits for the layer rec_npu_begin started and adds its output to x (n x d_model). False if it did not run: then
+/// the state is as it was before the begin, and the caller runs rec_block.
+pub fn rec_npu_finish(p: RecPending, x: &mut [f32]) -> bool {
+    let mut prof = crate::Laps::start(&REC_NS);
+    if !p.graph.finish() {
+        return false;
+    }
+    prof.lap(3);
+    for (xr, o) in x.chunks_exact_mut(p.dm).zip(p.out.chunks_exact(p.dm)) {
+        for i in 0..p.dm {
+            xr[i] += o[i];
+        }
+    }
+    prof.lap(6);
+    true
+}
+
+/// CpuMul's product: each row of x quantised as the CPU's own path does, times the matrix.
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
+fn cpu_mul(m: &kernels::npu::CpuMul, x: &[f32], y: &mut [f32]) {
+    // SAFETY: rec_spec's matrix, which lives as long as the model
+    let data = unsafe { std::slice::from_raw_parts(m.w, m.bytes) };
+    let mat = Mat { ty: m.ty, rows: m.rows, cols: m.cols, data };
+    let mut q = kernels::Q8::new(m.cols / QK);
+    for (x, y) in x.chunks_exact(m.cols).zip(y.chunks_exact_mut(m.rows)) {
+        kops::q8k_quantize_gg(x, q.view_mut());
+        mat.apply(q.view(), y);
+    }
+}
+
+/// The NPU layer's matrices (mapped addresses), shape and tables, and the state's f32 view; None when the state is not
+/// the f32 one rec_core keeps for qwen4exp.
+#[allow(clippy::type_complexity)]
+fn rec_spec(
+    w: &Weights,
+    h: &Hparams,
+    ly: &RecLayer,
+    st: &mut RecState,
+) -> Result<Option<([usize; 5], crate::npu::RecSpec, *mut [f32])>> {
+    let s = h.ssm.as_ref().unwrap();
+    let (ds, nv, nk, dc) = (s.ds as usize, s.n_value_heads as usize, s.n_key_heads as usize, s.d_conv as usize);
+    let cc = conv_width(h);
+    // the taps as the file holds them, [channel][tap]: made once from conv_taps ([tap][channel]) and kept for the
+    // process, since the NPU finds its copy by this address
+    static CT: std::sync::Mutex<Vec<(usize, Box<[f32]>)>> = std::sync::Mutex::new(Vec::new());
+    let ct = {
+        let mut ct = CT.lock().unwrap_or_else(|p| p.into_inner());
+        let key = ly.conv_taps.as_ptr() as usize;
+        match ct.iter().find(|(k, _)| *k == key) {
+            Some((_, b)) => b.as_ptr(),
+            None => {
+                let mut b = vec![0f32; dc * cc].into_boxed_slice();
+                for ch in 0..cc {
+                    for i in 0..dc {
+                        b[ch * dc + i] = ly.conv_taps[i * cc + ch];
+                    }
+                }
+                let p = b.as_ptr();
+                ct.push((key, b));
+                p
+            }
+        }
+    };
+    let addr = |name: &str| w.layer(ly.l, name).map(|t| t.data.as_ptr() as usize);
+    let mats = [
+        addr("attn_qkv.weight")?,
+        addr("attn_gate.weight")?,
+        addr("ssm_beta.weight")?,
+        addr("ssm_alpha.weight")?,
+        addr(out_w(ly))?,
+    ];
+    let spec = crate::npu::RecSpec {
+        conv_w: ct,
+        dt: ly.dt_bias.as_ptr(),
+        a: ly.a.as_ptr(),
+        norm: ly.norm_w.as_ptr(),
+        taps: dc,
+        channels: cc,
+        ds,
+        nk,
+        nv,
+        eps: h.eps,
+        #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
+        cpu: w.layer(ly.l, "attn_qkv.weight").ok().filter(|_| !crate::switches::is("TORC_NPU_CHECK", "0")).map(|t| {
+            let m = Mat::of(&t);
+            let (w, bytes) = (m.data.as_ptr(), m.data.len());
+            kernels::npu::CpuMul { ty: m.ty, w, bytes, rows: m.rows, cols: m.cols, mul: cpu_mul }
+        }),
+    };
+    if st.conv.len() < (dc - 1) * cc || st.ssm.len() < 2 * nv * ds * ds || !(st.ssm.as_ptr() as usize).is_multiple_of(4)
+    {
+        return Ok(None);
+    }
+    // the f32 state is held as pairs of u16 in a 4-aligned buffer (checked above, as rec_core asserts)
+    let ssm = std::ptr::slice_from_raw_parts_mut(st.ssm.as_mut_ptr() as *mut f32, nv * ds * ds);
+    Ok(Some((mats, spec, ssm)))
 }
 
 /// The n tokens' steps through the state, from their products, betas and decays (rec_core), logged when a revertible
@@ -950,18 +1256,14 @@ fn rec_core(
                     &cv[t0 * cc + 2 * kd + vh * ds + r0..],
                     &alpha[t0 * d_inner + vh * ds..],
                     &beta[t0 * nv + vh..],
-                    // SAFETY: NOT airtight (TORC_GDN_CHUNK only, off by default): the kernel writes only this item's
-                    // `rows` outputs of each token (stride d_inner), but this one slice also spans other items'
-                    // outputs between them, which those items write at the same time. Overlapping &mut slices across
-                    // threads break Rust's aliasing rules even with disjoint writes; the kernel should take a pointer
-                    // and a stride instead (left for the switch's next change)
-                    unsafe { ap.slice(t0 * d_inner + vh * ds + r0, (chunk - 1) * d_inner + rows) },
+                    // SAFETY: the item owns outputs r0..r0 + rows of value head vh for every token, and the kernel
+                    // holds one token's at a time
+                    |t| unsafe { ap.slice((t0 + t) * d_inner + vh * ds + r0, rows) },
                     scale,
                     chunk,
                     ds,
                     cc,
                     cc,
-                    d_inner,
                     d_inner,
                     rows,
                     nv,
@@ -971,12 +1273,11 @@ fn rec_core(
         }
         // TORC_REC_SIGMA=1 (qwen4exp's f32 state, blocks of SIGMA_MIN+ tokens): the state held as sigma x S' across the
         // block (kernels::delta_rule_f32_sigma: one pass a token where the plain step makes two), back to the plain S
-        // at the block's end. Rounding-level change, checked by KL; off by default, the plain path below unchanged
-        // Only a prompt's blocks: the scaled state rounds differently from the plain step, so with it on short
-        // blocks too a reply's bits depended on how its tokens fell into the drafts' verify passes (2 to 17 rows,
-        // sized by the planner from measured times), and the same request gave a different reply each run (found
-        // in testing: three hashes in three runs; without the switch, or without drafts, one). A reply's passes
-        // now take the plain step whatever their size
+        // at the block's end. A rounding-level change; off by default.
+        // Only a prompt's blocks: the scaled state rounds differently from the plain step, so on short blocks a reply's
+        // bits would depend on how its tokens fall into the drafts' verify passes, whose sizes the planner picks from
+        // timings, and the same request could give another reply each time. A reply's passes take the plain step
+        // whatever their size
         const SIGMA_MIN: usize = 32;
         static SIGMA: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_REC_SIGMA"));
         if f32s && *SIGMA && n >= SIGMA_MIN && !ly.kda {
@@ -1098,12 +1399,73 @@ fn rec_core(
         }
         None => crate::pool::par_stages(&[(nkh, &convs), (nv * rb, &steps)]),
         // ssm_out's row chunks, once every head (and so every block) is done
-        Some(m) => crate::pool::par_stages(&[
-            (nkh, &convs),
-            (nv * rb, &steps),
+        Some(m) => crate::pool::par_stages_dynamic(&[
+            Stage::new(nkh, &convs),
+            Stage::new(nv * rb, &steps),
             // SAFETY: attq is complete and no longer written (the stage before is done), and chunk i owns its rows
-            (m.chunks(), &|i| unsafe { m.apply_chunk(qp.part(0, nb), yp, i) }),
+            Stage::reading(m.chunks(), &|i| unsafe { m.apply_chunk(qp.part(0, nb), yp, i) }, &|i| m.chunk_reads(i)),
         ]),
     }
     prof.lap(3);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 16 heads an item (beta_alpha on a CPU of kernels::x86_512) give each head the numbers it gets alone.
+    #[test]
+    fn heads_by_sixteen_same_bits() {
+        let (dm, nv, n) = (100usize, 32usize, 3usize);
+        let mut s = 0x6b0a_2026_1223u64;
+        let mut v = |n: usize, k: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    ((s >> 40) as f32 / 8388608.0 - 1.0) * k
+                })
+                .collect()
+        };
+        let (beta_w, alpha_w, dt_bias, a) = (v(nv * dm, 0.3), v(nv * dm, 0.6), v(nv, 25.0), v(nv, 1.0));
+        let ly = RecLayer {
+            l: 0,
+            conv_taps: Vec::new(),
+            dt_bias,
+            a,
+            beta_w,
+            alpha_w,
+            norm_w: Vec::new(),
+            hc: true,
+            short: false,
+            kda: false,
+        };
+        let xn = v(n * dm, 2.0);
+        let (mut beta, mut alpha) = (vec![0.0f32; n * nv], vec![0.0f32; n * nv]);
+        for i in 0..n * ba_items(&ly, nv) {
+            beta_alpha(&ly, &xn, dm, nv, SyncPtr::new(&mut beta), SyncPtr::new(&mut alpha), i);
+        }
+        for (i, (b, al)) in beta.iter().zip(&alpha).enumerate() {
+            let (t, h) = (i / nv, i % nv);
+            // the same head as a layer of its own: one head an item on every CPU
+            let row = |w: &[f32]| w[h * dm..(h + 1) * dm].to_vec();
+            let one = RecLayer {
+                l: 0,
+                conv_taps: Vec::new(),
+                dt_bias: vec![ly.dt_bias[h]],
+                a: vec![ly.a[h]],
+                beta_w: row(&ly.beta_w),
+                alpha_w: row(&ly.alpha_w),
+                norm_w: Vec::new(),
+                hc: true,
+                short: false,
+                kda: false,
+            };
+            let (mut b1, mut a1) = ([0.0f32], [0.0f32]);
+            let xt = &xn[t * dm..(t + 1) * dm];
+            beta_alpha(&one, xt, dm, 1, SyncPtr::new(&mut b1), SyncPtr::new(&mut a1), 0);
+            assert_eq!((b.to_bits(), al.to_bits()), (b1[0].to_bits(), a1[0].to_bits()), "token {t} head {h}");
+        }
+    }
 }

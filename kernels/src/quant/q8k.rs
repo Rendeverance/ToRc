@@ -105,14 +105,28 @@ mod imp {
     }
 }
 
-/// Blocks of 256 with the scales given by s256 and s32 (amax -> (stored scale, multiplier)).
-fn blocks(x: &[f32], y: Q8m, s256: impl Fn(f32) -> (f32, f32), s32: impl Fn(f32) -> (f32, f32)) {
+/// Which of the two arrays to fill: the blocks of 256 (Q8m::k), the groups of 32 (Q8m::g), or both.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Fill {
+    Both,
+    Blocks,
+    Groups,
+}
+
+/// Blocks of 256 with the scales given by s256 and s32 (amax -> (stored scale, multiplier)). An array that is not asked
+/// for keeps what it had.
+fn blocks(x: &[f32], y: Q8m, fill: Fill, s256: impl Fn(f32) -> (f32, f32), s32: impl Fn(f32) -> (f32, f32)) {
     assert!(x.len().is_multiple_of(QK) && y.len() >= x.len() / QK && y.g.len() == y.k.len());
     for ((xb, yb), gb) in x.chunks_exact(QK).zip(y.k.iter_mut()).zip(y.g.iter_mut()) {
-        let (d, id) = s256(imp::amax(xb));
-        yb.d = d;
-        for g in 0..QK / 16 {
-            yb.bsums[g] = imp::group16(&xb[16 * g..16 * g + 16], id, &mut yb.qs[16 * g..16 * g + 16]);
+        if fill != Fill::Groups {
+            let (d, id) = s256(imp::amax(xb));
+            yb.d = d;
+            for g in 0..QK / 16 {
+                yb.bsums[g] = imp::group16(&xb[16 * g..16 * g + 16], id, &mut yb.qs[16 * g..16 * g + 16]);
+            }
+        }
+        if fill == Fill::Blocks {
+            continue;
         }
         for k in 0..8 {
             let (d, id) = s32(imp::amax(&xb[32 * k..32 * k + 32]));
@@ -135,7 +149,12 @@ fn plain(a: f32) -> (f32, f32) {
 
 /// The default quantiser (with crate::q8k_quantize_scalar's bits).
 pub fn quantize(x: &[f32], y: Q8m) {
-    blocks(x, y, plain, plain);
+    quantize_into(x, y, Fill::Both);
+}
+
+/// quantize into the arrays `fill` names.
+pub fn quantize_into(x: &[f32], y: Q8m, fill: Fill) {
+    blocks(x, y, fill, plain, plain);
 }
 
 /// f32 to IEEE half, rounding to nearest even (overflow becomes infinity, and a NaN stays a NaN).
@@ -171,6 +190,11 @@ pub fn f32_to_f16(f: f32) -> u16 {
 /// qwen4exp's quantiser (ggml's Q8_K scales): the 256-block's multiplier is 127 / amax, with d its reciprocal; each
 /// 32's d = amax / 127 is stored through fp16, with the multiplier 1 / d (of the f32 d).
 pub fn quantize_gg(x: &[f32], y: Q8m) {
+    quantize_gg_into(x, y, Fill::Both);
+}
+
+/// quantize_gg into the arrays `fill` names.
+pub fn quantize_gg_into(x: &[f32], y: Q8m, fill: Fill) {
     let s256 = |a: f32| {
         if a == 0.0 {
             (0.0, 0.0)
@@ -183,5 +207,5 @@ pub fn quantize_gg(x: &[f32], y: Q8m) {
         let d = a / 127.0;
         (crate::f16_to_f32(f32_to_f16(d)), if d != 0.0 { 1.0 / d } else { 0.0 })
     };
-    blocks(x, y, s256, s32);
+    blocks(x, y, fill, s256, s32);
 }

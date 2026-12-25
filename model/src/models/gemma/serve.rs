@@ -152,7 +152,8 @@ impl Serve for Engine {
         let mut reader = (!c.tools.is_empty()).then(Calls::default);
         // inside a thinking block, and still on its first line (the channel's name); its tokens
         let (mut thinking, mut head, mut n_think) = (false, false, 0usize);
-        'out: loop {
+        // no token asked for (max_tokens 0): the prompt is read and nothing is written, as on the Qwen engine
+        'out: while n_out < max {
             while let Some(t) = queue.pop_front() {
                 n_out += 1;
                 if Some(t) == self.end_turn || t == 1 {
@@ -341,7 +342,7 @@ impl Serve for Engine {
         if !calls.is_empty() && finish == "stop" {
             finish = "tool_calls";
         }
-        Ok(Reply { prompt: ids.len(), output: n_out, reasoning: n_think, finish, calls })
+        Ok(Reply { prompt: ids.len(), output: n_out, reasoning: n_think, finish, stop: None, calls })
     }
 
     fn kept(&self) -> usize {

@@ -5,8 +5,8 @@
 //! products are the same bits either way.
 //!
 //! TORC_CACHE_MB=m sets the budget (0 turns it off). By default the cache is on when the file does not fit in 80% of
-//! the installed memory, and it takes the free memory less the resident weights and a margin (6 GB, or 3 GB on one
-//! machine of two), at least 2 GB (weights.rs).
+//! the installed memory or in what is free, and it takes the free memory less the resident weights and 4 GB (6 GB with
+//! the NPU), at least 2 GB (weights.rs, cache_budget).
 
 use format::Result;
 use std::sync::Mutex;
@@ -170,6 +170,12 @@ impl ExpertCache {
     pub fn ask(&self, layer: u32, ids: &[u32]) -> Result<(Vec<*const u8>, Vec<bool>)> {
         self.count(layer, ids);
         self.own.ask(layer, ids)
+    }
+
+    /// A block's plan for a layer: every expert it will ask for there in its coming requests, which the cache then
+    /// keeps until asked for (ecache_own.rs plan).
+    pub fn plan(&self, layer: u32, ids: &[u32]) {
+        self.own.plan(layer, ids)
     }
 
     /// Loads ahead of use: up to `max` of `ids` (ranked best first) for `layer`, skipping those already held. The

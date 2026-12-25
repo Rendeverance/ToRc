@@ -308,9 +308,9 @@ fn gemm_iqg_matches_portable() {
     use kernels::neon;
     let mut rng = Rng(0x9e11_4c2b_07d3_51a8);
     for ty in [16u32, 17, 18, 22, 29, 21, 23] {
-        for (nb, rows) in [(1usize, 4usize), (3, 64), (8, 36)] {
+        for (nb, rows) in [(1usize, 4usize), (2, 20), (3, 64), (8, 36), (18, 8)] {
             let (w, rb) = weights(&mut rng, ty, rows, nb);
-            for nv in [1usize, 2, 3, 4, 5, 8, 9, 16, 17, 40] {
+            for nv in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 40] {
                 let xq = quantized(&mut rng, nv, nb);
                 let mut slow = vec![0f32; nv * rows];
                 if ty == 21 {
@@ -343,7 +343,7 @@ fn iq3s_lay_matches_iq3s() {
     use kernels::neon;
     let mut rng = Rng(0x3a5c_0d1e_9f27_4b86);
     let lb = neon::IQ3S_LAY_BLOCK;
-    for (nb, rows) in [(1usize, 4usize), (3, 8), (8, 36)] {
+    for (nb, rows) in [(1usize, 4usize), (2, 20), (3, 8), (8, 36), (18, 8)] {
         let (w, rb) = weights(&mut rng, 21, rows, nb);
         let mut lay = vec![0u8; rows * nb * lb];
         for (q, o) in lay.chunks_mut(4 * nb * lb).enumerate() {
@@ -361,7 +361,7 @@ fn iq3s_lay_matches_iq3s() {
         }
         // and through SMMLA (gemm_iq3s_lay) against gemm_iqg over the source rows, odd vector counts included
         if std::arch::is_aarch64_feature_detected!("i8mm") {
-            for nv in [2usize, 4, 5, 16, 17] {
+            for nv in [2usize, 3, 4, 5, 7, 9, 11, 16, 17] {
                 let xq = quantized(&mut rng, nv, nb);
                 let mut pk = vec![neon::PackedQ6::default(); neon::pack_q6_len(nv, nb)];
                 neon::pack_q6(&xq.k, nv, &mut pk);
@@ -388,7 +388,7 @@ fn iq3xxs_lay_matches_iqg() {
     use kernels::neon;
     let mut rng = Rng(0x18_3c5d_7e9f_0a1b);
     let lb = neon::IQ3S_LAY_BLOCK;
-    for (nb, rows) in [(1usize, 4usize), (3, 8), (8, 36)] {
+    for (nb, rows) in [(1usize, 4usize), (2, 20), (3, 8), (8, 36), (18, 8)] {
         let (w, rb) = weights(&mut rng, 18, rows, nb);
         let mut lay = vec![0u8; rows * nb * lb];
         for (q, o) in lay.chunks_mut(4 * nb * lb).enumerate() {
@@ -405,7 +405,7 @@ fn iq3xxs_lay_matches_iqg() {
             assert_eq!(bits(&y), bits(&want), "iq3xxs_lay nb {nb} rows {rows} nv {nv}");
         }
         if std::arch::is_aarch64_feature_detected!("i8mm") {
-            for nv in [2usize, 4, 5, 16, 17] {
+            for nv in [2usize, 3, 4, 5, 7, 9, 11, 16, 17] {
                 let xq = quantized(&mut rng, nv, nb);
                 let mut pk = vec![neon::PackedQ6::default(); neon::pack_q6_len(nv, nb)];
                 neon::pack_q6(&xq.k, nv, &mut pk);
@@ -477,13 +477,7 @@ fn neon_single_vector_kernels_match() {
                         3 => run("q4_1_dot_rows".into(), &|y| neon::q4_1_dot_rows(&w, rb, rows, &xq.g, y)),
                         8 => run("q8_0_dot_rows".into(), &|y| neon::q8_0_dot_rows(&w, rb, rows, &xq.g, y)),
                         14 => run("q6k_dot_rows".into(), &|y| neon::q6k_dot_rows(&w, rb, rows, &xq.k, y)),
-                        _ => {
-                            for r in [1usize, 2, 4] {
-                                run(format!("iq4nl_dot_rows r {r}"), &|y| {
-                                    neon::iq4nl_dot_rows(&w, rb, rows, &xq.g, y, r)
-                                });
-                            }
-                        }
+                        _ => run("iq4nl_dot_rows".into(), &|y| neon::iq4nl_dot_rows(&w, rb, rows, &xq.g, y)),
                     }
                 }
                 for (name, y) in got {
@@ -528,24 +522,30 @@ fn gemm_q45k_matches() {
     }
     let mut rng = Rng(61);
     for ty in [12u32, 13] {
-        for (nb, rows) in [(1usize, 4usize), (3, 64), (8, 36)] {
+        for (nb, rows) in [(1usize, 4usize), (2, 20), (3, 64), (8, 36), (18, 8)] {
             let (w, rb) = weights(&mut rng, ty, rows, nb);
-            for nv in [1usize, 2, 3, 4, 5, 8, 16, 17] {
+            for nv in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17] {
                 let xq = quantized(&mut rng, nv, nb);
                 let want = bits(&matmul(ty, &w, rb, rows, xq.view(), nv));
                 let mut pk = vec![kernels::neon::PackedK::default(); kernels::neon::pack_k_len(nv, nb)];
                 kernels::neon::pack_k(&xq.k, nv, &mut pk);
-                let mut y = vec![0f32; nv * rows];
-                // SAFETY: I8MM checked; rows a multiple of 4; y holds nv x rows
-                unsafe { kernels::neon::gemm_q45k(ty == 13, &w, rb, rows, &pk, nv, nb, y.as_mut_ptr(), rows) };
-                assert_eq!(bits(&y), want, "type {ty} nb {nb} rows {rows} nv {nv}");
+                // with room left between the vectors' outputs that nothing may write to
+                let ys = rows + 3;
+                let mut y = vec![7f32; nv * ys];
+                // SAFETY: I8MM checked; rows a multiple of 4; y holds nv x ys
+                unsafe { kernels::neon::gemm_q45k(ty == 13, &w, rb, rows, &pk, nv, nb, y.as_mut_ptr(), ys) };
+                for (v, y) in y.chunks_exact(ys).enumerate() {
+                    let at = v * rows..(v + 1) * rows;
+                    assert_eq!(bits(&y[..rows]), want[at], "type {ty} nb {nb} rows {rows} nv {nv} v {v}");
+                    assert_eq!(y[rows..], [7.0; 3], "type {ty} nb {nb} rows {rows} nv {nv} v {v}");
+                }
             }
         }
     }
 }
 
-/// q45k_lay4 + gemm_q45k_lay: the same bits as the reference (and so as gemm_q45k), 4-row and 8-row passes,
-/// panels, odd vector counts.
+/// q45k_lay4 + gemm_q45k_lay: the same bits as the reference (and so as gemm_q45k), every number of pairs a pass takes,
+/// odd vector counts, sums at their limits.
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn gemm_q45k_lay_matches() {
@@ -555,15 +555,20 @@ fn gemm_q45k_lay_matches() {
     let mut rng = Rng(67);
     for ty in [12u32, 13] {
         let five = ty == 13;
-        for (nb, rows) in [(1usize, 4usize), (3, 64), (8, 36)] {
+        for (nb, rows) in [(1usize, 4usize), (2, 20), (3, 64), (8, 36), (18, 8)] {
             let (w, rb) = weights(&mut rng, ty, rows, nb);
             let quad = nb * kernels::neon::q45k_lay_bytes(five);
             let mut lay = vec![0u8; rows / 4 * quad];
             for r in (0..rows).step_by(4) {
                 kernels::neon::q45k_lay4(five, &w[r * rb..], rb, nb, &mut lay[r / 4 * quad..(r / 4 + 1) * quad]);
             }
-            for nv in [1usize, 2, 3, 4, 5, 8, 9, 16, 17, 40] {
-                let xq = quantized(&mut rng, nv, nb);
+            for nv in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 40] {
+                let mut xq = quantized(&mut rng, nv, nb);
+                if nv > 1 {
+                    // the largest activation sums there are, of either sign: a block of one value
+                    kernels::q8k_quantize(&vec![1.0; nb * QK], xq.sub_mut(0..nb));
+                    kernels::q8k_quantize(&vec![-1.0; nb * QK], xq.sub_mut(nb..2 * nb));
+                }
                 let want = bits(&matmul(ty, &w, rb, rows, xq.view(), nv));
                 let mut pk = vec![kernels::neon::PackedK::default(); kernels::neon::pack_k_len(nv, nb)];
                 kernels::neon::pack_k(&xq.k, nv, &mut pk);
@@ -592,14 +597,14 @@ fn gemm_q6_lay_matches() {
     }
     use kernels::neon;
     let mut rng = Rng(71);
-    for (nb, rows) in [(1usize, 4usize), (3, 64), (8, 36)] {
+    for (nb, rows) in [(1usize, 4usize), (2, 20), (3, 64), (8, 36), (18, 8)] {
         let (w, rb) = weights(&mut rng, 14, rows, nb);
         let quad = nb * neon::Q6_LAY_BYTES;
         let mut lay = vec![0u8; rows / 4 * quad];
         for r in (0..rows).step_by(4) {
             neon::q6_lay4(&w[r * rb..], rb, nb, &mut lay[r / 4 * quad..(r / 4 + 1) * quad]);
         }
-        for nv in [1usize, 2, 3, 4, 5, 8, 9, 16, 17, 40] {
+        for nv in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 40] {
             let xq = quantized(&mut rng, nv, nb);
             let want = bits(&matmul(14, &w, rb, rows, xq.view(), nv));
             let mut pk = vec![neon::PackedQ6::default(); neon::pack_q6_len(nv, nb)];
@@ -632,14 +637,14 @@ fn gemm_q3_lay_matches() {
     }
     use kernels::neon;
     let mut rng = Rng(73);
-    for (nb, rows) in [(1usize, 4usize), (3, 64), (8, 36)] {
+    for (nb, rows) in [(1usize, 4usize), (2, 20), (3, 64), (8, 36), (18, 8)] {
         let (w, rb) = weights(&mut rng, 11, rows, nb);
         let quad = nb * neon::Q3_LAY_BYTES;
         let mut lay = vec![0u8; rows / 4 * quad];
         for r in (0..rows).step_by(4) {
             neon::q3k_lay4(&w[r * rb..], rb, nb, &mut lay[r / 4 * quad..(r / 4 + 1) * quad]);
         }
-        for nv in [1usize, 2, 3, 4, 5, 8, 9, 16, 17, 40] {
+        for nv in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 40] {
             let xq = quantized(&mut rng, nv, nb);
             let want = bits(&matmul(11, &w, rb, rows, xq.view(), nv));
             let mut pk = vec![neon::PackedQ6::default(); neon::pack_q6_len(nv, nb)];
@@ -659,7 +664,8 @@ fn gemm_q3_lay_matches() {
 }
 
 /// ARM: Q8_0 rows laid out by q8_0_lay4 under gemm_x4::<Q8x4> (from the packed vectors) and x4_matmul::<Q8x4> (1-3
-/// vectors) give q8_0_matmul' bits over the source, as do the generic passes over Q4_0's repack (Q4x4).
+/// vectors) give q8_0_matmul' bits over the source, as do the generic passes over Q4_0's repack (Q4x4) and IQ4_NL's
+/// (IQ4NLx4), the last also those of gemm_mmla_packed::<IQ4NL>.
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn gemm_x4_matches() {
@@ -668,8 +674,8 @@ fn gemm_x4_matches() {
     }
     use kernels::neon;
     let mut rng = Rng(73);
-    for (nb, rows) in [(1usize, 4usize), (3, 64), (8, 36)] {
-        for ty in [8u32, 2] {
+    for (nb, rows) in [(1usize, 4usize), (2, 20), (3, 64), (8, 36), (18, 8)] {
+        for ty in [8u32, 2, 20] {
             let (w, rb) = weights(&mut rng, ty, rows, nb);
             let g = if ty == 8 { neon::Q8_LAY_GROUP } else { neon::Q4X4_GROUP };
             let quad = nb * 8 * g;
@@ -682,15 +688,34 @@ fn gemm_x4_matches() {
                     neon::q4_0_repack4(&w[r * rb..], rb, nb, o)
                 }
             }
-            for nv in [1usize, 2, 3, 4, 5, 8, 9, 16, 17, 40] {
+            for nv in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 40, 64] {
                 let xq = quantized(&mut rng, nv, nb);
                 let want = bits(&matmul(ty, &w, rb, rows, xq.view(), nv));
                 let mut pk = vec![neon::Packed::default(); neon::pack_len(nv, nb)];
                 neon::mmla_pack(&xq.g, nv, &mut pk);
                 let mut y = vec![0f32; nv * rows];
+                // the type's own rows, with room left between the vectors' outputs that nothing may write to
+                let ys = rows + 3;
+                let mut own = vec![7f32; nv * ys];
+                let o = own.as_mut_ptr();
+                // SAFETY: I8MM checked; rows a multiple of 4; w holds the rows, pk the vectors; own holds nv x ys
+                unsafe {
+                    match ty {
+                        20 => neon::gemm_mmla_packed::<neon::IQ4NL>(&w, rb, rows, &pk, nv, nb, o, ys),
+                        8 => neon::gemm_mmla_packed::<neon::Q80>(&w, rb, rows, &pk, nv, nb, o, ys),
+                        _ => neon::gemm_mmla_packed::<neon::Q40>(&w, rb, rows, &pk, nv, nb, o, ys),
+                    }
+                };
+                for (v, own) in own.chunks_exact(ys).enumerate() {
+                    let at = v * rows..(v + 1) * rows;
+                    assert_eq!(bits(&own[..rows]), want[at], "gemm_mmla ty {ty} nb {nb} rows {rows} nv {nv} v {v}");
+                    assert_eq!(own[rows..], [7.0; 3], "gemm_mmla ty {ty} nb {nb} rows {rows} nv {nv} v {v}");
+                }
                 // SAFETY: I8MM checked; rows a multiple of 4; lay holds rows / 4 quads; y holds nv x rows
                 unsafe {
-                    if ty == 8 {
+                    if ty == 20 {
+                        neon::gemm_x4::<neon::IQ4NLx4>(&lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows)
+                    } else if ty == 8 {
                         neon::gemm_x4::<neon::Q8x4>(&lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows)
                     } else {
                         neon::gemm_x4::<neon::Q4x4>(&lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows)
@@ -701,7 +726,9 @@ fn gemm_x4_matches() {
                     let mut y1 = vec![0f32; nv * rows];
                     // SAFETY: DotProd (native); as above
                     unsafe {
-                        if ty == 8 {
+                        if ty == 20 {
+                            neon::x4_matmul::<neon::IQ4NLx4>(&lay, rows, &xq.g, nv, y1.as_mut_ptr(), rows)
+                        } else if ty == 8 {
                             neon::x4_matmul::<neon::Q8x4>(&lay, rows, &xq.g, nv, y1.as_mut_ptr(), rows)
                         } else {
                             neon::x4_matmul::<neon::Q4x4>(&lay, rows, &xq.g, nv, y1.as_mut_ptr(), rows)
@@ -752,9 +779,9 @@ fn gemm_mmla_q5_matches() {
     use kernels::neon;
     let mut rng = Rng(0x55_1d2c_3b4a_5968);
     for ty in [6u32, 7, 39] {
-        for (nb, rows) in [(1usize, 4usize), (3, 12), (8, 36)] {
+        for (nb, rows) in [(1usize, 4usize), (2, 20), (3, 12), (8, 36), (18, 8)] {
             let (w, rb) = weights(&mut rng, ty, rows, nb);
-            for nv in [2usize, 3, 4, 5, 16, 17, 40] {
+            for nv in [2usize, 3, 4, 5, 6, 7, 9, 11, 16, 17, 40] {
                 let xq = quantized(&mut rng, nv, nb);
                 let mut pk = vec![neon::Packed::default(); neon::pack_len(nv, nb)];
                 neon::mmla_pack(&xq.g, nv, &mut pk);
@@ -1127,7 +1154,8 @@ fn bench_q45k_mt() {
 #[test]
 fn x86_kernels_match() {
     let mut rng = Rng(61);
-    let vnni = std::arch::is_x86_feature_detected!("avxvnni");
+    // the K-quants' passes take VNNI in either form, the Q4_0 and Q8_0 ones AVX-VNNI alone
+    let (vnni, avx) = (kernels::x86mm::vnni() > 0, std::arch::is_x86_feature_detected!("avxvnni"));
     for (nb, rows) in [(2usize, 64usize), (8, 40)] {
         let (w, rb) = weights(&mut rng, 2, rows, nb);
         let xq = quantized(&mut rng, 1, nb);
@@ -1145,12 +1173,16 @@ fn x86_kernels_match() {
             (12, "q45k_gemm8 Q4_K"),
             (13, "q45k_gemm8 Q5_K"),
         ] {
+            if matches!(ty, 2 | 8) && !avx {
+                continue;
+            }
             let (w, rb) = weights(&mut rng, ty, rows, nb);
             for nv in [1usize, 3, 4, 5, 8, 9, 17] {
                 let xq = quantized(&mut rng, nv, nb);
                 let mut y = vec![0f32; nv * rows];
                 let r8 = rows / 8 * 8;
-                // SAFETY: AVX-VNNI checked; y holds nv x rows; the kernels take whole groups of 8 rows
+                // SAFETY: VNNI checked, in the form each takes; y holds nv x rows; the kernels take whole groups of 8
+                // rows
                 unsafe {
                     match ty {
                         2 => kernels::x86::q4_0_gemm8(&w[..r8 * rb], rb, r8, &xq.g, nv, y.as_mut_ptr(), rows),
@@ -1243,6 +1275,53 @@ fn x86_iq_gemm8_matches() {
                 unsafe { kernels::x86mm::iq_gemm8(ty, &w, rb, rows, &xq.k, nv, y.as_mut_ptr(), rows) };
                 let want = matmul(ty, &w, rb, rows, xq.view(), nv);
                 assert_eq!(bits(&y), bits(&want), "iq_gemm8 type {ty} nb {nb} nv {nv}");
+            }
+        }
+    }
+}
+
+/// x86-64 with AVX512-VNNI: the kernels with 16 rows in the lanes (x86_512) give the row kernels' bits for every type
+/// they take, for each number of vectors a pass can have, with activation sums at their limits, and write nothing
+/// between the outputs.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+#[test]
+fn x86_512_matches() {
+    use kernels::x86_512::{k_block_bytes, k_gemm16, on, pos_block_bytes, pos_gemm16};
+    if !on() {
+        return;
+    }
+    let mut rng = Rng(73);
+    for (nb, rows) in [(1usize, 16usize), (2, 64), (3, 32), (8, 16), (18, 16)] {
+        for ty in [2u32, 3, 6, 7, 8, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23, 29, 39] {
+            let (w, rb) = weights(&mut rng, ty, rows, nb);
+            for nv in (1..=17usize).chain([31, 64, 65]) {
+                let mut xq = quantized(&mut rng, nv, nb);
+                if nv == 3 {
+                    // every activation at its limit, all of one sign in a vector
+                    for (i, (k, g)) in xq.k.iter_mut().zip(xq.g.iter_mut()).enumerate() {
+                        let q = if i / nb % 2 == 0 { 127i8 } else { -127 };
+                        (k.qs, k.bsums) = ([q; QK], [q as i16 * 16; QK / 16]);
+                        (g.qs, g.sums) = ([q; QK], [q as i16 * 32; 8]);
+                    }
+                }
+                let ys = rows + 3;
+                let mut y = vec![7.5f32; nv * ys];
+                // SAFETY: the CPU has the instructions (on); y holds nv x ys, and rows is a multiple of 16
+                unsafe {
+                    if pos_block_bytes(ty) > 0 {
+                        pos_gemm16(ty, &w, rb, rows, &xq.g, nv, y.as_mut_ptr(), ys);
+                    } else {
+                        assert!(k_block_bytes(ty) > 0);
+                        k_gemm16(ty, &w, rb, rows, &xq.k, nv, y.as_mut_ptr(), ys);
+                    }
+                }
+                let want = matmul(ty, &w, rb, rows, xq.view(), nv);
+                for v in 0..nv {
+                    let (got, gap) = y[v * ys..(v + 1) * ys].split_at(rows);
+                    let want = &want[v * rows..(v + 1) * rows];
+                    assert_eq!(bits(got), bits(want), "type {ty} nb {nb} nv {nv} vector {v}");
+                    assert!(gap.iter().all(|&g| g == 7.5), "type {ty} nb {nb} nv {nv}: written past the rows");
+                }
             }
         }
     }
@@ -1656,13 +1735,13 @@ fn bench_q45k_ram_body() {
 }
 
 /// An ignored benchmark: x86-64 Q4_K / Q5_K rows (512 x 2048) one thread, GMAC/s: x86mm (a row's block for up to 4
-/// vectors at a time) against q45k_gemm8 (8 rows in the lanes, AVX-VNNI). cargo test --release -p torc-kernels --test
+/// vectors at a time) against q45k_gemm8 (8 rows in the lanes, VNNI). cargo test --release -p torc-kernels --test
 /// parity bench_q45k_x86 -- --ignored --nocapture
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
 #[test]
 #[ignore]
 fn bench_q45k_x86() {
-    if !std::arch::is_x86_feature_detected!("avxvnni") {
+    if kernels::x86mm::vnni() == 0 {
         return;
     }
     let mut rng = Rng(5);

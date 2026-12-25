@@ -6,9 +6,10 @@ bit for bit what one machine gives. Code: `model/src/runtime/pipe.rs`.
 
 ## Run it
 
-Both machines need the same model file (any path). The model is split by layers, not by file: each machine maps the
-whole file but only ever reads its own layers from it, so each one's memory holds its half. Where the split falls is
-learned (half to start with, then whatever balanced the two machines on earlier runs of that model).
+Both machines need the same ToRc version (0.1.18 speaks pipe protocol 16 and refuses an older one when it connects) and
+the same model file (any path). The model is split by layers, not by file: each machine maps the whole file but only
+ever reads its own layers from it, so each one's memory holds its half. Where the split falls is learned (half to start
+with, then whatever balanced the two machines on earlier runs of that model).
 
 In the desktop app: on the worker, tick "This is the second machine" on the Load screen, pick the network the main
 machine reaches it on under "Wait for the first machine on", which shows once that box is ticked (it waits on
@@ -36,16 +37,34 @@ with other networks attached set `TORC_PIPE_BIND=<the link's address on the work
 Any address the main machine can reach will do; a fast direct link (USB4, 10 GbE) helps. The worker resets at each new
 run, and serves each of a server's slots (`TORC_SLOTS`) on a connection of its own.
 
+## Memory
+
+Each machine counts only its own layers when it decides whether the model fits in memory (GUIDE, Making it fast, step
+9), so a model bigger than one machine can sit whole in the two. The main machine counts the layers up to the split it
+learned on earlier runs, and the worker counts from the split it was last asked for (half the layers the first time),
+both with two layers to spare. If the split then gives the worker more layers than it made room for, it says so and may
+read slowly: start the worker again, or set `TORC_PIPE_SPLIT` to the same number on both machines. A machine without the
+memory for its half streams its experts from its own disk.
+
+## The NPU on both machines
+
+`TORC_NPU=1` is set on each machine for itself. With Qwen4 (not Flash Next, unless `TORC_NPU_PIPE=1`) each machine then
+works on a prompt block's two halves at the same time, one on its NPU and one on its CPU ([GUIDE.md](GUIDE.md), Making
+it fast, step 5), and torc-server reads prompts of 3,000 tokens or more in blocks of 2,048 (`TORC_BLOCK_LONG` overrides
+it). Two Snapdragon X boxes over USB4 read the GSQ IQ3_XXS file at 635 tokens a second at 4k and 718 at 16k, and Q4_K_M at
+680 and 757 (ToRc 0.1.18; 0.1.17: 396 and 422, 297 and 310).
+
 ## Settings
 
 | Setting | Default | What it does |
 |---|---|---|
 | `TORC_PIPE=host:port` | off | use the worker |
 | `TORC_PIPE_BIND=address` (worker) | every interface | the address the worker listens on |
-| `TORC_PIPE_SPLIT=S` | learned | the first layer the worker runs; otherwise the balance learned on earlier runs of a model of this shape (saved in ToRc's cache folder, %LOCALAPPDATA%\torc or ~/.cache/torc, running mean), else half |
+| `TORC_PIPE_SPLIT=S` (both) | learned | the first layer the worker runs, and on the worker the layers it makes room in memory for; otherwise the balance learned on earlier runs of a model of this shape (saved in ToRc's cache folder, %LOCALAPPDATA%\torc or ~/.cache/torc, running mean), else half |
+| `TORC_PIPE_TIMEOUT=s` | 90 | the longest the main machine waits for a reply, or for a request to go out to a worker that has stopped reading; 0 waits for ever |
 | `block=N` (torc-run) | - | prompt block size: smaller blocks keep both machines busy |
 | `TORC_PIPE_PULL=1` | off | gen mode: after the prompt, pull the worker's layer states back and reply on this machine alone |
-| `TORC_CACHE_LAYERS=a-b` | this machine's half | the layers a machine loads ahead: its expert cache's warm set and its NPU's hot experts. By default the main machine takes 0 to S + 2 and the worker S - 2 to the end (S from `TORC_PIPE_SPLIT`, else half), so a split learned a layer or two off S is still covered; for two machines that differ, set `TORC_PIPE_SPLIT`. With `TORC_PIPE_PULL` or `TORC_PIPE_FALLBACK` the main machine loads every layer |
+| `TORC_CACHE_LAYERS=a-b` | this machine's half | the layers a machine loads ahead: its expert cache's warm set and its NPU's hot experts. By default the main machine takes 0 to S + 2 and the worker S - 2 to the end (S from `TORC_PIPE_SPLIT`, else the split of an earlier run, else half), so a split a layer or two off S is still covered; for two machines that differ, set `TORC_PIPE_SPLIT` on both. With `TORC_PIPE_PULL` or `TORC_PIPE_FALLBACK` the main machine loads every layer |
 | `TORC_PIPE_TUNED=1` (main) | off | tune and run the pair as one: see below |
 | `TORC_SLOTS=N` (main) | 1 | several chats at once: see below |
 | `TORC_SLOT_SLICE=ms` (main) | 1000 | with slots, the least time a prompt is read before it gives way to a waiting chat |
@@ -82,19 +101,22 @@ one is refused at the hello). The switch is off until it has been measured on ev
 - With several conversations (`TORC_SLOTS`) a Qwen4 file's drafts are checked several at a time as one block through
   both machines, and the conversations hand each other the machines mid-pass: two of them write at about one
   machine's speed each (`TORC_PIPE_BLOCKDRAFT=0` goes back to one token a pass).
-- A long prompt's checkpoint is taken every 16,384 tokens (`TORC_CHECKPOINT`): each one waits for the pipeline to
-  empty, so fewer of them reads faster.
+- Pictures go over two machines on Qwen3.5, Qwen3.6 and Qwen3 VL. Only the main machine needs the vision file
+  (`TORC_MMPROJ`). With Qwen3 VL the main machine has to run at least the first 3 layers. A Qwen4 file takes a picture
+  on one machine only and refuses it here. The desktop app offers Vision the same way.
+- A long prompt's checkpoint is taken every 16,384 tokens (`TORC_CHECKPOINT`), inside the read, so it costs no speed: a
+  smaller number only means less to read again after a dropped link.
 
 ## When the link drops or damages a frame
 
-Every frame the two machines send each other ends with a check over its bytes and its number on the connection (pipe
-protocol 15, ToRc 0.1.17). Windows has a USB4 network adapter check TCP's checksum itself, and a pair of Snapdragon X
-boxes measured one segment's bytes delivered in another's place about once in 70 GB, with no error; the check makes
-that an error like a dropped link. torc-server then connects to the worker again and goes on: a prompt from its last
-checkpoint (taken at the start of every stretch of 512 tokens or more, `TORC_CHECKPOINT_MIN`, then every 16,384), a
-reply from its prompt's mark, without drafts. A short prompt with no checkpoint yet fails its request and the next
-request starts from zero; torc-run stops. The log says so each time ("arrived damaged or out of turn", with a count
-since the start). `TORC_PIPE_DAMAGE=N` changes one byte of the Nth frame of rows a machine sends, to see it happen.
+Every frame the two machines send each other ends with a check over its bytes and its number on the connection (since
+ToRc 0.1.17). Windows has a USB4 network adapter check TCP's checksum itself, and a pair of Snapdragon X boxes measured
+one segment's bytes delivered in another's place about once in 70 GB, with no error; the check makes that an error like
+a dropped link. torc-server then connects to the worker again and goes on: a prompt from its last checkpoint (taken at
+the start of every stretch of 512 tokens or more, `TORC_CHECKPOINT_MIN`, then every 16,384), a reply from its prompt's
+mark, without drafts. A short prompt with no checkpoint yet fails its request and the next request starts from zero;
+torc-run stops. The log says so each time ("arrived damaged or out of turn", with a count since the start).
+`TORC_PIPE_DAMAGE=N` changes one byte of the Nth frame of rows a machine sends, to see it happen.
 
 ## Only the worker's half on the worker
 

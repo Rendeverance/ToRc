@@ -61,7 +61,8 @@ pub fn chosen() -> Value {
         "guided": by(s("TORC_NPU_GUIDED"), "guided", true),
         "pin": by(s("TORC_PIN"), "pin", !cfg!(target_os = "linux")),
         "decode_threads": by(s("TORC_DECODE_THREADS"), "decode_threads", true),
-        "npu_hot": by(s("TORC_NPU_HOT"), "npu_hot", true),
+        // (Qwen4's overlap takes none, whatever was tuned without it)
+        "npu_hot": by(s("TORC_NPU_HOT"), "npu_hot", !crate::npu::overlap_default()),
     })
 }
 

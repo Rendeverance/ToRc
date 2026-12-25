@@ -31,24 +31,25 @@ nothing:
 
 | Engine | Block rule (untuned) | Work split | Two machines |
 |---|---|---|---|
-| Qwen family, ERNIE 4.5, GLM Flash, Moonlight, LFM2 | 512 on the CPU, 256 with the NPU (more on some, see `TORC_BLOCK` in [SWITCHES.md](SWITCHES.md)), 128 on two machines | measured | yes |
+| Qwen family, ERNIE 4.5, GLM Flash, Moonlight, LFM2 | 512 on the CPU, 256 with the NPU (2048 on Qwen4 and the Qwen3.5 / 3.6 MoE models, and on Flash Next when it fits in memory), 128 on two machines | measured | yes |
 | Inkling 2 | 512 on one machine, 256 on two | not measured (its experts always use guided runs) | yes |
 | Gemma 4 | 512 | measured | no |
 | gpt-oss | 512 | not measured (its experts' work is split by block size alone) | no |
 
-With no tune file each engine reads with its rule above, as it always has, so an untuned model runs as before. A tuned block is kept with the rule it was measured from: when a later build has another rule for the model and layout, the old tuned block is passed over and the new rule reads until `torc-tune` runs again (a block tuned on an older engine otherwise holds a faster one back).
+With no tune file each engine reads with its rule above, as it always has, so an untuned model runs as before. A tuned block is kept with the rule it was measured from: when a later build has another rule for the model and layout, the old tuned block is passed over and the new rule reads until `torc-tune` runs again (a block tuned on an older engine otherwise holds a faster one back). The other tuned values stay in use, whatever engine measured them. Each is kept with a version, and when torc-tune's values are from an older engine the server says so in its log at the start, and the app beside the model.
 
 One more value is learned by the server rather than by `torc-tune`: with the GPU tier on, the GPU's share of each
 block's attention, measured on the first long prompts and kept in the same file (GUIDE, Making it fast).
 
-Run it with the server's environment (`TORC_NPU`, and `TORC_PIPE` with the worker up for two machines): the result
-is kept per layout, one machine or two, NPU or CPU, since the best block changes with both. On two machines it also
-races the chosen block against bigger ones on one long prompt (4,678 tokens) and keeps a second, long-prompt block
-when one wins: a pipeline's best block for a short prompt is smaller than its best for a long one. It does not measure what one pass has settled: a
-block more than 10% behind after its first pass is not run again, the work split and pinning stop after one pass when
-the two settings are more than 10% apart, and those two stages read one text (the climb reads all three). On two machines it runs on
-the main one; with `TORC_PIPE_TUNED=1` it tunes the worker's half together with it ([TWO-BOX.md](TWO-BOX.md), Tuning
-the pair).
+Run it with the server's environment (`TORC_NPU`, and `TORC_PIPE` with the worker up for two machines): the result is
+kept per layout, one machine or two, NPU or CPU, since the best block changes with both. On two machines it also races
+the chosen block against bigger ones on one long prompt (4,678 tokens) and keeps a second, long-prompt block when one
+wins: a pipeline's best block for a short prompt is smaller than its best for a long one. Qwen4 with the NPU on two
+machines doesn't use that second block: from 3,000 tokens on it reads in blocks of 2048, unless `TORC_BLOCK_LONG` says
+otherwise. It does not measure what one pass has settled: a block more than 10% behind after its first pass is not run
+again, the work split and pinning stop after one pass when the two settings are more than 10% apart, and those two
+stages read one text (the climb reads all three). On two machines it runs on the main one; with `TORC_PIPE_TUNED=1` it
+tunes the worker's half together with it ([TWO-BOX.md](TWO-BOX.md), Tuning the pair).
 
 ## How a setting is measured
 
@@ -84,7 +85,8 @@ again afterwards; it reads the file once.
 
 The NPU and the GPU's share of long prompts read faster, but they round differently from the CPU, so the results are
 not bit-exact: not with the CPU's, and not between platforms and vendors. The effect on quality is slight, and replies
-are written on the CPU (except with Gemma's whole-NPU tier, `TORC_NPU=pure`).
+are written on the CPU (except with Gemma's whole-NPU tier, `TORC_NPU=pure`). With Qwen4 the NPU also turns on 8-bit
+attention scores, which the CPU then uses for replies too.
 
 So when Auto-tune finishes, the app asks: on a Snapdragon X with the NPU off, whether to use the NPU, and once the GPU
 switch is on, whether to keep using the GPU. Using it is the highlighted choice, CPU only the other. Once answered, it
@@ -99,16 +101,16 @@ started with, the model file it was measured on
 and the hardware. `tools/bench/torc-bench.js` keeps the same settings in every row of its CSV, so a result always says
 how it was run.
 
-In the desktop app, Settings > Share settings saves the loaded model's settings as a file, and reads one back in from
-a settings file or a benchmark CSV. Reading in (`POST /torc/settings`) writes the values a switch or the tune file
-chose (not the engine's defaults, which differ from machine to machine) into this machine's tune file for the same
-model, under the layout they were measured in (one machine or two, NPU or CPU), and the model loads again with them.
-They count as tuned values: a switch still wins over them, and running `torc-tune` measures the block, the
-split, pinning and the reply threads again on this machine. The hot experts a layer stay as read in (`TORC_NPU_HOT`
-overrides them), and more than 16 are only taken where the whole model fits in memory with 8 GB to spare. Settings
-that name a model file of another size or shape are refused. A switch holding a path or an address is never written
-into a profile, and the app only takes switches back in that are plain numbers or single words and point at nothing
-on the disk or the network.
+In the desktop app, Settings > Share settings saves the loaded model's settings as a file, and reads one back in from a
+settings file or a benchmark CSV. Reading in (`POST /torc/settings`) writes the values a switch or the tune file chose
+(not the engine's defaults, which differ from machine to machine) into this machine's tune file for the same model,
+under the layout they were measured in (one machine or two, NPU or CPU), and the model loads again with them. They count
+as tuned values: a switch still wins over them, and running `torc-tune` measures the block, the split, pinning and the
+reply threads again on this machine. The hot experts a layer stay as read in (`TORC_NPU_HOT` overrides them), and more
+than 16 are only taken where the whole model fits in memory with 8 GB to spare; Qwen4 takes none, whatever was read in,
+unless `TORC_NPU_PIPE=0`. Settings that name a model file of another size or shape are refused. A switch holding a path
+or an address is never written into a profile, and the app only takes switches back in that are plain numbers or single
+words and point at nothing on the disk or the network.
 
 ## Planned
 

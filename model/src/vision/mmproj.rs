@@ -21,6 +21,8 @@ use crate::moe::Mat;
 /// The weights a vision projector file holds in practice.
 const F32: u32 = 0;
 const F16: u32 = 1;
+/// bfloat16, the top half of an f32: how the stock Qwen4 projector file stores its matrices.
+const BF16: u32 = 30;
 /// ggml's Q8_0: 34 bytes per 32 weights. The tower's own matrices are Q8_0 rows, so a file that already stores them
 /// that way is read without a loss the engine would not take itself.
 const Q8_0: u32 = 8;
@@ -145,7 +147,7 @@ pub struct Tower {
 }
 
 /// One deepstack projector: a LayerNorm over a merged cell's four patches, then up/GELU/down to the language model's
-/// width — the same shape as the merger, run on the output of three of the tower's blocks instead of on its last one.
+/// width - the same shape as the merger, run on the output of three of the tower's blocks instead of on its last one.
 /// The language model adds the rows of each one to the hidden states of one of its first layers, which is what makes
 /// a Qwen3 VL picture the features of three depths rather than one.
 pub struct Deepstack {
@@ -173,19 +175,31 @@ pub struct Mmproj {
     pub tower: Tower,
 }
 
-/// Reads a vision projector's metadata. Cheap: it is the header only.
-pub fn info(path: &str) -> Result<Info, String> {
+/// A projector file's metadata and the type of its vision projector, for any type (head::open picks the head by it).
+fn header(path: &str) -> Result<(Gguf, Meta, String), String> {
     let g = Gguf::open(path).map_err(|e| format!("{path}: {e}"))?;
     let m = Meta::parse(&g.metadata).map_err(|e| format!("{path}: {e}"))?;
-    let arch = g.arch.clone();
-    if arch != "clip" {
-        return Err(format!("{path}: architecture is {arch}; a vision projector file says clip"));
+    if g.arch != "clip" {
+        return Err(format!("{path}: architecture is {}; a vision projector file says clip", g.arch));
     }
+    // a file for pictures and sound names a type for each
+    let name = m.str("clip.projector_type").or_else(|| m.str("clip.vision.projector_type"));
+    let name = name.ok_or_else(|| format!("{path}: clip.projector_type is missing"))?.to_string();
+    Ok((g, m, name))
+}
+
+/// The type of a projector file's vision projector, as the file names it.
+pub fn projector_type(path: &str) -> Result<String, String> {
+    header(path).map(|(.., name)| name)
+}
+
+/// Reads a vision projector's metadata. Cheap: it is the header only.
+pub fn info(path: &str) -> Result<Info, String> {
+    let (g, m, projector) = header(path)?;
+    let arch = g.arch;
     let need = |k: &str| -> Result<u32, String> {
         m.u32(k).ok_or_else(|| format!("{path}: {k} is missing, this is not a vision projector file?"))
     };
-    let projector =
-        m.str("clip.projector_type").ok_or_else(|| format!("{path}: clip.projector_type is missing"))?.to_string();
     let mean = arr3(&m, "clip.vision.image_mean", path)?;
     let std = arr3(&m, "clip.vision.image_std", path)?;
     let n_embd = need("clip.vision.embedding_length")? as usize;
@@ -263,19 +277,13 @@ fn deepstack_blocks(m: &Meta, n_layer: usize, path: &str) -> Result<Vec<usize>, 
     Ok(out)
 }
 
-/// The projectors this build can run, for the error message and for `torc info`.
-pub const SUPPORTED: &[&str] = &["qwen3vl_merger"];
-
 impl Mmproj {
-    /// Loads a vision projector: its metadata, then every weight the tower needs.
+    /// Loads a vision projector of qwen3vl's type: its metadata, then every weight the tower needs. (The server comes
+    /// through head::open; torc-vit, which looks inside this tower, comes here.)
     pub fn load(path: &str) -> Result<Mmproj, String> {
         let inf = info(path)?;
-        if !SUPPORTED.contains(&inf.projector.as_str()) {
-            return Err(format!(
-                "{path}: projector {} is not implemented; this build does {} (Qwen3 VL, Qwen3.5/3.6 vision)",
-                inf.projector,
-                SUPPORTED.join(", ")
-            ));
+        if inf.projector != super::qwen3vl::KIND.name {
+            return Err(super::head::not_here(path, &inf.projector));
         }
         let g = Gguf::open(path).map_err(|e| format!("{path}: {e}"))?;
         let maps = g
@@ -292,9 +300,9 @@ impl Mmproj {
         // ggml names a matrix by its columns first, so the loader's shapes below are (cols, rows)
         let rd = |name: &str, want: &[u64]| -> Result<Vec<f32>, String> {
             let t = g.tensor(name).ok_or_else(|| format!("{path}: tensor {name} is missing"))?;
-            if t.ty != F32 && t.ty != F16 && t.ty != Q8_0 {
+            if t.ty != F32 && t.ty != F16 && t.ty != BF16 && t.ty != Q8_0 {
                 return Err(format!(
-                    "{path}: tensor {name} is ggml type {}, and this reads fp16, fp32 and Q8_0 only",
+                    "{path}: tensor {name} is ggml type {}, and this reads fp16, bf16, fp32 and Q8_0 only",
                     t.ty
                 ));
             }

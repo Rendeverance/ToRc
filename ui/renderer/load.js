@@ -1,7 +1,11 @@
 // load.js - the Load a model sheet, and the sheet that runs the tuner or the benchmark and shows what it prints.
 
 const WAIT_FOR_REPLY = 'Wait for the reply to finish, or press Stop';
-const WAIT_FOR_JOB = 'Wait for the tuner or the benchmark to finish, or stop it';
+const WAIT_FOR_JOB = 'Wait for the tuner, the benchmark or the update to finish';
+const WAIT_FOR_LOAD = 'A model is loading: wait for it, or unload it';
+
+// The architectures whose engine reads pictures, given their vision file (VISION.md)
+const READS_PICTURES = ['qwen35', 'qwen35moe', 'qwen3vl', 'qwen4exp'];
 
 function openLoader() {
   if (S.busy) return toast(WAIT_FOR_REPLY);
@@ -48,15 +52,23 @@ function openLoader() {
     'Some models ship a second file, an mmproj GGUF, that turns a picture into something the model can read. Put ' +
       'it in the same folder as the model (or leave it at the top of a downloaded repo, one folder up) and tick ' +
       'this, and the Image button attaches pictures (JPEG or PNG) to ' +
-      'a message. Pictures take memory and a few seconds each to read. One machine only, for now.',
+      'a message. Pictures take memory and a few seconds each to read. Qwen3.5, Qwen3.6, Qwen3 VL and Qwen4 read ' +
+      'them. On two machines only this one needs the vision file, and Qwen4 reads them on one machine only.',
   );
-  // which vision file the chosen model has, said beside the tick; none (or two machines) greys it out
+  // which vision file the chosen model has, said beside the tick; none, or a model that takes no pictures, greys it out
+  let visionAsked = 0;
   const visionFor = async (path) => {
-    const found = path ? (await window.torc.visionFile(path)).file : null;
+    const mine = ++visionAsked;
+    const [file, m] = path ? await Promise.all([window.torc.visionFile(path), window.torc.modelArch(path)]) : [{}, {}];
+    // another model or another second machine was chosen meanwhile: its own answer is the one to show
+    if (mine !== visionAsked) return;
+    const found = file.file || null;
     const hint = vision[0].querySelector('.lb span');
-    const two = !!(S.settings.worker || '').trim();
+    // an architecture that could not be read is left to the engine to judge
+    const blind = !!m.arch && !READS_PICTURES.includes(m.arch);
+    const alone = m.arch === 'qwen4exp' && twoMachines();
     const input = visionTick.querySelector('input');
-    input.disabled = !found || two;
+    input.disabled = !found || blind || alone;
     visionTick.classList.toggle('off', input.disabled);
     // the model's folder, to say where it looked; a vision file from the folder above says so
     const folderOf = (file) => {
@@ -65,14 +77,16 @@ function openLoader() {
     };
     const where = path ? folderOf(path) : '';
     const above = found && folderOf(found) !== where ? ' (folder above)' : '';
-    const text = two
-      ? 'One machine only for now: clear Second machine to use it'
-      : found
-        ? `Reads pictures, with ${baseName(found)}${above}`
-        : path
-          ? `No vision file (mmproj GGUF) in ${where} or the folder above: put it next to the model`
-          : 'No vision file (mmproj) beside this model';
-    if (hint) hint.textContent = text;
+    const text = blind
+      ? 'This model does not read pictures'
+      : alone
+        ? 'Qwen4 reads pictures on one machine only: clear Second machine to use it'
+        : found
+          ? `Reads pictures, with ${baseName(found)}${above}`
+          : path
+            ? `No vision file (mmproj GGUF) in ${where} or the folder above: put it next to the model`
+            : 'No vision file (mmproj) beside this model';
+    if (hint) hint.title = hint.textContent = text;
   };
   visionFor(s.lastModel);
   const threadChoices = ['auto', 2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32].map((v) => [String(v), String(v)]);
@@ -152,9 +166,16 @@ function openLoader() {
     custom,
   );
 
-  const worker = field('text', s.worker, (v) => setSettings({ worker: v.trim() }).then(syncTuneLabel), {
-    placeholder: 'none',
-  });
+  const worker = field(
+    'text',
+    s.worker,
+    (v) =>
+      setSettings({ worker: v.trim() }).then(() => {
+        syncTuneLabel();
+        visionFor(S.settings.lastModel);
+      }),
+    { placeholder: 'none' },
+  );
   const waitOn = row(
     'Wait for the first machine on',
     'The network the first machine reaches this one on',
@@ -170,10 +191,12 @@ function openLoader() {
         'NPU',
         npuHint() || 'Reads prompts faster',
         npuSwitch(),
-        'Current support includes Snapdragon X NPUs. Intel and AMD NPU support is planned when I have access to ' +
-        'suitable hardware or contributors can assist. Puts part of reading a ' +
-        'prompt on the NPU. It isn’t bit-exact, so it only touches prompts, never replies. On one machine it ' +
-        'also learns which experts your work uses and reads faster from the second session.',
+        'Current support includes the NPUs of the Snapdragon X and X2 Elite. Intel and AMD NPU support is planned ' +
+        'when I have access to suitable hardware or contributors can assist. Puts part of reading a ' +
+        'prompt on the NPU. It isn’t bit-exact, so it only reads prompts, and replies are written on the CPU (with ' +
+        'Qwen4 it also turns on attention in 8-bit integers, which replies use too). Qwen4 runs whole layers on it ' +
+        'from the start. With the other models the engine learns which experts your work uses and reads faster ' +
+        'from the second session.',
       ),
       row(
         'Fast mode',
@@ -207,6 +230,7 @@ function openLoader() {
           setSettings({ asWorker: v }).then(() => {
             showWaitOn(v);
             syncTuneLabel();
+            visionFor(S.settings.lastModel);
           }),
         ),
         'Tick this on the machine that helps, not the one you chat on. Load then holds the later layers of the ' +
@@ -268,7 +292,11 @@ function npuHint() {
 function npuSwitch() {
   const usable = S.info.npu === 'snapdragon';
   const t = toggle(S.settings.npu && usable, (v) => setSettings({ npu: v }).then(renderPane));
-  if (usable) return t;
+  if (usable) {
+    const both = el('span', 'ctl');
+    both.append(geniexButton(), t);
+    return both;
+  }
   t.querySelector('input').disabled = true;
   t.classList.add('off');
   if (S.info.npu === 'none') return t;
@@ -277,19 +305,55 @@ function npuSwitch() {
   return wrap;
 }
 
+// The way to GenieX, whose library the NPU needs: shown where that library is missing, or `always` (it is too old).
+function geniexButton(always) {
+  const get = el('button', 'btn', 'Get GenieX');
+  get.title = 'Opens the page of GenieX, a free download from Qualcomm that the NPU needs';
+  get.hidden = !always;
+  get.onclick = async () => {
+    const r = await window.torc.openGeniex();
+    if (!r.ok) toast(`The page did not open: ${r.error}`);
+  };
+  if (!always) window.torc.npuLibrary().then((there) => (get.hidden = there));
+  return get;
+}
+
+// The first Load on a Snapdragon X asks about the NPU, which is off until then. Either answer loads the model; closed
+// without one, the next Load asks again. A TORC_NPU typed in Advanced is an answer too.
+function askNpuFirst() {
+  if (S.info.npu !== 'snapdragon' || S.settings.npu || (S.settings.asked || {}).npu) return false;
+  if ((S.settings.env || {}).TORC_NPU !== undefined) return false;
+  sheet('Before the first load', 'This machine has an NPU that ToRc can use.').append(consent('npu', loadNow));
+  return true;
+}
+
 async function loadNow() {
   if (S.busy) return toast(WAIT_FOR_REPLY);
   if (S.job) return toast(WAIT_FOR_JOB);
+  if (S.loading) return toast(WAIT_FOR_LOAD);
   if (!S.settings.lastModel) return toast('Choose a model file first');
+  if (askNpuFirst()) return;
   closeSheet();
-  const was = S.loaded;
-  const wasVision = S.vision;
-  S.loaded = null;
-  S.vision = false;
+  const was = { loaded: S.loaded, vision: S.vision, asWorker: S.asWorker, notices: S.notices };
+  Object.assign(S, { loading: true, loadStopped: false, loadLog: [], loaded: null, vision: false, notices: [] });
   setStatus('Loading the model', true);
-  renderPane();
+  render();
+  // a value typed just before Load is still on its way to the settings file, which the load reads
+  await S.saving;
   const asked = JSON.parse(JSON.stringify(S.settings));
-  const r = await window.torc.load();
+  let r;
+  try {
+    r = await window.torc.load();
+    // Unload pressed before there was an engine to stop
+    if (r.ok && S.loadStopped) await window.torc.unload();
+  } catch (e) {
+    r = { ok: false, error: String(e.message || e) };
+  }
+  if (S.loadStopped && !r.kept) {
+    Object.assign(S, { loading: false, asWorker: false, notices: [] });
+    setStatus('No model loaded', false);
+    return render();
+  }
   S.asWorker = !!(r.ok && r.worker);
   if (r.ok) {
     S.loadedWith = asked;
@@ -306,21 +370,22 @@ async function loadNow() {
     const where = r.addresses && r.addresses.length ? r.addresses.join(' or ') : 'this machine, port 50052';
     setStatus(`Second machine: waiting for the first one. Its Second machine box: ${where}`, false);
   } else if (r.ok) {
-    S.loadedCtx = S.settings.ctx;
+    S.loadedCtx = asked.ctx;
     // the engine says whether it reads pictures (the Vision tick, and a vision file it could read)
     S.vision = !!r.vision;
-    S.modelArch = await window.torc.modelArch(S.settings.lastModel);
+    S.modelArch = await window.torc.modelArch(asked.lastModel);
     S.loaded = r.name;
     setStatus('Idle', false);
   } else {
     // refused before anything was stopped: the model that was loaded still is
-    if (r.kept) {
-      S.loaded = was;
-      S.vision = wasVision;
-    }
-    setStatus(`The model did not load: ${r.error}`, false);
-    toast(r.error);
+    if (r.kept) Object.assign(S, was);
+    // the engine prints why it stops before it does
+    const said = r.kept ? '' : lastLine(S.loadLog);
+    const why = said ? `${r.error}. Its last line: ${said}` : r.error;
+    setStatus(`The model did not load: ${why}`, false);
+    toast(why);
   }
+  S.loading = false;
   render();
 }
 
@@ -393,6 +458,7 @@ async function openJob(kind, args) {
   const converting = kind === 'convert';
   if (S.busy) return toast(WAIT_FOR_REPLY);
   if (S.job) return toast(WAIT_FOR_JOB);
+  if (S.loading) return toast(WAIT_FOR_LOAD);
   if (tuning && !S.settings.lastModel) return toast('Choose a model file first');
   if (kind === 'bench' && !S.loaded) return toast('Load a model first');
 
@@ -426,22 +492,18 @@ async function openJob(kind, args) {
   };
 
   setStatus({ tune: 'Tuning', bench: 'Measuring', convert: 'Converting' }[kind], true);
-  const was = S.loaded;
-  if (tuning) {
-    // the tuner needs the model to itself, so the engine is stopped for it
-    S.loaded = null;
-    S.vision = false;
-    renderPane();
-  }
+  const was = { loaded: S.loaded, vision: S.vision, asWorker: S.asWorker, notices: S.notices };
   // nothing else may load, chat or start another job until it ends, and its sheet stays open for its Stop
   S.job = true;
-  const r = await window.torc.job(kind, args || {});
+  // the tuner needs the model to itself, so the engine is stopped for it
+  if (tuning) Object.assign(S, { loaded: null, vision: false, asWorker: false, notices: [] });
+  render();
+  const failed = (e) => ({ ok: false, error: String(e.message || e) });
+  const r = await window.torc.job(kind, args || {}).catch(failed);
   S.job = false;
-  if (tuning && r.kept) {
-    // it failed before the engine was stopped, so the model is still loaded
-    S.loaded = was;
-    renderPane();
-  }
+  // it failed before the engine was stopped, so the model is still loaded
+  if (tuning && r.kept) Object.assign(S, was);
+  render();
   S.onJobLine = null;
   stop.remove();
   log.textContent += r.ok ? `${NL}Done.` : `${NL}${r.error || `Stopped (exit ${r.code}).`}`;
@@ -472,8 +534,8 @@ function toAsk() {
 
 // The question before the NPU or the GPU is used. Using it is the highlighted choice, since it is faster and the
 // effect is slight, but the user decides. No number: how far the odds move depends on the model, and means nothing
-// to someone choosing.
-function consent(kind) {
+// to someone choosing. `then`: what to do once it is answered.
+function consent(kind, then) {
   const npu = kind === 'npu';
   const box = el('div', 'note consent');
   box.append(
@@ -481,16 +543,27 @@ function consent(kind) {
     el(
       'p',
       '',
-      'It reads prompts faster, with a slight effect on quality from rounding: the results are not exact with the ' +
-        'CPU’s, or between platforms and vendors. Replies are still written on the CPU.',
+      npu
+        ? 'Using the NPU is highly recommended for maximum performance. It changes answers ever so slightly, but in ' +
+            'practical use the difference is tiny. Replies are still written on the CPU.'
+        : 'It reads prompts faster, with a slight effect on quality from rounding: the results are not exact with ' +
+            'the CPU’s, or between platforms and vendors. Replies are still written on the CPU.',
     ),
   );
+  if (npu) {
+    const need = el('p', '', 'It needs GenieX, a free download from Qualcomm that isn’t on this machine yet: ');
+    need.hidden = true;
+    need.append(geniexButton());
+    window.torc.npuLibrary().then((there) => (need.hidden = there));
+    box.append(need);
+  }
   const btns = el('div', 'row-actions');
   const answer = async (on) => {
     // after any save still in flight, so two answers in a row both stay remembered
     await S.saving;
     await setSettings({ [kind]: on, asked: { ...(S.settings.asked || {}), [kind]: true } });
     renderPane();
+    if (then) return then();
     const what = npu ? 'the NPU' : 'the GPU for long prompts';
     btns.replaceChildren(el('span', '', on ? `Using ${what} from the next Load.` : 'CPU only. Nothing else changes.'));
   };

@@ -258,7 +258,7 @@ impl MtpBlock {
         // a fill only wants the cache rows: their keys and values, with the same bits, without the queries, the
         // attention over the prompt and the output
         if fill && kv_only {
-            crate::attn::attn_fill_kv(mw, h, &self.attn, &mut self.kv, pos0, &xn, xq.view(), n)?;
+            crate::attn::attn_fill_kv(mw, h, &self.attn, &mut self.kv, pos0, None, &xn, xq.view(), n)?;
             return Ok(Vec::new());
         }
         attn_block(mw, h, &self.attn, eng, &mut self.kv, pos0, None, &xn, xq.view(), &mut x, n)?;

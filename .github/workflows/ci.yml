@@ -1,5 +1,8 @@
 name: CI
 
+# Every action is pinned to a commit, in all the workflows, as a tag can be moved. rust-toolchain has to be a commit of
+# its master branch (its README: the ones behind @stable and @nightly are deleted in time).
+
 on:
   push:
   pull_request:
@@ -8,9 +11,10 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 (v5.1.0)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - name: Formatting (rustfmt.toml)
         run: cargo fmt --all -- --check
@@ -26,6 +30,10 @@ jobs:
         run: |
           rustup target add aarch64-pc-windows-gnullvm
           cargo clippy --release --workspace --all-targets --target aarch64-pc-windows-gnullvm -- -D warnings
+      - name: The macOS build compiles and passes the lints (no job here runs on a Mac)
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo clippy --release --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
       - name: The desktop app (its own workspace)
         shell: bash
         run: |
@@ -48,8 +56,10 @@ jobs:
   windows-arm:
     runs-on: windows-11-arm
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 (v5.1.0)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - name: Build, with the GPU tier as the release zips have it
         run: cargo build --release --workspace --features torc-model/gpu
       - name: Test
@@ -61,8 +71,10 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 (v5.1.0)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - name: Build, with the GPU tier as the release zips have it
         run: cargo build --release --workspace --features torc-model/gpu
       - name: Test
@@ -79,8 +91,10 @@ jobs:
   sanitizer:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 (v5.1.0)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly
       - name: Tests under AddressSanitizer
         env:
           RUSTFLAGS: -Zsanitizer=address -C target-cpu=x86-64-v3

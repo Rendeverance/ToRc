@@ -9,7 +9,8 @@
 use crate::hparams::Hparams;
 use crate::moe::Mat;
 use crate::ops::{rms_norm_inplace, rope_neox, sigmoid};
-use crate::pool::SyncPtr;
+use crate::picture::Planes;
+use crate::pool::{Stage, SyncPtr};
 use crate::weights::Weights;
 use format::{Result, err};
 use kernels::{Q8s, QK, ops as kops};
@@ -708,6 +709,33 @@ pub(crate) fn quant16(src: &[f32], dst: &mut [i16]) -> f32 {
     mx / 32767.0
 }
 
+/// One row's rope table: its position's, or with a picture in the prompt its four planes' (`plane`), in the layout the
+/// model was trained with. Qwen3 VL has two pairs of 64 (61 and 62) that neither height nor width takes: they turn by
+/// the temporal position, for a picture's rows as for words, as in Qwen's own code (transformers' Qwen3VLTextRotary-
+/// Embedding writes height and width over a table that is all temporal). llama.cpp leaves them at 0 for both, which
+/// TORC_QWEN3VL_ROPE=llama.cpp does here. No other model has such a pair.
+pub(crate) fn rope_table(h: &Hparams, cs: &mut [f32], sn: &mut [f32], pos: u32, plane: Option<[u32; 4]>) {
+    let interleaved = |cs: &mut [f32], sn: &mut [f32], p: [u32; 4]| {
+        crate::ops::rope_row_interleaved(cs, sn, p, h.n_rot, h.rope_base, &h.rope_sections)
+    };
+    match plane {
+        None if spare_at_zero(h) => interleaved(cs, sn, [pos, pos, pos, 0]),
+        None => crate::ops::rope_row(cs, sn, pos, h.n_rot, h.rope_base),
+        Some([t, y, x, _]) if h.rope_interleaved => {
+            interleaved(cs, sn, [t, y, x, if spare_at_zero(h) { 0 } else { t }])
+        }
+        Some(p) => crate::ops::rope_row_sections(cs, sn, p, h.n_rot, h.rope_base, &h.rope_sections),
+    }
+}
+
+/// Whether the rope pairs no picture plane takes stay at 0: a model that has some (Qwen3 VL) with
+/// TORC_QWEN3VL_ROPE=llama.cpp.
+fn spare_at_zero(h: &Hparams) -> bool {
+    static LLAMA: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| crate::switches::is("TORC_QWEN3VL_ROPE", "llama.cpp"));
+    *LLAMA && h.rope_interleaved && !crate::ops::interleaves(&h.rope_sections, h.n_rot)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn attn_token(
     w: &Weights,
@@ -755,8 +783,8 @@ pub fn attn_token(
     let mut out = buf("attn.out", dm);
     let (ap, qp, op, gate) =
         (SyncPtr::new(&mut att), crate::pool::Q8Ptr::new(attq.view_mut()), SyncPtr::new(&mut out), &gate);
-    crate::pool::par_stages(&[
-        (qd / QK, &|b| {
+    crate::pool::par_stages_dynamic(&[
+        Stage::new(qd / QK, &|b| {
             // SAFETY: item b owns att[b * QK..(b + 1) * QK] and attq[b]
             let (a, y) = unsafe { (ap.slice(b * QK, QK), qp.slice(b, 1)) };
             if ly.gated {
@@ -768,7 +796,7 @@ pub fn attn_token(
             if h.hc > 0 { kops::q8k_quantize_gg(a, y) } else { kops::q8k_quantize(a, y) }
         }),
         // SAFETY: attq is complete and no longer written (the stage before is done), and chunk i owns its rows
-        (wo.chunks(), &|i| unsafe { wo.apply_chunk(qp.part(0, qd / QK), op, i) }),
+        Stage::reading(wo.chunks(), &|i| unsafe { wo.apply_chunk(qp.part(0, qd / QK), op, i) }, &|i| wo.chunk_reads(i)),
     ]);
     for i in 0..dm {
         x[i] += out[i];
@@ -850,9 +878,9 @@ pub fn attn_block(
     if !crate::npu::apply(&mut jobs, &att, n) {
         let mut attq = crate::scratch::q8("attn.attq", n * nbq);
         let quant = if h.hc > 0 { kops::q8k_quantize_gg } else { kops::q8k_quantize };
-        for t in 0..n {
-            quant(&att[t * qd..(t + 1) * qd], attq.sub_mut(t * nbq..(t + 1) * nbq));
-        }
+        let qp = crate::pool::Q8Ptr::new(attq.view_mut());
+        // SAFETY: item t owns row t's blocks
+        crate::pool::par_rows(n, &|t| quant(&att[t * qd..(t + 1) * qd], unsafe { qp.slice(t * nbq, nbq) }));
         ATTN_NS[QUANT].fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         crate::moe::apply_group_multi(&mut jobs, attq.view(), n);
     }
@@ -867,7 +895,7 @@ pub fn attn_block(
 
 /// Only attn_block's keys and values: the K and V products of the n rows, their norms, rope and cache rows at positions
 /// pos0.., with the same bits attn_block writes, and no queries, attention or output. This is the MTP block's fill over
-/// a prompt, where nothing reads the rows' outputs. TORC_MTP_FILL_FULL=1 runs attn_block instead.
+/// a prompt, where nothing reads the rows' outputs. TORC_MTP_FILL_FULL=1 runs attn_block instead. `pos4` as attn_block.
 #[allow(clippy::too_many_arguments)]
 pub fn attn_fill_kv(
     w: &Weights,
@@ -875,6 +903,7 @@ pub fn attn_fill_kv(
     ly: &AttnLayer,
     kv: &mut KvCache,
     pos0: u32,
+    pos4: Option<&[[u32; 4]]>,
     xn: &[f32],
     xq: Q8s,
     n: usize,
@@ -907,7 +936,7 @@ pub fn attn_fill_kv(
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
         for t in c * 8..(c * 8 + 8).min(n) {
             let pos = pos0 + t as u32;
-            crate::ops::rope_row(&mut cs, &mut sn, pos, h.n_rot, h.rope_base);
+            rope_table(h, &mut cs, &mut sn, pos, pos4.map(|p| p[t]));
             // SAFETY: token t's row of kk and its cache rows (position pos, every KV head) belong to this task alone
             unsafe {
                 let row = KvRow {
@@ -948,14 +977,76 @@ fn attn_block_core(
     att: &mut [f32],
     n: usize,
 ) {
+    let (hd, nh) = (h.head_dim as usize, h.n_head as usize);
+    let qd = nh * hd;
+    let mut q = crate::scratch::buf::<f32>("attn.q", n * qd);
+    let mut gate = crate::scratch::buf::<f32>("attn.gate", n * qd);
+    let tp = std::time::Instant::now();
+    prep_rows(h, ly, kv, pos0, pos4, big, kk, vv, &mut q, &mut gate, n);
+    ATTN_NS[PREP].fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    // the GPU tier (gpu feature, TORC_GPU_ATTN=1) runs the block when it covers it, sharing the tokens with the CPU
+    #[cfg(feature = "gpu")]
+    let gpu = crate::gpu::run_block(kv, &eng.f, &q, qd, n, pos0 as usize, att);
+    #[cfg(not(feature = "gpu"))]
+    let gpu: Option<usize> = None;
+    match gpu {
+        Some(hi) => kv.gpu_lo = hi,
+        None => match select_of(kv, 0) {
+            // TORC_ATTN_EXACT=1: attention in f64 (Fattn::run_block_exact), the judge for the faster paths' rounding
+            None if *ATTN_EXACT => eng.f.run_block_exact(kv, &q, qd, n, pos0, att),
+            sel => eng.f.run_block(kv, &q, qd, n, pos0, att, sel.as_ref()),
+        },
+    }
+    ATTN_NS[CORE].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    if ly.gated {
+        gate_mul(att, &gate);
+    }
+    ATTN_NS[GATE].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// One token's products, into its q (normed and rotated), its output gate, and its K and V (K normed and rotated, both
+/// quantised into the cache at pos).
+#[allow(clippy::too_many_arguments)]
+/// A position's cache rows, written through the pool's shared pointers (attn_block_core).
+struct KvRow<'a> {
+    cap: usize,
+    fmt: KvFmt,
+    pos: usize,
+    hd: usize,
+    k: &'a SyncPtr<i8>,
+    v: &'a SyncPtr<i8>,
+    k16: &'a SyncPtr<i16>,
+    v16: &'a SyncPtr<i16>,
+    k32: &'a SyncPtr<f32>,
+    v32: &'a SyncPtr<f32>,
+    k_scale: &'a SyncPtr<f32>,
+    v_scale: &'a SyncPtr<f32>,
+}
+
+/// attn_block_core's per-token steps for n rows at pos0..: each token's q (normed and rotated) and output gate from its
+/// products (big, kk, vv), and its K and V (K normed and rotated) quantised into the cache at its position; then, for a
+/// QSA block (TORC_ATTN_Q8), the cache's int8 copy brought up to date.
+#[allow(clippy::too_many_arguments)]
+fn prep_rows(
+    h: &Hparams,
+    ly: &AttnLayer,
+    kv: &mut KvCache,
+    pos0: u32,
+    pos4: Option<&[[u32; 4]]>,
+    big: &[f32],
+    kk: &mut [f32],
+    vv: &[f32],
+    q: &mut [f32],
+    gate: &mut [f32],
+    n: usize,
+) {
     let (hd, nh, nkv) = (h.head_dim as usize, h.n_head as usize, h.n_head_kv as usize);
     let (qd, kvd) = (nh * hd, nkv * hd);
     let half = (h.n_rot / 2) as usize;
-    let mut q = crate::scratch::buf::<f32>("attn.q", n * qd);
-    let mut gate = crate::scratch::buf::<f32>("attn.gate", n * qd);
     // each token's norms, rope, gate split and cache row run on the pool, 8 tokens a task. A token's steps are its own,
     // and its cache row (position pos0 + t) is written by no other token, so the bits are those of the sequential loop
-    let tp = std::time::Instant::now();
     kv.gpu_lo = kv.gpu_lo.min(pos0 as usize);
     kv.q8.hi = kv.q8.hi.min(pos0 as usize);
     let (cap, fmt) = (kv.cap, kv.fmt());
@@ -968,12 +1059,7 @@ fn attn_block_core(
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
         for t in c * 8..(c * 8 + 8).min(n) {
             let pos = pos0 + t as u32;
-            match pos4 {
-                None => crate::ops::rope_row(&mut cs, &mut sn, pos, h.n_rot, h.rope_base),
-                Some(p) => {
-                    crate::ops::rope_row_sections(&mut cs, &mut sn, p[t], h.n_rot, h.rope_base, &h.rope_sections)
-                }
-            }
+            rope_table(h, &mut cs, &mut sn, pos, pos4.map(|p| p[t]));
             // SAFETY: token t's rows of q, gate and kk, and its cache rows (position pos, every KV head), are touched
             // by this task alone
             unsafe {
@@ -1012,47 +1098,115 @@ fn attn_block_core(
     if kv.qsa && crate::fattn::q8_on() {
         kv.q8_sync(hd, pos0 as usize + n);
     }
-    ATTN_NS[PREP].fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-    let t = std::time::Instant::now();
-    // the GPU tier (gpu feature, TORC_GPU_ATTN=1) runs the block when it covers it, sharing the tokens with the CPU.
-    // Roadmap: the NPU and the GPU carrying the prompt between them, with the CPU nearly free.
-    #[cfg(feature = "gpu")]
-    let gpu = crate::gpu::run_block(kv, &eng.f, &q, qd, n, pos0 as usize, att);
-    #[cfg(not(feature = "gpu"))]
-    let gpu: Option<usize> = None;
-    match gpu {
-        Some(hi) => kv.gpu_lo = hi,
-        None => match select_of(kv, 0) {
-            // TORC_ATTN_EXACT=1: attention in f64 (Fattn::run_block_exact), the judge for the faster paths' rounding
-            None if *ATTN_EXACT => eng.f.run_block_exact(kv, &q, qd, n, pos0, att),
-            sel => eng.f.run_block(kv, &q, qd, n, pos0, att, sel.as_ref()),
-        },
-    }
-    ATTN_NS[CORE].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-    let t = std::time::Instant::now();
-    if ly.gated {
-        gate_mul(att, &gate);
-    }
-    ATTN_NS[GATE].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// One token's products, into its q (normed and rotated), its output gate, and its K and V (K normed and rotated, both
-/// quantised into the cache at pos).
+/// TORC_NPU_LAYER=att: an attention block's front half on the CPU (and the NPU's dense products), for its back half
+/// on the NPU (kernels::npu att.rs): the q / k / v products of the n rows, each token's q (normed and rotated) into q
+/// and its output gate into gate (n x n_head head_dim each), and its K and V into the cache at pos0 + t, with the
+/// bits attn_block writes; pos4 as attn_block's. Only for a plain gated attention layer (no MLA).
 #[allow(clippy::too_many_arguments)]
-/// A position's cache rows, written through the pool's shared pointers (attn_block_core).
-struct KvRow<'a> {
-    cap: usize,
-    fmt: KvFmt,
-    pos: usize,
-    hd: usize,
-    k: &'a SyncPtr<i8>,
-    v: &'a SyncPtr<i8>,
-    k16: &'a SyncPtr<i16>,
-    v16: &'a SyncPtr<i16>,
-    k32: &'a SyncPtr<f32>,
-    v32: &'a SyncPtr<f32>,
-    k_scale: &'a SyncPtr<f32>,
-    v_scale: &'a SyncPtr<f32>,
+pub fn attn_front(
+    w: &Weights,
+    h: &Hparams,
+    ly: &AttnLayer,
+    kv: &mut KvCache,
+    pos0: u32,
+    pos4: Option<&[[u32; 4]]>,
+    xn: &[f32],
+    xq: Q8s,
+    q: &mut [f32],
+    gate: &mut [f32],
+    n: usize,
+) -> Result<()> {
+    let (hd, nh, nkv) = (h.head_dim as usize, h.n_head as usize, h.n_head_kv as usize);
+    let kvd = nkv * hd;
+    if ly.mla.is_some() || !ly.gated || pos0 as usize + n > kv.cap || q.len() < n * nh * hd || gate.len() < n * nh * hd
+    {
+        return err("attn_front: not a plain gated attention block");
+    }
+    let qw = nh * ly.q_stride(hd);
+    let mut big = crate::scratch::buf::<f32>("attn.big", n * qw);
+    let mut kk = crate::scratch::buf::<f32>("attn.kk", n * kvd);
+    let mut vv = crate::scratch::buf::<f32>("attn.vv", n * kvd);
+    let (tq, tk, tv) =
+        (w.layer(ly.l, "attn_q.weight")?, w.layer(ly.l, "attn_k.weight")?, w.layer(ly.l, "attn_v.weight")?);
+    let mut jobs = [(Mat::of(&tq), &mut big[..n * qw]), (Mat::of(&tk), &mut kk[..]), (Mat::of(&tv), &mut vv[..])];
+    let t0 = std::time::Instant::now();
+    if !crate::npu::apply(&mut jobs, xn, n) {
+        crate::moe::apply_group_multi(&mut jobs, xq, n);
+    }
+    ATTN_NS[PROJ_IN].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    let tp = std::time::Instant::now();
+    prep_rows(h, ly, kv, pos0, pos4, &big, &mut kk, &vv, q, gate, n);
+    ATTN_NS[PREP].fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// The cache's cells from..end as f16 bits in the NPU's order (cell, KV head, head_dim), into kf and vf (each at
+/// least end x n_head_kv x head_dim long): the 16-bit rows times their scales (the f32 rows as they are). False for an
+/// int8 cache (its rows are not what the CPU attends to at 16 bits).
+pub fn cells_f16(h: &Hparams, kv: &KvCache, from: usize, end: usize, kf: &mut [u16], vf: &mut [u16]) -> bool {
+    let (hd, nkv, cap) = (h.head_dim as usize, h.n_head_kv as usize, kv.cap);
+    let fmt = kv.fmt();
+    if matches!(fmt, KvFmt::I8) || end > cap || kf.len() < end * nkv * hd || vf.len() < end * nkv * hd {
+        return false;
+    }
+    let (kp, vp) = (SyncPtr::new(kf), SyncPtr::new(vf));
+    let cells = end.saturating_sub(from);
+    crate::pool::par_for(cells.div_ceil(64), &|c| {
+        for cell in from + c * 64..(from + c * 64 + 64).min(end) {
+            for hh in 0..nkv {
+                let (at, sc) = ((hh * cap + cell) * hd, hh * cap + cell);
+                // SAFETY: cell's rows of kf and vf belong to this task alone
+                let (ko, vo) = unsafe { (kp.slice((cell * nkv + hh) * hd, hd), vp.slice((cell * nkv + hh) * hd, hd)) };
+                match fmt {
+                    KvFmt::I16 => {
+                        let (ks, vs) = (kv.k_scale[sc], kv.v_scale[sc]);
+                        for i in 0..hd {
+                            ko[i] = kops::fp32_to_fp16(kv.k16[at + i] as f32 * ks);
+                            vo[i] = kops::fp32_to_fp16(kv.v16[at + i] as f32 * vs);
+                        }
+                    }
+                    _ => {
+                        for i in 0..hd {
+                            ko[i] = kops::fp32_to_fp16(kv.k32[at + i]);
+                            vo[i] = kops::fp32_to_fp16(kv.v32[at + i]);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    true
+}
+
+/// The attention mask of the last qsa_prepare's n rows at pos0.. over cells 0..span, f16 bits row by row (n x span):
+/// 0 where a token attends (causal, and with a selection its picked pools plus its tail, as the CPU kernel's Sel),
+/// -inf elsewhere.
+pub fn qsa_mask(kv: &KvCache, pos0: usize, n: usize, span: usize, mask: &mut [u16]) {
+    const SEEN: u16 = 0;
+    const NOT: u16 = 0xFC00;
+    let sel = select_of(kv, 0);
+    let mp = SyncPtr::new(&mut mask[..n * span]);
+    crate::pool::par_for(n, &|j| {
+        // SAFETY: row j of the mask belongs to this task alone
+        let row = unsafe { mp.slice(j * span, span) };
+        let p = pos0 + j;
+        row.fill(NOT);
+        match &sel {
+            Some(se) if se.nv[j] != u32::MAX => {
+                let lim = (se.nv[j] as usize * se.kp).min(p + 1);
+                let flags = &se.rows[j * se.stride..];
+                for (c, v) in row[..lim].iter_mut().enumerate() {
+                    if flags[c / se.kp] != 0 {
+                        *v = SEEN;
+                    }
+                }
+                row[lim..=p].fill(SEEN);
+            }
+            _ => row[..=p.min(span - 1)].fill(SEEN),
+        }
+    });
 }
 
 /// One head of q or k: its RMS norm (when the model has one: ernie4_5-moe does not) and its rotary embedding, NeoX's
@@ -1295,22 +1449,65 @@ fn ix_select(v: &mut [u32], n: usize, k: usize, s: &[f32]) {
 }
 
 /// The indexer's work for n tokens at pos0.. in a layer, before its attention: the raw and pooled keys and, past the
-/// budget, each token's pick of pools into kv.sel / kv.nv (setting kv.qsa). xn is the layer's input at bf16.
-pub fn qsa_prepare(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn: &[f32], n: usize, pos0: u32) {
+/// budget, each token's pick of pools into kv.sel / kv.nv (setting kv.qsa). xn is the layer's input at bf16, and
+/// `planes` the prompt's rope planes when it has a picture: of all its rows, since a pool this block completes can
+/// have begun in the block before.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_prepare(
+    w: &Weights,
+    h: &Hparams,
+    ly: &AttnLayer,
+    kv: &mut KvCache,
+    xn: &[f32],
+    n: usize,
+    pos0: u32,
+    planes: Option<Planes>,
+) {
     let t = std::time::Instant::now();
-    qsa_prepare_in(w, h, ly, kv, xn, n, pos0);
+    qsa_prepare_in(w, h, ly, kv, xn, n, pos0, planes);
     ATTN_NS[INDEXER].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// qsa_prepare for the MTP block, timed apart from the model's own indexer.
-pub fn qsa_prepare_mtp(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn: &[f32], n: usize, pos0: u32) {
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_prepare_mtp(
+    w: &Weights,
+    h: &Hparams,
+    ly: &AttnLayer,
+    kv: &mut KvCache,
+    xn: &[f32],
+    n: usize,
+    pos0: u32,
+    planes: Option<Planes>,
+) {
     let t = std::time::Instant::now();
-    qsa_prepare_in(w, h, ly, kv, xn, n, pos0);
+    qsa_prepare_in(w, h, ly, kv, xn, n, pos0, planes);
     ATTN_NS[MTP_INDEXER].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// TORC_NPU_LAYER=ix: one of the indexer's products on the NPU (its Q8_0 copy, uploaded under the same switch), false
+/// when it is not there or the NPU refuses the block (the caller then runs the CPU's BF16 product)
+fn ix_npu(w: &Weights, l: u32, name: &str, xn: &[f32], y: &mut [f32], n: usize) -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::npu::layer_on("ix"));
+    if !*ON {
+        return false;
+    }
+    let Ok(t) = w.layer(l, name) else { return false };
+    let mut jobs = [(Mat::of(&t), y)];
+    crate::npu::apply(&mut jobs, xn, n)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn: &[f32], n: usize, pos0: u32) {
+fn qsa_prepare_in(
+    w: &Weights,
+    h: &Hparams,
+    ly: &AttnLayer,
+    kv: &mut KvCache,
+    xn: &[f32],
+    n: usize,
+    pos0: u32,
+    planes: Option<Planes>,
+) {
     kv.qsa = false;
     let Some(ix) = &ly.ix else { return };
     let (dm, dim, kp, nh) = (h.d_model as usize, ix.dim, ix.kpool, ix.heads);
@@ -1329,7 +1526,9 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
     let eps = h.eps;
     // the raw keys, from the layer's input at bf16, stored at f16 in the cache
     let mut kr = vec![0.0f32; n * dim];
-    crate::hc::bf16_mm(ix.k.get(w), dim, dm, xn, &mut kr, n);
+    if !ix_npu(w, ly.l, "indexer.k_proj.weight", xn, &mut kr, n) {
+        crate::hc::bf16_mm(ix.k.get(w), dim, dm, xn, &mut kr, n);
+    }
     for j in 0..n {
         for i in 0..dim {
             kv.ix_raw[(p0 + j) * dim + i] = kops::fp32_to_fp16(kr[j * dim + i]);
@@ -1360,7 +1559,7 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
             *v *= 1.0f32 / kp as f32;
         }
         crate::hc::norm_gg(&mut nrm, &acc, &ix.kn, eps);
-        crate::ops::rope_row(&mut cs, &mut sn, (q * kp) as u32, h.n_rot, h.rope_base);
+        rope_table(h, &mut cs, &mut sn, (q * kp) as u32, planes.map(|p| p.at(q * kp)));
         rope_neox(&mut nrm, n_rot, &cs, &sn);
         for i in 0..dim {
             kv.ix_pk[q * dim + i] = kernels::f16_to_f32(kops::fp32_to_fp16(nrm[i]));
@@ -1374,7 +1573,9 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
     }
     // past the budget: the queries, every complete pool's score, and each token's pick
     let mut qv = vec![0.0f32; n * nh * dim];
-    crate::hc::bf16_mm(ix.q.get(w), nh * dim, dm, xn, &mut qv, n);
+    if !ix_npu(w, ly.l, "indexer.q_proj.weight", xn, &mut qv, n) {
+        crate::hc::bf16_mm(ix.q.get(w), nh * dim, dm, xn, &mut qv, n);
+    }
     // each token's query heads normed and rotated, 8 tokens a task on the pool for a block: a row's steps are its own
     // (the task has its own rotation and scratch rows), so the bits are those of the loop over the tokens in turn
     {
@@ -1383,7 +1584,7 @@ fn qsa_prepare_in(w: &Weights, h: &Hparams, ly: &AttnLayer, kv: &mut KvCache, xn
         let rows = |c: usize| {
             let (mut cs, mut sn, mut nrm) = (vec![0.0f32; half], vec![0.0f32; half], vec![0.0f32; dim]);
             for j in c * 8..(c * 8 + 8).min(n) {
-                crate::ops::rope_row(&mut cs, &mut sn, (p0 + j) as u32, h.n_rot, h.rope_base);
+                rope_table(h, &mut cs, &mut sn, (p0 + j) as u32, planes.map(|p| p.at(p0 + j)));
                 for hh in 0..nh {
                     // SAFETY: token j's rows of qv are inside it and belong to this task alone
                     let v = unsafe { qp.slice((j * nh + hh) * dim, dim) };

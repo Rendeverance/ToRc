@@ -224,7 +224,8 @@ impl Serve for Engine {
         let mut reader = Reader::new();
         let mut pos = ids.len();
         let mut sp = crate::chat::serve::sampling(c);
-        loop {
+        // no token asked for (max_tokens 0): the prompt is read and nothing is written, as on the Qwen engine
+        while n_out < max {
             let t = sp.pick(&last);
             n_out += 1;
             if self.stops.contains(&t) {
@@ -275,7 +276,7 @@ impl Serve for Engine {
         if !calls.is_empty() && finish == "stop" {
             finish = "tool_calls";
         }
-        Ok(Reply { prompt: ids.len(), output: n_out, reasoning: n_think, finish, calls })
+        Ok(Reply { prompt: ids.len(), output: n_out, reasoning: n_think, finish, stop: None, calls })
     }
 
     fn kept(&self) -> usize {

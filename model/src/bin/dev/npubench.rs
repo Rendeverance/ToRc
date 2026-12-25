@@ -85,7 +85,7 @@ fn main() {
         let run = |s: &Sess| {
             let gf = if which == "mv" { s.mv.0 } else { s.small.0 };
             // SAFETY: the graph and its buffers live in s
-            unsafe { (s.g.f.ggml_backend_graph_compute)(s.g.be, gf) };
+            let _ = ggml::call("a graph ran", || unsafe { (s.g.f.ggml_backend_graph_compute)(s.g.be, gf) });
         };
         run(&sess[0]);
         let t = Instant::now();

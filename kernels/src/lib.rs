@@ -35,7 +35,7 @@ pub use platform::cpu::{neon, neon_mm};
 #[cfg(target_arch = "x86_64")]
 pub use platform::cpu::{x86, x86_gemm};
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
-pub use platform::cpu::{x86dot, x86mm};
+pub use platform::cpu::{x86_512, x86_512hc, x86dot, x86mm};
 pub use quant::bf16::*;
 pub use quant::f16::*;
 pub use quant::iq1_m::*;
@@ -216,11 +216,11 @@ pub fn delta_rule_f32_scalar(
 /// The decode-step kernel on arm64: hand-written NEON mirroring `delta_rule_h_kda_portable`
 /// BIT-EXACTLY, not just within tolerance. The portable buckets a[h][l] are indexed by
 /// h=(i/8)%2 and l=i%8; feeding i ascending in 16-element blocks means bucket (h,l) accumulates
-/// exactly the elements i = 8h+l (mod 16) in ascending order — which is what lane l of NEON
+/// exactly the elements i = 8h+l (mod 16) in ascending order - which is what lane l of NEON
 /// accumulator A(h,l) sees when each block updates the four accumulators whole. `vfma` and
 /// `mul_add` are both single-rounded; `fcvtl` is exact and `fcvtn` matches the manual RTNE of
 /// `q8k::f32_to_f16` (pinned by fuzz tests in `kda_bitexact_tests`, since portable x86 uses the
-/// manual converter). The scalar build pays for this kernel as libm `fma` calls — this is the
+/// manual converter). The scalar build pays for this kernel as libm `fma` calls - this is the
 /// decode path's `conv+gdn+norm` phase.
 #[cfg(target_arch = "aarch64")]
 pub fn delta_rule_h_kda(
@@ -369,7 +369,7 @@ pub fn delta_rule_f32(
 #[allow(clippy::too_many_arguments)]
 // Semantics: mul_add lowers to a correctly-rounded FMA on both reference targets (x86-64-v3
 // vfmadd; aarch64 scalar fmadd is in the v8.0 base), so this twin is the bit reference on either
-// ISA — the NEON twin below must match it bit for bit (kda_bitexact_tests pins exactly that).
+// ISA - the NEON twin below must match it bit for bit (kda_bitexact_tests pins exactly that).
 pub fn delta_rule_h_kda_portable(
     state: &mut [u16],
     q: &[f32],
@@ -413,7 +413,7 @@ pub fn delta_rule_h_kda_portable(
 // portable bucket order: row element i rides accumulator (i / 16) % 2, lane i % 8, accumulated in
 // ascending i; the fold is lanes (l, l + 4) then (0 + 2) + (1 + 3). mul_add lowers to a
 // single-rounded vfmadd and the f16 load/store to F16C exact-expand / RTNE-pack, so this is
-// bit-identical to delta_rule_h_kda_portable — kda_x86_bitexact_tests pins exactly that.
+// bit-identical to delta_rule_h_kda_portable - kda_x86_bitexact_tests pins exactly that.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c,sse3")]
 #[allow(unsafe_op_in_unsafe_fn)] // whole-kernel body is one unsafe contract; calls read bare
@@ -477,7 +477,7 @@ unsafe fn delta_rule_h_kda_avx2(
 // Vector primitives for the chunked KDA kernel: a portable and a NEON implementation of each, same names, selected
 // by target. The NEON helpers fix their lane grouping and combine order so one run is bit-stable across threads and
 // chunk groupings (the house parity rule); the sums reassociate against the scalar form, which is allowed here
-// because the chunked path is already not bit-identical to the sequential kernel — the contract is the tolerance
+// because the chunked path is already not bit-identical to the sequential kernel - the contract is the tolerance
 // test gdn_tests::gdn_chunk_kda_matches_sequential against a float64 golden.
 mod gdn_vec {
     #![allow(unsafe_op_in_unsafe_fn)] // whole-kernel bodies are one unsafe contract; calls read bare
@@ -548,8 +548,8 @@ mod gdn_vec {
         }
     }
 
-    // ---- x86-64 (AVX2/FMA/F16C). The dot primitives keep 16 accumulator chains — row element
-    // i rides chain i % 16, ascending — and fold them with one fixed tree: (c_l + c_(l+8)) for
+    // ---- x86-64 (AVX2/FMA/F16C). The dot primitives keep 16 accumulator chains - row element
+    // i rides chain i % 16, ascending - and fold them with one fixed tree: (c_l + c_(l+8)) for
     // l in 0..8, then (s_l + s_(l+4)) for l in 0..4, then (t0 + t2) + (t1 + t3). That is the
     // same bucket shape the decode kernel and its bit-exactness fuzz use, but it is NOT the
     // order the single-chain portable fallback or the NEON chunk dots use: chunk results may
@@ -635,7 +635,7 @@ mod gdn_vec {
     }
     /// The two dot shapes share one walk: 16 chain accumulators, row element i riding chain
     /// i % 16 in ascending order (c0 = chains 0..8, c1 = chains 8..16). dotv FMAs a * b into
-    /// the chain; dot3v forms the roundable product a * b first and FMAs that with r — exactly
+    /// the chain; dot3v forms the roundable product a * b first and FMAs that with r - exactly
     /// the portable loops' mul_add placement, so each chain accumulates the same rounded
     /// addends in the same order. The sub-16 tail (only reachable for lengths that are not
     /// multiples of 16; the chunk kernels always use multiples of 16) continues each chain
@@ -1051,29 +1051,30 @@ mod gdn_vec {
 
 /// Chunked KDA recurrence over `c` tokens (2 <= c <= 64) for one head, an algebraically identical form of running
 /// `delta_rule_h_kda` token by token: the per-channel gate makes each state column decay on its own schedule, so the
-/// intra-chunk couplings G[t][m] and Gq[t][m] are scalars — sums over the key dim of k_t*k_m (q_t*k_m) weighted by
+/// intra-chunk couplings G[t][m] and Gq[t][m] are scalars - sums over the key dim of k_t*k_m (q_t*k_m) weighted by
 /// the gate product between the two steps. The token chain then becomes: two matrix products against the state
 /// (P and the output's base), one triangular solve batched across the value channels, and one rank-update to close
 /// the chunk. Every pass is a contiguous vector pass instead of the sequential kernel's per-token dependency
 /// chain, which is where its throughput goes missing. NOT bit-exact against the sequential path: the fp16 state is
 /// rounded once per chunk instead of once per token (strictly less noise), and the fp32 accumulation reassociates.
-/// q/k/v/o are read at their natural strides (rows of cv); alpha at d_inner; the state (rows x dim, fp16) is
+/// q/k/v are read at their natural strides (rows of cv); alpha at d_inner; the state (rows x dim, fp16) is
 /// updated in place. `rows` is the band height (<= dim) and `bstride` the per-token stride of beta at the call site.
+/// `out(t)` gives token t's `rows` outputs, one token at a time: other bands' outputs lie between them, and those are
+/// written on other threads.
 #[allow(clippy::too_many_arguments)]
-pub fn gdn_chunk_kda(
+pub fn gdn_chunk_kda<'a>(
     state: &mut [u16],
     q: &[f32],
     k: &[f32],
     v: &[f32],
     alpha: &[f32],
     beta: &[f32],
-    o: &mut [f32],
+    out: impl Fn(usize) -> &'a mut [f32],
     q_scale: f32,
     c: usize,
     dim: usize,
     kstride: usize,
     vstride: usize,
-    ostride: usize,
     d_inner: usize,
     rows: usize,
     bstride: usize,
@@ -1161,7 +1162,7 @@ pub fn gdn_chunk_kda(
     }
     // the output pass: the gate-scaled state term plus the intra-chunk attention over solved coefficients
     for t in 0..c {
-        let orow = &mut o[t * ostride..t * ostride + rows];
+        let orow = &mut out(t)[..rows];
         for j in 0..rows {
             orow[j] = (qs[t * D + j] + gq[t][t] * dv[t * D + j]) * q_scale;
         }
@@ -1317,26 +1318,31 @@ mod gdn_tests {
         let mut o_chg = vec![0.0f32; n * dim];
         let mut off = 0usize;
         for c in [64usize, 16, 16] {
-            gdn_chunk_kda(
-                &mut s_chg,
-                &q[off * dim..],
-                &k[off * dim..],
-                &v[off * dim..],
-                &alpha[off * dim..],
-                &beta[off..],
-                &mut o_chg[off * dim..],
-                0.125,
-                c,
-                dim,
-                dim,
-                dim,
-                dim,
-                dim,
-                dim,
-                1,
-            );
+            // four bands of rows on four threads, as the engine splits a head: their outputs lie between each other's
+            let (band, out) = (dim / 4, o_chg[off * dim..][..c * dim].as_mut_ptr() as usize);
+            std::thread::scope(|sc| {
+                for (b, state) in s_chg.chunks_mut(band * dim).enumerate() {
+                    let (q, k, v) = (&q[off * dim..], &k[off * dim..], &v[off * dim + b * band..]);
+                    let (alpha, beta) = (&alpha[off * dim..], &beta[off..]);
+                    sc.spawn(move || {
+                        let rows = |t: usize| {
+                            assert!(t < c);
+                            // SAFETY: this band's own rows of token t of the c x dim outputs above, asked for once
+                            unsafe { std::slice::from_raw_parts_mut((out as *mut f32).add(t * dim + b * band), band) }
+                        };
+                        gdn_chunk_kda(state, q, k, v, alpha, beta, rows, 0.125, c, dim, dim, dim, dim, band, 1);
+                    });
+                }
+            });
             off += c;
         }
+        // one band of the whole head gives the same bits
+        let (mut s_one, mut o_one) = (vec![0u16; dim * dim], vec![0.0f32; 64 * dim]);
+        let out = o_one.as_mut_ptr();
+        // SAFETY: token t's row of the 64 x dim outputs, asked for once
+        let rows = |t: usize| unsafe { std::slice::from_raw_parts_mut(out.add(t * dim), dim) };
+        gdn_chunk_kda(&mut s_one, &q, &k, &v, &alpha, &beta, rows, 0.125, 64, dim, dim, dim, dim, dim, 1);
+        assert!(o_one.iter().zip(&o_chg).all(|(a, b)| a.to_bits() == b.to_bits()));
         // float64 golden, exact recurrence, no state rounding
         let mut gold = vec![0.0f64; dim * dim];
         let mut o_gold = vec![0.0f64; n * dim];
@@ -1370,8 +1376,8 @@ mod gdn_tests {
             e
         };
         let (e_seq, e_chg) = (err(&o_seq, &s_seq), err(&o_chg, &s_chg));
-        // measured contract: the chunked form sits at the fp16 state rounding floor (half-ulp) and its OUTPUT is two
-        // orders of magnitude closer to the golden than the per-token kernel, whose rounding noise accumulates.
+        // the chunked form stays at the fp16 state's rounding floor (half-ulp), and its output is closer to the golden
+        // than the per-token kernel's, whose rounding noise accumulates
         assert!(e_seq < 2e-2, "sequential drift {e_seq}");
         assert!(e_chg < 2e-2, "chunked drift {e_chg}");
         let o_err = |o: &[f32]| -> f64 {
@@ -1496,7 +1502,7 @@ mod kda_bitexact_tests {
 #[cfg(test)]
 #[cfg(target_arch = "x86_64")]
 mod kda_x86_bitexact_tests {
-    // The AVX2 decode step must be BIT-identical to the portable kernel — x86 is the reference the
+    // The AVX2 decode step must be BIT-identical to the portable kernel - x86 is the reference the
     // arm2 fuzz is pinned against, and the cross-ISA parity contract depends on the two twins
     // agreeing on every bit. Also fuzz the F16C pack vs q8k::f32_to_f16. One documented
     // divergence: for NaN inputs vcvtps_ph emits the hardware default quiet NaN and drops the
@@ -1634,9 +1640,10 @@ mod gdn_bench {
             let t0 = Instant::now();
             for _ in 0..reps {
                 if kind == "chunk32" {
-                    gdn_chunk_kda(
-                        &mut state, &q, &k, &v, &alpha, &beta, &mut o, 0.125, c, dim, dim, dim, dim, dim, dim, 1,
-                    );
+                    let out = o.as_mut_ptr();
+                    // SAFETY: token t's row of the c x dim outputs, asked for once
+                    let rows = |t: usize| unsafe { std::slice::from_raw_parts_mut(out.add(t * dim), dim) };
+                    gdn_chunk_kda(&mut state, &q, &k, &v, &alpha, &beta, rows, 0.125, c, dim, dim, dim, dim, dim, 1);
                 } else {
                     for t in 0..c {
                         delta_rule_h_kda(

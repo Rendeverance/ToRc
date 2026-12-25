@@ -10,7 +10,7 @@
 //! line in qwen/serve.rs.
 
 /// The architectures (GGUF general.architecture) the qwen engine runs. `dflash` is a drafter: it converts and loads
-/// (under `Model::dflash`) but is never run on its own — it has no token_embd or output of its own.
+/// (under `Model::dflash`) but is never run on its own - it has no token_embd or output of its own.
 pub const QWEN_ENGINE: [&str; 11] = [
     "qwen35moe",
     "qwen3next",
@@ -27,7 +27,7 @@ pub const QWEN_ENGINE: [&str; 11] = [
 
 /// Every architecture ToRc runs as a model of its own: the qwen engine's, Gemma 4, gpt-oss and Inkling 2
 /// (`torc-server --archs` prints them). `dflash` is deliberately not here: it is a drafter, so the app must not offer
-/// one of its files as a model — a drafter loads with `dflash=<file>`. `QWEN_ENGINE` carries it, since the file still
+/// one of its files as a model - a drafter loads with `dflash=<file>`. `QWEN_ENGINE` carries it, since the file still
 /// converts and loads.
 pub const ARCHS: [&str; 13] = [
     "qwen35moe",

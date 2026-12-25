@@ -84,6 +84,7 @@ pub unsafe fn gemm_q4_0(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: this function's contract is run's
     unsafe { run::<Q4_0>(w, row_bytes, rows, x, nv, y, y_stride) }
 }
 
@@ -100,6 +101,7 @@ pub unsafe fn gemm_q8_0(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: this function's contract is run's
     unsafe { run::<Q8_0>(w, row_bytes, rows, x, nv, y, y_stride) }
 }
 
@@ -116,6 +118,7 @@ pub unsafe fn gemm_mxfp4(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: this function's contract is run's
     unsafe { run::<MXFP4>(w, row_bytes, rows, x, nv, y, y_stride) }
 }
 
@@ -133,6 +136,7 @@ pub unsafe fn gemm_iq4_nl(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: this function's contract is run's
     unsafe { run::<IQ4_NL>(w, row_bytes, rows, x, nv, y, y_stride) }
 }
 
@@ -150,6 +154,7 @@ pub unsafe fn gemm_q4_1(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: this function's contract is run's
     unsafe { run::<Q4_1>(w, row_bytes, rows, x, nv, y, y_stride) }
 }
 
@@ -167,6 +172,7 @@ pub unsafe fn gemm_q5_0(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: this function's contract is run's
     unsafe { run::<Q5_0>(w, row_bytes, rows, x, nv, y, y_stride) }
 }
 
@@ -184,6 +190,7 @@ pub unsafe fn gemm_q5_1(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: this function's contract is run's
     unsafe { run::<Q5_1>(w, row_bytes, rows, x, nv, y, y_stride) }
 }
 
@@ -241,6 +248,7 @@ unsafe fn gemm_avx<const T: u8>(
     panel: &mut [PackedBlock],
     off: &[i32],
 ) {
+    // SAFETY: run's call, with the lengths it checked; the features enabled here are the ones VNNI form 1 uses
     unsafe { gemm::<T, 1>(w, row_bytes, rows, x, nv, y, y_stride, panel, off) }
 }
 
@@ -256,6 +264,7 @@ unsafe fn gemm_512<const T: u8>(
     panel: &mut [PackedBlock],
     off: &[i32],
 ) {
+    // SAFETY: run's call, with the lengths it checked; the features enabled here are the ones VNNI form 2 uses
     unsafe { gemm::<T, 2>(w, row_bytes, rows, x, nv, y, y_stride, panel, off) }
 }
 
@@ -274,6 +283,8 @@ unsafe fn gemm<const T: u8, const E: u8>(
 ) {
     let nb = x.len() / nv;
     for r0 in (0..rows).step_by(8) {
+        // SAFETY: run's lengths: r0 + 8 <= rows, the panel holds nb * 8 blocks and off 8 an x block, and micro is
+        // given at most the nv - v0 vectors left; y is writable at v * y_stride + r (run's contract)
         unsafe {
             pack::<T>(w, row_bytes, r0, nb, panel);
             let mut v0 = 0;
@@ -294,6 +305,7 @@ unsafe fn gemm<const T: u8, const E: u8>(
 /// 8 x 8 dword transpose: out[j] lane i = dword j of r[i].
 #[inline(always)]
 pub(crate) unsafe fn transpose8(r: &[__m256i; 8]) -> [__m256i; 8] {
+    // SAFETY: AVX2 register arithmetic, no memory touched
     unsafe {
         let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
         let t1 = _mm256_unpackhi_epi32(r[0], r[1]);
@@ -328,6 +340,8 @@ pub(crate) unsafe fn transpose8(r: &[__m256i; 8]) -> [__m256i; 8] {
 #[inline(always)]
 unsafe fn pack<const T: u8>(w: &[u8], row_bytes: usize, r0: usize, nb: usize, panel: &mut [PackedBlock]) {
     let bytes = block_bytes(T);
+    // SAFETY: rows r0..r0 + 8 are inside w, each of at least nb * 8 blocks (run's asserts); a block's scale, min,
+    // fifth bits and weights are read to its own end at most, and the two level tables are 16 bytes
     unsafe {
         let low4 = _mm_set1_epi8(0x0f);
         let b16 = _mm256_set1_epi8(16);
@@ -379,6 +393,7 @@ unsafe fn pack<const T: u8>(w: &[u8], row_bytes: usize, r0: usize, nb: usize, pa
 /// s + the four byte products of each lane of w (unsigned) and a (signed), in VNNI form E.
 #[inline(always)]
 unsafe fn dp<const E: u8>(s: __m256i, w: __m256i, a: __m256i) -> __m256i {
+    // SAFETY: register arithmetic; E is the form the CPU has (run picks gemm_avx or gemm_512 by x86mm::vnni)
     unsafe { if E == 2 { _mm256_dpbusd_epi32(s, w, a) } else { _mm256_dpbusd_avx_epi32(s, w, a) } }
 }
 
@@ -393,6 +408,8 @@ unsafe fn micro<const V: usize, const E: u8, const T: u8>(
     ys: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: gemm's call: v0 + V <= nv, the panel holds nb * 8 blocks, x nv * nb and off 8 for each of those; the 8
+    // dwords from byte 32 k are inside qs' 256, and ys takes 8 rows at each v * y_stride
     unsafe {
         let mut part = [[_mm256_setzero_ps(); 8]; V];
         let mut partm = [[_mm256_setzero_ps(); 8]; V];

@@ -28,9 +28,9 @@ pub use models::gemma::npu_gemma;
 pub use models::gemma::{gemma, gemma_mtp};
 pub use models::gptoss::gptoss;
 pub use models::qwen::hparams::Hparams;
-pub use models::qwen::{forward, hc, hparams, mtp, mtp_hc};
+pub use models::qwen::{forward, hc, hparams, mtp, mtp_hc, picture};
 pub use runtime::{
-    ecache, ecache_own, ep, markfile, pipe, plan, pool, preflight, profile, repack, scratch, tune, weights,
+    ecache, ecache_own, ep, markfile, pipe, plan, pool, preflight, profile, repack, scratch, stop, tune, weights,
 };
 #[cfg(feature = "gpu")]
 pub use tiers::gpu;
@@ -38,7 +38,7 @@ pub use tiers::npu;
 
 // Model is the forward pass the Qwen family shares with its relatives (ERNIE 4.5, GLM-4.7-Flash, Moonlight, LFM2), and
 // most of the tools take it; it sits in models/qwen because Qwen is the family it was written for.
-pub use forward::{Mark, Model};
+pub use forward::{CK_SLOT, Mark, Model};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -72,13 +72,15 @@ impl Laps {
 pub type PhaseTable = (&'static str, &'static [&'static str], &'static [AtomicU64]);
 
 /// The phase tables.
-pub fn phase_tables() -> [PhaseTable; 5] {
+pub fn phase_tables() -> [PhaseTable; 7] {
     [
         ("moe", &moe::MOE_PHASES, &moe::MOE_NS),
         ("moe 1 token", &moe::MOE1_PHASES, &moe::MOE1_NS),
+        ("moe run", &moe::RUN_PHASES, &moe::RUN_NS),
         ("attention", &attn::ATTN_PHASES, &attn::ATTN_NS),
         ("deltanet", &rec::REC_PHASES, &rec::REC_NS),
         ("mixers", &hc::HC_PHASES, &hc::HC_NS),
+        ("npu pipe", &forward::PIPE_PHASES, &forward::PIPE_NS),
     ]
 }
 
@@ -89,27 +91,25 @@ unsafe extern "system" {
 }
 
 /// First thing in each program's main, while it has one thread: points the NPU's DSP loader at its libraries
-/// (ADSP_LIBRARY_PATH, see ggml::set_dsp_path). Does nothing where there is no NPU tier.
+/// (ADSP_LIBRARY_PATH, see ggml::set_dsp_path) and sets its backend's options (ggml::set_options). Does nothing where
+/// there is no NPU tier.
 pub fn set_npu_env() {
     set_modes();
     #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
     {
         kernels::ggml::set_dsp_path();
-        kernels::ggml::set_mm_select();
+        kernels::ggml::set_options();
     }
 }
 
 /// The modes, as switches a mode sets unless the run gave them itself. Nothing here touches the default: with no
 /// mode asked for a run is bit-identical to the release before it.
-/// - TORC_CPU_FAST=1: the changes that read faster for a rounding-level cost (judged against the model's BF16
-///   original: 0.374 and 0.375 nats against the 3-bit file's own 0.372): Qwen4's indexer in int8
-///   (TORC_QSA_IX=i8) and its attention over an int8 copy of the cache (TORC_ATTN_Q8=1); and the Qwen4 mixers'
-///   input on one 8-bit plane (TORC_MIX_PLANES=1, ARM; as llama.cpp's Q8_0 activations): 0.382 nats, and 7% of the
-///   write with drafts (36.6 -> 39.4 tokens/s on a 3,000-token code reply, Qwen4 GSQ, a Snapdragon X).
+/// - TORC_CPU_FAST=1: the changes that are faster for a rounding-level cost (ACCURACY.md): Qwen4's indexer in int8
+///   (TORC_QSA_IX=i8), its attention over an int8 copy of the cache (TORC_ATTN_Q8=1), and the Qwen4 mixers' input on
+///   one 8-bit plane (TORC_MIX_PLANES=1, ARM; as llama.cpp's Q8_0 activations).
 /// - TORC_NPU=1: the indexer and the attention as above (not the mixers' plane: that is fast mode's alone, and both
 ///   modes may be on together), since a run with the NPU is not bit-exact anyway and they are worth more there, and
-///   Qwen4's delta-net state held scaled (TORC_REC_SIGMA=1): 5% of the read with the NPU (235-241 -> 247-254
-///   tokens/s on a Snapdragon X, Qwen4 GSQ) and nothing on the CPU alone, where it stays off.
+///   Qwen4's delta-net state held scaled (TORC_REC_SIGMA=1), which gains nothing on the CPU alone and stays off there.
 fn set_modes() {
     let default = |name: &str, value: &str| {
         if !switches::given(name) {

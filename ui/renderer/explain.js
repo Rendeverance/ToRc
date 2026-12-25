@@ -20,12 +20,14 @@ window.EXPLAIN = {
     'How many prompt tokens are read in one go. torc-tune tries the sizes on your machine and saves the best one.',
   TORC_BLOCK_LONG:
     'A second block size for long prompts, written b or b,n: prompts of n tokens or more (2048 unless ' +
-    'you say) are read in blocks of b. Off by default.',
+    'you say) are read in blocks of b. Unset, two machines with Qwen4 and the NPU use 2048 from 3000 tokens on, ' +
+    'and otherwise the size Auto-tune found, if any.',
   TORC_CACHE_MB:
-    'The expert cache size in MB. When a model is bigger than about 80% of your installed memory the ' +
+    'The expert cache size in MB. When a model needs more than about 80% of your installed memory, or more than is ' +
+    'free when it loads (2 GB is kept spare, 4 GB with the NPU), the ' +
     'experts come off the SSD, and this cache keeps the most used ones in memory. By default it takes the free ' +
-    'memory less the rest of the model and a 6 GB margin. Bigger isn’t always better: too big and the machine ' +
-    'starts paging. Set 0 to turn it off. EXPERT-CACHE.md has the details.',
+    'memory less the rest of the model and 4 GB (6 GB with the NPU). Bigger isn’t always better: too big and ' +
+    'the machine starts paging. Set 0 to turn it off. EXPERT-CACHE.md has the details.',
   TORC_CACHE_LAYERS:
     'The layers this machine loads ahead, written a-b: its cache warm set and the NPU’s hot experts. On two ' +
     'machines each one takes its own half by default, so set it only to override that.',
@@ -33,19 +35,37 @@ window.EXPLAIN = {
     'Whether the model’s file is read into memory at load. By default it is when the model fits. 0 skips it ' +
     'for a quicker start and a slower first prompt, 1 forces it, and wait does it before the server takes requests.',
   TORC_NPU:
-    'Turns the NPU on. Current support includes Snapdragon X NPUs. Intel and AMD NPU support is planned when I ' +
-    'have access to suitable hardware or contributors can assist. It reads ' +
+    'Turns the NPU on. Current support includes the NPUs of the Snapdragon X and X2 Elite. Intel and AMD NPU ' +
+    'support is planned when I have access to suitable hardware or contributors can assist. It reads ' +
     'prompts faster by putting part of the work on the NPU. It isn’t bit-exact (the NPU rounds differently), so it ' +
-    'only touches prompts, never replies. Run npucheck first to make sure it works. The Load screen’s NPU switch ' +
+    'only reads prompts, and replies are written on the CPU. With Qwen4 it also turns on attention in 8-bit ' +
+    'integers, which replies use too. Run npucheck first to make sure it works. The Load screen’s NPU switch ' +
     'sets this for you.',
-  TORC_NPU_DIR: 'Where the ggml build for the NPU is. The NPU path needs it, and GUIDE.md says how to get it.',
+  TORC_NPU_PIPE:
+    'For Qwen4 with the NPU, where it is on by default: the NPU runs whole layers of a prompt while the CPU runs ' +
+    'the experts. Prompts read 50 to 60% faster for it on a Snapdragon X. No hot experts go to the NPU then. ' +
+    'Set 0 to turn it off.',
+  TORC_NPU_DIR:
+    'Where the ggml library for the NPU is. Leave it empty if you installed the GenieX CLI: its folder is where the ' +
+    'engine looks. On Linux it looks in /usr/local/lib.',
+  TORC_NPU_CHECK:
+    'For Qwen4 with the NPU. The CPU makes a few rows of each large layer too, and has the NPU run the layer again ' +
+    'when they don’t match. It costs about 1% of the reading speed. Set 0 to turn it off.',
+  TORC_NPU_WAIT_S:
+    'How long the engine waits for an NPU that doesn’t answer, in seconds. 30 by default. After that the CPU does ' +
+    'its work until the model is loaded again. 0 waits for ever.',
+  TORC_QWEN3VL_ROPE:
+    'For Qwen3 VL models. Empty, positions are worked out as in Qwen’s own code. Set it to llama.cpp to get ' +
+    'llama.cpp’s way, which leaves two of the 64 position pairs out.',
   TORC_GEMMA_NPU: 'Which parts of a Gemma model go to the NPU.',
   TORC_NPU_PROFILE:
     'A usage file to take the NPU’s hot experts from. You don’t need it: the engine learns which experts ' +
-    'your work uses most and gives those to the NPU from the next time the model loads, on one machine or two.',
+    'your work uses most and gives those to the NPU from the next time the model loads, on one machine or two. ' +
+    'Qwen4 uses none unless TORC_NPU_PIPE=0.',
   TORC_NPU_HOT:
     'How many hot experts a layer the NPU gets. 16 by default (32 for the Qwen3.6-35B on one machine with ' +
-    'memory to spare), 0 for none.',
+    'memory to spare), 0 for none. Qwen4 has none by default, as the NPU runs its whole layers instead ' +
+    '(TORC_NPU_PIPE).',
   TORC_GPU_ATTN:
     'Set 1 and part of a long prompt’s attention runs on the GPU while the CPU does the rest. It needs an ' +
     'engine built with the GPU feature, and only joins in once a prompt is a few thousand tokens long. Like the NPU ' +
@@ -77,8 +97,8 @@ window.EXPLAIN = {
     'default by about 3e-5 of the largest), but I’m still testing it, so it’s off by default and replies ' +
     'can differ a little from the default’s.',
   TORC_MIX_MM:
-    'For Flash Next models on ARM with i8mm. On by default: a prompt’s mixer products use SMMLA, with the same ' +
-    'results. Set 0 to turn it off.',
+    'For Qwen4 and Flash Next models on ARM with i8mm. On by default: a prompt’s mixer products use SMMLA, with ' +
+    'the same results. Set 0 to turn it off.',
   TORC_X86_PF_BLOCKS: 'On x86, how far ahead the kernels prefetch, in blocks. 16 by default, 0 turns it off.',
   TORC_LARGE_PAGES:
     'Large pages for the expert cache. On by default on Windows, where your account needs the "Lock ' +

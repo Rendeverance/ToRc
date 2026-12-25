@@ -1,5 +1,5 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <title>ToRc</title>
@@ -26,21 +26,21 @@
 
   <section class="compose">
     <div class="ctxbar" id="ctxbar" hidden></div>
-    <div class="asks" id="asks"></div>
+    <div class="asks" id="asks" aria-live="polite"></div>
     <div class="files" id="files"></div>
     <div class="box">
       <button class="btn" id="btnAttach" title="Attach text files, or drop them on the window">Attach</button>
       <!-- pictures for a model loaded with Vision (showImage enables it) -->
       <button class="btn soon" id="btnImage" title="Load a model with Vision to attach pictures" disabled>Image</button>
       <button class="btn" id="btnThink" title="Whether a model that can think first does so: as its maker set it, on, or off. Press to change">Thinking: default</button>
-      <textarea id="input" rows="1" placeholder="Write a message"></textarea>
+      <textarea id="input" rows="1" placeholder="Write a message" aria-label="Write a message"></textarea>
       <button class="btn primary" id="btnSend">Send</button>
     </div>
   </section>
 
   <footer class="strip">
     <div class="bar" id="bar"><i></i></div>
-    <span id="status">Idle</span>
+    <span id="status" role="status">Idle</span>
     <span class="spacer"></span>
     <span id="ctxnote" class="num"></span>
     <span id="speeds" class="num"></span>
@@ -49,11 +49,13 @@
   <div id="sheet"></div>
   <script src="explain.js"></script>
   <script src="ui.js"></script>
+  <script src="notices.js"></script>
   <script src="sampling.js"></script>
   <script src="chat.js"></script>
   <script src="pane.js"></script>
   <script src="load.js"></script>
   <script src="advanced.js"></script>
+  <script src="update.js"></script>
   <script src="settings.js"></script>
   <script src="tools.js"></script>
   <script src="primers.js"></script>

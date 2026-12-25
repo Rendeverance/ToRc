@@ -38,6 +38,7 @@ const IQ4NL_LEVELS: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13,
 /// Lane k: the sum of the eight int32 lanes of s[k] (exact).
 #[inline(always)]
 unsafe fn sums8(s: &[__m256i; 8]) -> __m256i {
+    // SAFETY: AVX2 register arithmetic, no memory touched
     unsafe {
         let a = _mm256_hadd_epi32(_mm256_hadd_epi32(s[0], s[1]), _mm256_hadd_epi32(s[2], s[3]));
         let b = _mm256_hadd_epi32(_mm256_hadd_epi32(s[4], s[5]), _mm256_hadd_epi32(s[6], s[7]));
@@ -52,12 +53,14 @@ unsafe fn sums8(s: &[__m256i; 8]) -> __m256i {
 /// time.
 #[inline(always)]
 unsafe fn totals<const NV: usize>(t: &[__m256i; NV]) -> __m256i {
+    // SAFETY: register arithmetic, no memory touched
     unsafe { sums8(&std::array::from_fn(|v| if v < NV { t[v] } else { _mm256_setzero_si256() })) }
 }
 
 /// Lane v: vector v's block-b scale (x[v * nb + b].d) for v < NV (0 beyond).
 #[inline(always)]
 unsafe fn d8s<const NV: usize>(x: *const BlockQ8K, nb: usize, b: usize) -> __m256 {
+    // SAFETY: the caller's x holds NV vectors of nb blocks, b < nb, and d is the eight floats loaded
     unsafe {
         let d: [f32; 8] = std::array::from_fn(|v| if v < NV { (*x.add(v * nb + b)).d } else { 0.0 });
         _mm256_loadu_ps(d.as_ptr())
@@ -67,6 +70,7 @@ unsafe fn d8s<const NV: usize>(x: *const BlockQ8K, nb: usize, b: usize) -> __m25
 /// Writes lane v of a to y[v * ys], for v < NV.
 #[inline(always)]
 unsafe fn store_nv<const NV: usize>(a: __m256, y: *mut f32, ys: usize) {
+    // SAFETY: r is the eight floats stored, NV is at most 8, and the caller's y is writable at v * ys for v < NV
     unsafe {
         let mut r = [0f32; 8];
         _mm256_storeu_ps(r.as_mut_ptr(), a);
@@ -82,6 +86,7 @@ unsafe fn store_nv<const NV: usize>(a: __m256, y: *mut f32, ys: usize) {
 /// have the AVX-512 form and not the AVX one (AMD Zen 4; Intel Ice Lake to Sapphire Rapids).
 #[inline(always)]
 unsafe fn dot4<const VNNI: u8>(u: __m256i, s: __m256i) -> __m256i {
+    // SAFETY: register arithmetic; VNNI is a form the CPU has (matmul picks it by vnni)
     unsafe {
         match VNNI {
             1 => _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, s),
@@ -95,6 +100,7 @@ unsafe fn dot4<const VNNI: u8>(u: __m256i, s: __m256i) -> __m256i {
 /// then add). Exact: every caller's pair sums fit int32. VNNI as for dot4.
 #[inline(always)]
 unsafe fn wssd<const VNNI: u8>(acc: __m256i, p: __m256i, s: __m256i) -> __m256i {
+    // SAFETY: register arithmetic; VNNI is a form the CPU has (matmul picks it by vnni)
     unsafe {
         match VNNI {
             1 => _mm256_dpwssd_avx_epi32(acc, p, s),
@@ -110,9 +116,10 @@ unsafe fn wssd<const VNNI: u8>(acc: __m256i, p: __m256i, s: __m256i) -> __m256i 
 /// Exact as written: the widest operands these formats reach are 15 and 127, so a pair of products stays at 3810 in
 /// int16, and madd's groups of four stay in int32. VNNI (dot4's other arm) would fold the pair and the add into one
 /// instruction; it is left out here because these calls are one per 16 or 32 weights, where the pair and the add are
-/// two instructions and the call's own load and store dominate, and no machine of ours has AVX-VNNI to measure it on.
+/// two instructions and the call's own load and store dominate.
 #[inline(always)]
 pub(crate) unsafe fn dot_w16(w: *const i8, a: *const i8) -> i32 {
+    // SAFETY: the caller's w and a hold the 16 bytes read of each
     unsafe {
         let wv = _mm_loadu_si128(w as *const __m128i);
         let av = _mm_loadu_si128(a as *const __m128i);
@@ -129,6 +136,7 @@ pub(crate) unsafe fn dot_w16(w: *const i8, a: *const i8) -> i32 {
 /// instruction it saves.
 #[inline(always)]
 pub(crate) unsafe fn dot_w16u(w: *const i8, a: *const i8) -> i32 {
+    // SAFETY: the caller's w and a hold the 16 bytes read of each
     unsafe {
         let p = _mm_maddubs_epi16(_mm_loadu_si128(w as *const __m128i), _mm_loadu_si128(a as *const __m128i));
         let s = _mm_madd_epi16(p, _mm_set1_epi16(1));
@@ -141,6 +149,7 @@ pub(crate) unsafe fn dot_w16u(w: *const i8, a: *const i8) -> i32 {
 /// 32 of them, in 256-bit registers: one maddubs, dot4's AVX2 arm, and the eight int32 lanes folded.
 #[inline(always)]
 pub(crate) unsafe fn dot_w32(w: *const i8, a: *const i8) -> i32 {
+    // SAFETY: the caller's w and a hold the 32 bytes read of each
     unsafe {
         let wv = _mm256_loadu_si256(w as *const __m256i);
         let av = _mm256_loadu_si256(a as *const __m256i);
@@ -160,6 +169,7 @@ pub(crate) unsafe fn dot_w32(w: *const i8, a: *const i8) -> i32 {
 /// The source is Q2_0's block, whose first two bytes are the scale: the codes start at `blk + 2`.
 #[inline(always)]
 pub(crate) unsafe fn unpack_q2_0(blk: *const u8, out: *mut i8) {
+    // SAFETY: the caller's block is Q2_0's 18 bytes, of which 2..18 are read, and out takes the 64 weights written
     unsafe {
         let src = _mm_loadu_si128(blk.add(2) as *const __m128i);
         let lo3 = _mm_set1_epi8(3);
@@ -189,6 +199,8 @@ pub(crate) unsafe fn unpack_q2_0(blk: *const u8, out: *mut i8) {
 /// q2_k.rs's own chunk/half/shift reading of the block, byte for byte.
 #[inline(always)]
 pub(crate) unsafe fn unpack_q2_k(blk: *const u8, out: *mut i8) {
+    // SAFETY: the caller's block holds its codes at 16..80, which are the bytes read, and out takes 256 (g is at most
+    // 15)
     unsafe {
         let lo3 = _mm_set1_epi8(3);
         for h in 0..4usize {
@@ -212,6 +224,7 @@ pub(crate) unsafe fn unpack_q2_k(blk: *const u8, out: *mut i8) {
 /// The 8 fp16 values at p + off, p + stride + off, .., widened exactly (neon.rs fcvtl_x, 8 at once).
 #[inline(always)]
 unsafe fn halves8(p: *const u8, stride: usize, off: usize) -> __m256 {
+    // SAFETY: the caller's p holds eight blocks, stride bytes apart, with the two bytes at off inside each
     unsafe {
         let h: [u16; 8] = std::array::from_fn(|k| core::ptr::read_unaligned(p.add(k * stride + off) as *const u16));
         _mm256_cvtph_ps(_mm_loadu_si128(h.as_ptr().cast()))
@@ -236,6 +249,8 @@ pub(crate) unsafe fn ask_ahead(blk: *const u8, blocks: usize, len: usize) {
         return;
     }
     let p = blk.wrapping_add(blocks * len);
+    // SAFETY: a prefetch never faults and changes nothing the program reads; the addresses are formed with
+    // wrapping_add
     unsafe {
         let mut off = 0;
         while off < len {
@@ -249,6 +264,7 @@ pub(crate) unsafe fn ask_ahead(blk: *const u8, blocks: usize, len: usize) {
 /// (as neon.rs SPREAD / BIT do), giving all ones where the bit is set.
 #[inline(always)]
 pub(crate) unsafe fn bits32(m: u32) -> __m256i {
+    // SAFETY: AVX2 register arithmetic, no memory touched
     unsafe {
         let spread = _mm256_setr_epi8(
             0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
@@ -281,8 +297,10 @@ static SH16: [[u64; 4]; 16] = {
 /// IQ1_M group g as [|w|, w, the int16 scale of each run of sixteen (low 128 bits for weights 0-15)], with w = 8 x
 /// grid + shift (never 0) made in a register: crate::iq1m_parts' values, its shifts from SH16 in one load.
 #[inline(always)]
-unsafe fn iq1m_group_reg(blk: &[u8], g: usize) -> [__m256i; 3] {
+pub(crate) unsafe fn iq1m_group_reg(blk: &[u8], g: usize) -> [__m256i; 3] {
     use crate::quant::iq1s_grid::IQ1S_GRID;
+    // SAFETY: the one load is a whole entry of SH16 (32 bytes); blk, the grid and SH16 are indexed with their bounds
+    // checked
     unsafe {
         let (h0, h1) = (blk[32 + 2 * g] as usize, blk[33 + 2 * g] as usize);
         let gr = |k: usize, h: usize| IQ1S_GRID[blk[4 * g + k] as usize | ((h << (8 - 4 * (k % 2))) & 0x700)] as i64;
@@ -306,6 +324,7 @@ unsafe fn iq1m_group_reg(blk: &[u8], g: usize) -> [__m256i; 3] {
 unsafe fn iqg_group_reg<const T: u32>(blk: &[u8], g: usize) -> [__m256i; 3] {
     use crate::quant::iq3xxs_grid::IQ3XXS_GRID;
     use crate::quant::{iq2s_grid::IQ2S_GRID, iq2xs_grid::IQ2XS_GRID, iq2xxs_grid::IQ2XXS_GRID};
+    // SAFETY: register arithmetic; blk, the grids and the sign table are indexed with their bounds checked
     unsafe {
         let word = |at: usize| u32::from_le_bytes([blk[at], blk[at + 1], blk[at + 2], blk[at + 3]]);
         let q64 = |a: u64, b: u64, c: u64, d: u64| _mm256_set_epi64x(d as i64, c as i64, b as i64, a as i64);
@@ -364,6 +383,8 @@ unsafe fn lanes_pass<const NV: usize, const VNNI: u8, const K: u8>(
     y: *mut f32,
     ys: usize,
 ) {
+    // SAFETY: the caller's w holds nb x 8 blocks of bs bytes, each read to its own end at most, and x NV vectors of
+    // nb blocks; the level tables are 16 bytes, and y is writable at v * ys for v < NV
     unsafe {
         let bs = match K {
             0 => Q8_0_BLOCK,
@@ -458,6 +479,7 @@ unsafe fn lanes_pass<const NV: usize, const VNNI: u8, const K: u8>(
 /// by one byte shuffle of the int16 scales 0-7 (lo) or 8-15 (hi), each held in both lanes.
 #[inline(always)]
 unsafe fn sv16<const K: i8>(lo: __m256i, hi: __m256i) -> __m256i {
+    // SAFETY: AVX2 register arithmetic, no memory touched
     unsafe {
         let (e, o) = (4 * (K % 4), 4 * (K % 4) + 2);
         _mm256_shuffle_epi8(
@@ -514,6 +536,8 @@ unsafe fn q6k_pass<const NV: usize, const VNNI: u8>(
     y: *mut f32,
     ys: usize,
 ) {
+    // SAFETY: the caller's w holds nb blocks of 210 bytes (ql to 128, qh to 192, the scales to 208, d last) and x NV
+    // vectors of nb blocks; y is writable at v * ys for v < NV
     unsafe {
         let (low4, low2) = (_mm256_set1_epi8(0x0f), _mm256_set1_epi8(0x03));
         let mut acc = _mm256_setzero_ps();
@@ -566,6 +590,7 @@ unsafe fn q6k_pass<const NV: usize, const VNNI: u8>(
 /// eight 6-bit scales in bytes 0-7, the eight 6-bit mins in bytes 8-15. Same result as lib.rs q45k_scales.
 #[inline(always)]
 unsafe fn q45k_scales_x(q: *const u8) -> __m128i {
+    // SAFETY: the caller's q holds the 12 bytes read
     unsafe {
         let w = |i: usize| core::ptr::read_unaligned(q.add(i) as *const u32);
         let (a, b, c) = (w(0), w(4), w(8));
@@ -593,6 +618,8 @@ unsafe fn q45k_pass<const NV: usize, const VNNI: u8, const FIVE: bool>(
     y: *mut f32,
     ys: usize,
 ) {
+    // SAFETY: the caller's w holds nb blocks of bs bytes (the scales to 16, Q5_K's qh to 48, qs last) and x NV
+    // vectors of nb blocks; y is writable at v * ys for v < NV
     unsafe {
         let bs = if FIVE { Q5_K_BLOCK } else { Q4_K_BLOCK };
         let (low4, one) = (_mm256_set1_epi8(0x0f), _mm256_set1_epi8(1));
@@ -654,7 +681,8 @@ unsafe fn q45k_pass<const NV: usize, const VNNI: u8, const FIVE: bool>(
 /// layout bytes 0-7 hold the low nibbles and bytes 8-11 the high two bits; the shuffle follows ggml's AVX2 Q3_K (its
 /// aux words), then 32 is subtracted. Same result as lib.rs q3k_unpack_scales.
 #[inline(always)]
-unsafe fn q3k_scales_x(q: *const u8) -> __m128i {
+pub(crate) unsafe fn q3k_scales_x(q: *const u8) -> __m128i {
+    // SAFETY: the caller's q holds the 12 bytes read
     unsafe {
         let w = |i: usize| core::ptr::read_unaligned(q.add(i) as *const u32);
         let (a0, a1, a2) = (w(0), w(4), w(8));
@@ -682,6 +710,8 @@ unsafe fn q3k_pass<const NV: usize, const VNNI: u8>(
     y: *mut f32,
     ys: usize,
 ) {
+    // SAFETY: the caller's w holds nb blocks of 110 bytes (hmask to 32, qs to 96, the scales to 108, d last) and x NV
+    // vectors of nb blocks; y is writable at v * ys for v < NV
     unsafe {
         let (three, one) = (_mm256_set1_epi8(3), _mm256_set1_epi8(1));
         let mut acc = _mm256_setzero_ps();
@@ -747,6 +777,8 @@ unsafe fn iq4xs_pass<const NV: usize, const VNNI: u8>(
     y: *mut f32,
     ys: usize,
 ) {
+    // SAFETY: the caller's w holds nb blocks of 136 bytes (d and the scales to 8, then 16 for each of 8 groups) and x
+    // NV vectors of nb blocks; the level table is 16 bytes, and y is writable at v * ys for v < NV
     unsafe {
         let m15 = _mm_set1_epi8(15);
         let lv = _mm256_broadcastsi128_si256(_mm_loadu_si128(crate::IQ4_LEVELS.as_ptr().cast()));
@@ -803,6 +835,8 @@ unsafe fn iq3s_pass<const NV: usize, const VNNI: u8>(
     y: *mut f32,
     ys: usize,
 ) {
+    // SAFETY: the caller's w holds nb blocks of IQ3_S_BLOCK bytes, sliced as such and indexed with bounds checks, and
+    // x NV vectors of nb blocks; l is the 32 bytes loaded, and y is writable at v * ys for v < NV
     unsafe {
         let one = _mm256_set1_epi8(1);
         let mut acc = _mm256_setzero_ps();
@@ -849,6 +883,8 @@ unsafe fn iqg_pass<const NV: usize, const VNNI: u8, const T: u32>(
     y: *mut f32,
     ys: usize,
 ) {
+    // SAFETY: the caller's w holds nb blocks of bb bytes, sliced as such and indexed with bounds checks, and x NV
+    // vectors of nb blocks; y is writable at v * ys for v < NV
     unsafe {
         let bb = crate::iqg_block_bytes(T);
         let mut acc = _mm256_setzero_ps();
@@ -883,6 +919,9 @@ unsafe fn iqg_pass<const NV: usize, const VNNI: u8, const T: u32>(
 /// the ones iq4xs_pass (T 23), iq3s_pass (T 21) and iqg_pass (the grid types and IQ1_M) make.
 #[inline(always)]
 unsafe fn iq_group_x86<const T: u32>(bs: &[u8], g: usize) -> [__m256i; 3] {
+    // SAFETY: bs is one whole block of type T: of IQ4_XS's 136 bytes the 16 at 8 + 16 g are read, of Q3_K's 110 the
+    // 32 at 0, 32 or 64 and the 12 at 96, with g at most 7; the transmute is 16 bytes to 16, and l the 32 bytes
+    // loaded
     unsafe {
         let one = _mm256_set1_epi8(1);
         match T {
@@ -923,6 +962,7 @@ unsafe fn iq_group_x86<const T: u32>(bs: &[u8], g: usize) -> [__m256i; 3] {
 /// d), for a row that many passes of vectors go over: each pass then reads them instead of making them again.
 #[inline(always)]
 unsafe fn iq_unpack<const T: u32>(w: *const u8, nb: usize, gs: &mut Vec<[__m256i; 3]>, ds: &mut Vec<f32>) {
+    // SAFETY: the caller's w holds nb blocks of bb bytes
     unsafe {
         let bb = match T {
             21 => crate::IQ3_S_BLOCK,
@@ -954,6 +994,8 @@ unsafe fn iqu_pass<const NV: usize, const VNNI: u8>(
     ys: usize,
     fin: f32,
 ) {
+    // SAFETY: gs holds 8 groups and ds one scale for each of the nb blocks (iq_unpack), x NV vectors of nb blocks,
+    // and y is writable at v * ys for v < NV
     unsafe {
         let mut acc = _mm256_setzero_ps();
         for b in 0..nb {
@@ -991,6 +1033,8 @@ unsafe fn iq_rows_unpacked<const T: u32, const VNNI: u8>(
     let nb = x.len() / nv;
     let fin = if T == 21 || T == 23 { 1.0 } else { crate::iqg_final(T) };
     let (mut gs, mut ds) = (Vec::with_capacity(8 * nb), Vec::with_capacity(nb));
+    // SAFETY: matmul's lengths: row r is inside w and holds nb blocks, x nv vectors of nb; a pass takes at most the
+    // nv - v0 left, and y is writable at v * ys + r (matmul's contract)
     unsafe {
         for r in 0..rows {
             iq_unpack::<T>(w.as_ptr().add(r * row_bytes), nb, &mut gs, &mut ds);
@@ -1016,6 +1060,7 @@ unsafe fn iq_rows_unpacked<const T: u32, const VNNI: u8>(
 /// s + the four byte products of each lane of u (unsigned) and a (signed), in VNNI form VNNI (1 or 2).
 #[inline(always)]
 unsafe fn dpacc<const VNNI: u8>(s: __m256i, u: __m256i, a: __m256i) -> __m256i {
+    // SAFETY: register arithmetic; VNNI is a form the CPU has (iq_gemm8 picks it by vnni)
     unsafe { if VNNI == 2 { _mm256_dpbusd_epi32(s, u, a) } else { _mm256_dpbusd_avx_epi32(s, u, a) } }
 }
 
@@ -1062,6 +1107,7 @@ pub unsafe fn iq_gemm8(
             }
         };
     }
+    // SAFETY: the lengths are checked above, and each form is called only where vnni() says the CPU has it
     unsafe {
         match ty {
             11 => go!(11),
@@ -1086,6 +1132,7 @@ unsafe fn iq_gemm8_vnni<const T: u32>(
     y: *mut f32,
     ys: usize,
 ) {
+    // SAFETY: iq_gemm8's call, with the lengths it checked; the features enabled here are the ones VNNI form 1 uses
     unsafe { iq_gemm8_t::<T, 1>(w, rb, rows, x, nv, y, ys) }
 }
 
@@ -1099,6 +1146,7 @@ unsafe fn iq_gemm8_512<const T: u32>(
     y: *mut f32,
     ys: usize,
 ) {
+    // SAFETY: iq_gemm8's call, with the lengths it checked; the features enabled here are the ones VNNI form 2 uses
     unsafe { iq_gemm8_t::<T, 2>(w, rb, rows, x, nv, y, ys) }
 }
 
@@ -1120,6 +1168,8 @@ unsafe fn iq_gemm8_t<const T: u32, const VNNI: u8>(
         _ => crate::iqg_block_bytes(T),
     };
     let fin = if T == 11 || T == 21 || T == 23 { 1.0 } else { crate::iqg_final(T) };
+    // SAFETY: iq_gemm8's lengths: rows r0..r0 + 8 are inside w, each of at least nb blocks of bb bytes; lo, hi, d and
+    // o are eight numbers each, and y is writable at v * ys + r (iq_gemm8's contract)
     unsafe {
         let flip = _mm256_set1_epi8(-128);
         // on the stack for up to 64 vectors, else on the heap
@@ -1199,6 +1249,8 @@ unsafe fn iq_gemm8_vecs<const V: usize, const VNNI: u8>(
     b: usize,
     acc: &mut [__m256],
 ) {
+    // SAFETY: iq_gemm8_t's call: v0 + V <= nv and b < nb, with x nv * nb blocks and acc nv registers; the 64 dwords
+    // are qs' 256 bytes
     unsafe {
         let xb: [&BlockQ8K; V] = core::array::from_fn(|k| x.get_unchecked((v0 + k) * nb + b));
         let qa: [*const i32; V] = core::array::from_fn(|k| xb[k].qs.as_ptr() as *const i32);
@@ -1253,6 +1305,7 @@ unsafe fn each_row<const VNNI: u8>(
     // is slower than making them again in registers.
     static IQU: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_X86_IQU", "0"));
     if *WIDE && *IQU && nv > 8 {
+        // SAFETY: matmul's call, with the lengths it checked and its contract for y
         unsafe {
             match ty {
                 17 => return iq_rows_unpacked::<17, VNNI>(w, row_bytes, rows, x, nv, y, ys),
@@ -1263,6 +1316,8 @@ unsafe fn each_row<const VNNI: u8>(
             }
         }
     }
+    // SAFETY: matmul's lengths: row r is inside w, and x (its K-quants' blocks and its 32-groups alike) holds nv
+    // vectors of nb; a pass takes at most the nv - v0 left, and y is writable at v * ys + r (matmul's contract)
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
@@ -1337,11 +1392,13 @@ unsafe fn each_row<const VNNI: u8>(
 
 #[target_feature(enable = "avxvnni")]
 unsafe fn rows_vnni(ty: u32, w: &[u8], row_bytes: usize, rows: usize, x: Q8s, nv: usize, y: *mut f32, ys: usize) {
+    // SAFETY: matmul's call, with the lengths it checked; the features enabled here are the ones VNNI form 1 uses
     unsafe { each_row::<1>(ty, w, row_bytes, rows, x, nv, y, ys) }
 }
 
 #[target_feature(enable = "avx512vnni,avx512vl")]
 unsafe fn rows_vnni512(ty: u32, w: &[u8], row_bytes: usize, rows: usize, x: Q8s, nv: usize, y: *mut f32, ys: usize) {
+    // SAFETY: matmul's call, with the lengths it checked; the features enabled here are the ones VNNI form 2 uses
     unsafe { each_row::<2>(ty, w, row_bytes, rows, x, nv, y, ys) }
 }
 
@@ -1396,6 +1453,8 @@ pub unsafe fn matmul(ty: u32, w: &[u8], row_bytes: usize, rows: usize, x: Q8s, n
         _ => panic!("x86mm: type {ty}"),
     };
     assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * bpb && w.len() >= rows * row_bytes);
+    // SAFETY: the lengths are checked above, each VNNI form is taken only where the CPU has it, and y is the caller's
+    // contract
     unsafe {
         match vnni() {
             1 => rows_vnni(ty, w, row_bytes, rows, x, nv, y, ys),
@@ -1445,6 +1504,8 @@ mod tests {
                             22 => crate::iq2s_matmul_scalar(&w, nb * bb, rows, k, nv, &mut a, stride),
                             _ => crate::iq1m_matmul_scalar(&w, nb * bb, rows, k, nv, &mut a, stride),
                         }
+                        // SAFETY: the buffers are made for these sizes above, and the CPU's features are checked at
+                        // the top
                         unsafe {
                             matmul(ty, &w, nb * bb, rows, xq.view(), nv, b.as_mut_ptr(), stride);
                             each_row::<0>(ty, &w, nb * bb, rows, xq.view(), nv, c.as_mut_ptr(), stride);
@@ -1500,6 +1561,8 @@ mod tests {
                     crate::q8k::quantize(&x, xq.view_mut());
                     let stride = rows + 1;
                     let (mut a, mut b) = (vec![0f32; nv * stride], vec![0f32; nv * stride]);
+                    // SAFETY: the buffers are made for these sizes above, and the CPU's features are checked at the
+                    // top
                     unsafe {
                         matmul(6, &w5, nb * 8 * Q5_0_BLOCK, rows, xq.view(), nv, a.as_mut_ptr(), stride);
                         matmul(8, &w8, nb * 8 * Q8_0_BLOCK, rows, xq.view(), nv, b.as_mut_ptr(), stride);

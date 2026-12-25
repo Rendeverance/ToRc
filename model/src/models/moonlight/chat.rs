@@ -26,7 +26,7 @@ pub fn prompt(msgs: &[Value], tools: &[Value]) -> String {
         match m["role"].as_str().unwrap_or("user") {
             "assistant" => s += &turn("assistant", &format!("{}{}", text_of(m), json_calls::written(m))),
             "tool" => {
-                s += &turn("user", &tool_answers(rest, &mut i));
+                s += &turn("user", &tool_answers(rest, &mut i, text_of));
                 continue;
             }
             role @ ("user" | "system") => s += &turn(role, &text_of(m)),

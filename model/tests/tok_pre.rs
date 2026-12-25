@@ -7,7 +7,7 @@ use std::path::Path;
 
 /// The model files to check, under the folder given by TORC_MODELS (default: none, so CI skips them). One per
 /// pre-tokenizer family that is not the Qwen one, whose ChatML strings every file already carries.
-const FILES: [&str; 1] = ["/home/rainer/models/Ling-3.0/Ling-3.0-tiny.torc"];
+const FILES: [&str; 1] = ["Ling-3.0/Ling-3.0-tiny.torc"];
 
 /// The strings each family's format writes, by pre-tokenizer: turn tags, call tags and argument tags.
 const STRINGS: [(&str, &[&str]); 1] = [(
@@ -75,7 +75,7 @@ fn every_families_turn_strings_are_one_token() {
             let ty = at.and_then(|i| kind.get(i)).copied();
             assert!(
                 matches!(ty, Some(2) | Some(3) | Some(4)),
-                "{} ({pre}): {k} is {} — the format writes it as one token, and defuse only breaks up control tokens",
+                "{} ({pre}): {k} is {} - the format writes it as one token, and defuse only breaks up control tokens",
                 path.display(),
                 match at {
                     None => "not in the vocabulary".to_string(),

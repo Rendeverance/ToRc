@@ -404,6 +404,14 @@ pub unsafe fn gemm_mmla_packed<B: MmlaBlock>(
     y: *mut f32,
     y_stride: usize,
 ) {
+    if !B::MIN {
+        assert!(nv > 0 && row_bytes >= nb * 8 * B::SIZE && w.len() >= rows * row_bytes);
+        let src = OwnRows::<B> { w: w.as_ptr(), row_bytes, of: core::marker::PhantomData };
+        // SAFETY: within this function's contract (its # Safety section above)
+        return unsafe { gemm_pos(&src, rows, pk, nv, nb, y, y_stride) };
+    }
+    // the types with a min: its sums take as many accumulators again, so these go through memory (gemm_mmla_tiles)
+    //
     // 8 rows a pass from TORC_MMLA8_MIN vectors (default 16), so each packed entry serves four tiles instead of two.
     // Below that, 8 rows cost more in register pressure than they save
     static MIN8: std::sync::LazyLock<usize> =
@@ -624,125 +632,14 @@ pub fn q4_0_repack4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
 }
 
 /// gemm_mmla_packed::<Q40> over rows repacked by q4_0_repack4 (quads: rows / 4 groups of nb * 8 * Q4X4_GROUP bytes),
-/// with no unpacking left beyond a mask and a shift. The same bits. As in gemm_mmla_packed, it takes two quads (8 rows)
-/// a pass from TORC_MMLA8_MIN vectors (default 16) when the rows allow, and the pairs a panel at a time
-/// (TORC_MMLA_PANEL).
+/// with no unpacking left beyond a mask and a shift. The same bits.
 ///
 /// # Safety
 /// FEAT_I8MM; w holds rows / 4 repacked quads; pk is mmla_pack of nv vectors of nb blocks; y as for gemm_mmla_packed.
 #[target_feature(enable = "i8mm")]
 pub unsafe fn gemm_q4x4(w: &[u8], rows: usize, pk: &[Packed], nv: usize, nb: usize, y: *mut f32, y_stride: usize) {
-    let quad = nb * 8 * Q4X4_GROUP;
-    assert!(nv > 0 && rows.is_multiple_of(4) && pk.len() >= pack_len(nv, nb) && w.len() >= rows / 4 * quad);
-    static MIN8: std::sync::LazyLock<usize> =
-        std::sync::LazyLock::new(|| crate::switches::num("TORC_MMLA8_MIN").unwrap_or(16));
-    let r8 = if nv >= *MIN8 { rows / 8 * 8 } else { 0 };
     // SAFETY: within this function's contract (its # Safety section above)
-    unsafe {
-        if r8 > 0 {
-            gemm_q4x4_tiles::<2>(w, r8, pk, nv, nb, y, y_stride);
-        }
-        if r8 < rows {
-            gemm_q4x4_tiles::<1>(&w[r8 / 4 * quad..], rows - r8, pk, nv, nb, y.add(r8), y_stride);
-        }
-    }
-}
-
-/// gemm_q4x4's body: Q quads (4Q rows, 2Q tiles) a pass (rows must be a multiple of 4Q).
-#[target_feature(enable = "i8mm")]
-///
-/// # Safety
-/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
-/// is mmla_pack of nv vectors of nb blocks. (w's size is asserted here.)
-unsafe fn gemm_q4x4_tiles<const Q: usize>(
-    w: &[u8],
-    rows: usize,
-    pk: &[Packed],
-    nv: usize,
-    nb: usize,
-    y: *mut f32,
-    y_stride: usize,
-) {
-    let quad = nb * 8 * Q4X4_GROUP;
-    assert!(rows.is_multiple_of(4 * Q) && w.len() >= rows / 4 * quad);
-    let np = nv.div_ceil(2);
-    // SAFETY: within this function's contract (its # Safety section above)
-    unsafe {
-        // acc[(p * 8 + k) * 2Q + t] is tile t of pair p at block position k; it lives on the stack for up to 1024
-        // vectors
-        let mut stack = core::mem::MaybeUninit::<[float32x4_t; 1024]>::uninit();
-        let mut heap = Vec::new();
-        let n = np * 8 * 2 * Q;
-        let acc: &mut [float32x4_t] = if n <= 1024 {
-            crate::zeroed_prefix(&mut stack, n)
-        } else {
-            heap.resize(n, vdupq_n_f32(0.0));
-            &mut heap
-        };
-        static PANEL: std::sync::LazyLock<usize> =
-            std::sync::LazyLock::new(|| crate::switches::num("TORC_MMLA_PANEL").unwrap_or(16));
-        let panel = if *PANEL == 0 { np } else { (*PANEL).min(np) };
-        let m15 = vdupq_n_u8(15);
-        for r0 in (0..rows).step_by(4 * Q) {
-            acc.fill(vdupq_n_f32(0.0));
-            let base = w.as_ptr().add(r0 / 4 * quad);
-            for p0 in (0..np).step_by(panel) {
-                let p1 = (p0 + panel).min(np);
-                for b in 0..nb {
-                    for k in 0..8 {
-                        // for each quad: its 4 scales as [d0 d0 d1 d1] and [d2 d2 d3 d3], and the 4 operands of each of
-                        // its two tiles
-                        let mut dk = [vdupq_n_f32(0.0); 4];
-                        let mut a = [[vdupq_n_s8(0); 4]; 4];
-                        for q in 0..Q {
-                            let g = base.add(q * quad + (b * 8 + k) * Q4X4_GROUP);
-                            let d = fcvtl(vld1_u16(g as *const u16));
-                            dk[2 * q] = vzip1q_f32(d, d);
-                            dk[2 * q + 1] = vzip2q_f32(d, d);
-                            let lo = |r: uint8x16_t| vreinterpretq_s8_u8(vandq_u8(r, m15));
-                            let hi = |r: uint8x16_t| vreinterpretq_s8_u8(vshrq_n_u8::<4>(r));
-                            for t in 0..2 {
-                                let (r1, r2) = (vld1q_u8(g.add(8 + 32 * t)), vld1q_u8(g.add(24 + 32 * t)));
-                                a[2 * q + t] = [lo(r1), hi(r1), lo(r2), hi(r2)];
-                            }
-                        }
-                        for p in p0..p1 {
-                            let pq = pk.get_unchecked((p * nb + b) * 8 + k);
-                            let bias = vshlq_n_s32::<3>(pq.sum);
-                            let ac = acc.as_mut_ptr().add((p * 8 + k) * 2 * Q);
-                            for t in 0..2 * Q {
-                                let mut s = smmla(vdupq_n_s32(0), a[t][0], pq.b[0]);
-                                s = smmla(s, a[t][1], pq.b[1]);
-                                s = smmla(s, a[t][2], pq.b[2]);
-                                s = smmla(s, a[t][3], pq.b[3]);
-                                s = vsubq_s32(s, bias);
-                                *ac.add(t) = vfmaq_f32(*ac.add(t), vmulq_f32(dk[t], pq.d), vcvtq_f32_s32(s));
-                            }
-                        }
-                    }
-                }
-            }
-            for p in 0..np {
-                let (v0, v1) = (2 * p, 2 * p + 1);
-                for t in 0..2 * Q {
-                    let a = |k: usize| acc[(p * 8 + k) * 2 * Q + t];
-                    let r = vaddq_f32(
-                        vaddq_f32(vaddq_f32(a(0), a(4)), vaddq_f32(a(2), a(6))),
-                        vaddq_f32(vaddq_f32(a(1), a(5)), vaddq_f32(a(3), a(7))),
-                    );
-                    let mut o = [0.0f32; 4];
-                    vst1q_f32(o.as_mut_ptr(), r);
-                    let row = r0 + 2 * t;
-                    *y.add(v0 * y_stride + row) = o[0];
-                    *y.add(v0 * y_stride + row + 1) = o[2];
-                    if v1 < nv {
-                        *y.add(v1 * y_stride + row) = o[1];
-                        *y.add(v1 * y_stride + row + 1) = o[3];
-                    }
-                }
-            }
-        }
-    }
+    unsafe { gemm_x4::<Q4x4>(w, rows, pk, nv, nb, y, y_stride) }
 }
 
 /// Rows repacked by q4_0_repack4 against 1-3 vectors by SDOT, 4 rows a pass with one row per lane. For each block
@@ -924,6 +821,26 @@ impl X4 for Q4x4 {
     }
 }
 
+/// IQ4_NL repacked by q4_0_repack4 (its blocks are Q4_0's: an fp16 scale and 32 nibbles): the nibbles looked up in the
+/// 16 levels, no bias.
+pub struct IQ4NLx4;
+impl X4 for IQ4NLx4 {
+    const GROUP: usize = Q4X4_GROUP;
+    const BIAS: bool = false;
+    #[inline(always)]
+    unsafe fn ops(g: *const u8, t: usize) -> [int8x16_t; 4] {
+        // SAFETY: the trait's contract: g is valid for GROUP (72) bytes; with t < 2 the loads end by 8 + 32 t + 32 <=
+        // 72
+        unsafe {
+            let (r1, r2) = (vld1q_u8(g.add(8 + 32 * t)), vld1q_u8(g.add(24 + 32 * t)));
+            let (lv, m15) = (vld1q_s8(IQ4NL_LEVELS.as_ptr()), vdupq_n_u8(15));
+            let lo = |r: uint8x16_t| vqtbl1q_s8(lv, vandq_u8(r, m15));
+            let hi = |r: uint8x16_t| vqtbl1q_s8(lv, vshrq_n_u8::<4>(r));
+            [lo(r1), hi(r1), lo(r2), hi(r2)]
+        }
+    }
+}
+
 /// Q8_0 laid out by q8_0_lay4: the operands as they stand, in four loads.
 pub struct Q8x4;
 impl X4 for Q8x4 {
@@ -942,8 +859,8 @@ impl X4 for Q8x4 {
 
 /// gemm_q4x4 over any X4 layout (quads: rows / 4 groups of nb * 8 * B::GROUP bytes). For each (row, vector, sub-block)
 /// it forms the exact integer sum and then applies gemm_mmla_packed's float steps, so the bits are the same as
-/// gemm_mmla_packed over the source (Q8x4 as ::<Q80>, Q4x4 as ::<Q40>) and as the single-vector rows. Two quads a pass
-/// from TORC_MMLA8_MIN vectors (default 16), and the pairs a panel at a time (TORC_MMLA_PANEL).
+/// gemm_mmla_packed over the source (Q8x4 as ::<Q80>, Q4x4 as ::<Q40>, IQ4NLx4 as ::<IQ4NL>) and as the single-vector
+/// rows. gemm_pos takes a quad against four pairs of vectors at a time.
 ///
 /// # Safety
 /// FEAT_I8MM; w holds rows / 4 laid-out quads; pk is mmla_pack of nv vectors of nb blocks; y as for gemm_mmla_packed.
@@ -951,109 +868,305 @@ impl X4 for Q8x4 {
 pub unsafe fn gemm_x4<B: X4>(w: &[u8], rows: usize, pk: &[Packed], nv: usize, nb: usize, y: *mut f32, y_stride: usize) {
     let quad = nb * 8 * B::GROUP;
     assert!(nv > 0 && rows.is_multiple_of(4) && pk.len() >= pack_len(nv, nb) && w.len() >= rows / 4 * quad);
-    static MIN8: std::sync::LazyLock<usize> =
-        std::sync::LazyLock::new(|| crate::switches::num("TORC_MMLA8_MIN").unwrap_or(16));
-    let r8 = if nv >= *MIN8 { rows / 8 * 8 } else { 0 };
+    let src = LaidRows::<B> { w: w.as_ptr(), quad, of: core::marker::PhantomData };
     // SAFETY: within this function's contract (its # Safety section above)
-    unsafe {
-        if r8 > 0 {
-            gemm_x4_tiles::<B, 2>(w, r8, pk, nv, nb, y, y_stride);
+    unsafe { gemm_pos(&src, rows, pk, nv, nb, y, y_stride) }
+}
+
+/// Rows of 32-weight blocks as gemm_pos takes them, a quad (4 rows) at a time. Block position i is block i of each row.
+trait PosSrc {
+    /// The operands are nibbles, so 8 x the activations' sum must be taken off.
+    const BIAS: bool;
+    /// Whether the operands take enough work to make that they are kept for the vectors after the first four pairs.
+    const KEEP: bool;
+    /// Position i of quad q: tile t's (rows 2t and 2t + 1) four SMMLA A operands.
+    ///
+    /// # Safety
+    /// The rows reach quad q and position i.
+    unsafe fn ops(&self, q: usize, i: usize) -> [[int8x16_t; 4]; 2];
+    /// The 4 rows' scales there.
+    ///
+    /// # Safety
+    /// As for ops.
+    unsafe fn d(&self, q: usize, i: usize) -> float32x4_t;
+}
+
+/// Quads laid out as B says, quad bytes each.
+struct LaidRows<B: X4> {
+    w: *const u8,
+    quad: usize,
+    of: core::marker::PhantomData<B>,
+}
+impl<B: X4> PosSrc for LaidRows<B> {
+    const BIAS: bool = B::BIAS;
+    const KEEP: bool = false;
+    #[inline(always)]
+    unsafe fn ops(&self, q: usize, i: usize) -> [[int8x16_t; 4]; 2] {
+        // SAFETY: the trait's contract
+        unsafe {
+            let g = self.w.add(q * self.quad + i * B::GROUP);
+            [B::ops(g, 0), B::ops(g, 1)]
         }
-        if r8 < rows {
-            gemm_x4_tiles::<B, 1>(&w[r8 / 4 * quad..], rows - r8, pk, nv, nb, y.add(r8), y_stride);
+    }
+    #[inline(always)]
+    unsafe fn d(&self, q: usize, i: usize) -> float32x4_t {
+        // SAFETY: the trait's contract: a group's first 8 bytes are the four fp16 scales
+        unsafe { fcvtl(vld1_u16(self.w.add(q * self.quad + i * B::GROUP) as *const u16)) }
+    }
+}
+
+/// A type's own rows, row_bytes apart, paired into operands as they are read.
+struct OwnRows<B: MmlaBlock> {
+    w: *const u8,
+    row_bytes: usize,
+    of: core::marker::PhantomData<B>,
+}
+impl<B: MmlaBlock> OwnRows<B> {
+    /// Row r (0..4) of quad q's block at position i.
+    ///
+    /// # Safety
+    /// The rows reach it.
+    #[inline(always)]
+    unsafe fn at(&self, q: usize, i: usize, r: usize) -> *const u8 {
+        // SAFETY: the caller's word
+        unsafe { self.w.add((4 * q + r) * self.row_bytes + i * B::SIZE) }
+    }
+}
+impl<B: MmlaBlock> PosSrc for OwnRows<B> {
+    const BIAS: bool = B::BIAS;
+    const KEEP: bool = true;
+    #[inline(always)]
+    unsafe fn ops(&self, q: usize, i: usize) -> [[int8x16_t; 4]; 2] {
+        // SAFETY: the trait's contract
+        unsafe {
+            let tile = |t: usize| {
+                let (li, hi) = B::load(self.at(q, i, 2 * t));
+                let (lj, hj) = B::load(self.at(q, i, 2 * t + 1));
+                let ((x0, x1), (x2, x3)) = (pair64(li, lj), pair64(hi, hj));
+                [x0, x1, x2, x3]
+            };
+            [tile(0), tile(1)]
+        }
+    }
+    #[inline(always)]
+    unsafe fn d(&self, q: usize, i: usize) -> float32x4_t {
+        // SAFETY: the trait's contract
+        unsafe {
+            if B::E8M0 {
+                let e: [f32; 4] = core::array::from_fn(|r| crate::e8m0_half(*self.at(q, i, r)));
+                return vld1q_f32(e.as_ptr());
+            }
+            // the fp16 scales widened (FCVTL, exact, as f16_to_f32)
+            let hv: [u16; 4] = core::array::from_fn(|r| core::ptr::read_unaligned(self.at(q, i, r).cast::<u16>()));
+            fcvtl(vld1_u16(hv.as_ptr()))
         }
     }
 }
 
-/// gemm_x4's body: Q quads (4Q rows, 2Q tiles) a pass (rows must be a multiple of 4Q).
-#[target_feature(enable = "i8mm")]
+/// One block position of a quad as PosSrc gave it.
+struct Pos {
+    a: [[int8x16_t; 4]; 2],
+    d: float32x4_t,
+}
+
+/// S's quads from q0 on, kept in buf (n positions a quad) as they are made (MAKE), or read back from there.
+struct KeptPos<'a, S: PosSrc, const MAKE: bool> {
+    src: &'a S,
+    buf: *mut Pos,
+    q0: usize,
+    n: usize,
+}
+impl<S: PosSrc, const MAKE: bool> KeptPos<'_, S, MAKE> {
+    /// # Safety
+    /// buf has room for position i of quad q.
+    #[inline(always)]
+    unsafe fn at(&self, q: usize, i: usize) -> *mut Pos {
+        // SAFETY: the caller's word
+        unsafe { self.buf.add((q - self.q0) * self.n + i) }
+    }
+}
+impl<S: PosSrc, const MAKE: bool> PosSrc for KeptPos<'_, S, MAKE> {
+    const BIAS: bool = S::BIAS;
+    const KEEP: bool = false;
+    #[inline(always)]
+    unsafe fn ops(&self, q: usize, i: usize) -> [[int8x16_t; 4]; 2] {
+        // SAFETY: the trait's contract, and buf has room for the quad
+        unsafe {
+            let at = self.at(q, i);
+            if MAKE {
+                let a = self.src.ops(q, i);
+                (*at).a = a;
+                return a;
+            }
+            (*at).a
+        }
+    }
+    #[inline(always)]
+    unsafe fn d(&self, q: usize, i: usize) -> float32x4_t {
+        // SAFETY: as for ops
+        unsafe {
+            let at = self.at(q, i);
+            if MAKE {
+                (*at).d = self.src.d(q, i);
+            }
+            (*at).d
+        }
+    }
+}
+
+/// The SMMLA body of the 32-weight blocks: a quad against four pairs of vectors at a time (2 x 4 tiles). The first four
+/// pairs take up to 16 rows, then the next four, so the weights and the vectors are both read from L1 after their first
+/// pass; with S::KEEP the operands the first pairs' pass makes are kept for the others.
 ///
 /// # Safety
-/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
-/// is mmla_pack of nv vectors of nb blocks. (w's size is asserted here.)
-unsafe fn gemm_x4_tiles<B: X4, const Q: usize>(
-    w: &[u8],
-    rows: usize,
-    pk: &[Packed],
+/// The CPU has FEAT_I8MM; src has rows / 4 quads of nb * 8 blocks; pk is mmla_pack of nv vectors (nv > 0) of nb blocks;
+/// y is valid for writes at v * y_stride + r for every v < nv and r < rows.
+#[target_feature(enable = "i8mm")]
+unsafe fn gemm_pos<S: PosSrc>(src: &S, rows: usize, pk: &[Packed], nv: usize, nb: usize, y: *mut f32, y_stride: usize) {
+    // the positions kept at a time (a quarter of L1 at most), on the stack unless a row is longer than that
+    const KEPT: usize = 128;
+    let np = nv.div_ceil(2);
+    assert!(rows.is_multiple_of(4) && pk.len() >= np * nb * 8);
+    let (keep, n) = (S::KEEP && np > 4, nb * 8);
+    let quads = if keep { (KEPT / n).clamp(1, 4) } else { 4 };
+    let mut stack = core::mem::MaybeUninit::<[Pos; KEPT]>::uninit();
+    let mut heap: Vec<Pos> = Vec::new();
+    let buf = if keep && quads * n > KEPT {
+        heap.reserve_exact(quads * n);
+        heap.as_mut_ptr()
+    } else {
+        stack.as_mut_ptr().cast::<Pos>()
+    };
+    for q0 in (0..rows / 4).step_by(quads) {
+        let qs = q0..(q0 + quads).min(rows / 4);
+        let mut p = 0;
+        while p < np {
+            // five pairs go as three and two, not four and a lone one
+            let many = if np - p == 5 { 3 } else { (np - p).min(4) };
+            // SAFETY: within this function's contract (its # Safety section above); with keep, buf has room for quads *
+            // n positions, and the first pairs' pass writes every one that the later passes read
+            unsafe {
+                let (pp, yp, v) = (pk.as_ptr().add(p * n), y.add(2 * p * y_stride), nv - 2 * p);
+                if !keep {
+                    quads_pos(src, qs.clone(), many, p == 0, pp, v, nb, yp, y_stride);
+                } else if p == 0 {
+                    let make = KeptPos::<S, true> { src, buf, q0, n };
+                    quads_pos(&make, qs.clone(), many, true, pp, v, nb, yp, y_stride);
+                } else {
+                    let kept = KeptPos::<S, false> { src, buf, q0, n };
+                    quads_pos(&kept, qs.clone(), many, false, pp, v, nb, yp, y_stride);
+                }
+            }
+            p += many;
+        }
+    }
+}
+
+/// gemm_pos' quads qs against many <= 4 pairs of vectors.
+///
+/// # Safety
+/// As for gemm_pos: pk points at the first pair's nb * 8 entries, the next pairs' following them, and y at row 0 of its
+/// first vector.
+#[target_feature(enable = "i8mm")]
+unsafe fn quads_pos<S: PosSrc>(
+    src: &S,
+    qs: core::ops::Range<usize>,
+    many: usize,
+    first: bool,
+    pk: *const Packed,
     nv: usize,
     nb: usize,
     y: *mut f32,
     y_stride: usize,
 ) {
-    let quad = nb * 8 * B::GROUP;
-    assert!(rows.is_multiple_of(4 * Q) && w.len() >= rows / 4 * quad);
-    let np = nv.div_ceil(2);
+    for q in qs {
+        // SAFETY: within this function's contract (its # Safety section above)
+        unsafe {
+            let yq = y.add(4 * q);
+            match many {
+                4 => pos_pairs::<S, 4>(src, q, first, pk, nv, nb, yq, y_stride),
+                3 => pos_pairs::<S, 3>(src, q, first, pk, nv, nb, yq, y_stride),
+                2 => pos_pairs::<S, 2>(src, q, first, pk, nv, nb, yq, y_stride),
+                _ => pos_pairs::<S, 1>(src, q, first, pk, nv, nb, yq, y_stride),
+            }
+        }
+    }
+}
+
+/// gemm_pos' pass: quad q against P pairs of vectors. Vector v's four outputs go to y[v * y_stride..], for v < nv (an
+/// odd count's last pair is one vector twice). Each block position has its own chain, d_w * d_x fused onto it block
+/// after block, and the eight are summed as ((0+4) + (2+6)) + ((1+5) + (3+7)), as the single-vector rows do. A
+/// position's chains (2 tiles x P pairs) stay in registers from the row's first block to its last, one position after
+/// another; with first, for the pairs that bring the weights in from RAM, the blocks go in their own order, which the
+/// core's prefetcher follows, and the chains through memory.
+///
+/// # Safety
+/// As for quads_pos, with y at the quad's first row.
+#[target_feature(enable = "i8mm")]
+unsafe fn pos_pairs<S: PosSrc, const P: usize>(
+    src: &S,
+    q: usize,
+    first: bool,
+    pk: *const Packed,
+    nv: usize,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
     // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
-        // acc[(p * 8 + k) * 2Q + t] is tile t of pair p at block position k; it lives on the stack for up to 1024
-        // vectors
-        let mut stack = core::mem::MaybeUninit::<[float32x4_t; 1024]>::uninit();
-        let mut heap = Vec::new();
-        let n = np * 8 * 2 * Q;
-        let acc: &mut [float32x4_t] = if n <= 1024 {
-            crate::zeroed_prefix(&mut stack, n)
-        } else {
-            heap.resize(n, vdupq_n_f32(0.0));
-            &mut heap
-        };
-        static PANEL: std::sync::LazyLock<usize> =
-            std::sync::LazyLock::new(|| crate::switches::num("TORC_MMLA_PANEL").unwrap_or(16));
-        let panel = if *PANEL == 0 { np } else { (*PANEL).min(np) };
-        for r0 in (0..rows).step_by(4 * Q) {
-            acc.fill(vdupq_n_f32(0.0));
-            let base = w.as_ptr().add(r0 / 4 * quad);
-            for p0 in (0..np).step_by(panel) {
-                let p1 = (p0 + panel).min(np);
-                for b in 0..nb {
-                    for k in 0..8 {
-                        // for each quad: its 4 scales as [d0 d0 d1 d1] and [d2 d2 d3 d3], and the 4 operands of each of
-                        // its two tiles
-                        let mut dk = [vdupq_n_f32(0.0); 4];
-                        let mut a = [[vdupq_n_s8(0); 4]; 4];
-                        for q in 0..Q {
-                            let g = base.add(q * quad + (b * 8 + k) * B::GROUP);
-                            let d = fcvtl(vld1_u16(g as *const u16));
-                            dk[2 * q] = vzip1q_f32(d, d);
-                            dk[2 * q + 1] = vzip2q_f32(d, d);
-                            for t in 0..2 {
-                                a[2 * q + t] = B::ops(g, t);
-                            }
-                        }
-                        for p in p0..p1 {
-                            let pq = pk.get_unchecked((p * nb + b) * 8 + k);
-                            let ac = acc.as_mut_ptr().add((p * 8 + k) * 2 * Q);
-                            for t in 0..2 * Q {
-                                let mut s = smmla(vdupq_n_s32(0), a[t][0], pq.b[0]);
-                                s = smmla(s, a[t][1], pq.b[1]);
-                                s = smmla(s, a[t][2], pq.b[2]);
-                                s = smmla(s, a[t][3], pq.b[3]);
-                                if B::BIAS {
-                                    s = vsubq_s32(s, vshlq_n_s32::<3>(pq.sum));
-                                }
-                                *ac.add(t) = vfmaq_f32(*ac.add(t), vmulq_f32(dk[t], pq.d), vcvtq_f32_s32(s));
-                            }
-                        }
+        // [k][p][t]: position k's sums of tile t of pair p, lanes [r_i v0, r_i v1, r_j v0, r_j v1]
+        let mut sums = [[[vdupq_n_f32(0.0); 2]; P]; 8];
+        let step = |b: usize, k: usize, acc: &mut [[float32x4_t; 2]; P]| {
+            let e: [&Packed; P] = core::array::from_fn(|p| &*pk.add((p * nb + b) * 8 + k));
+            let d = src.d(q, b * 8 + k);
+            let dk = [vzip1q_f32(d, d), vzip2q_f32(d, d)];
+            let a = src.ops(q, b * 8 + k);
+            let mut s = [[vdupq_n_s32(0); 2]; P];
+            for o in 0..4 {
+                for p in 0..P {
+                    for t in 0..2 {
+                        s[p][t] = smmla(s[p][t], a[t][o], e[p].b[o]);
                     }
                 }
             }
-            for p in 0..np {
-                let (v0, v1) = (2 * p, 2 * p + 1);
-                for t in 0..2 * Q {
-                    let a = |k: usize| acc[(p * 8 + k) * 2 * Q + t];
-                    let r = vaddq_f32(
-                        vaddq_f32(vaddq_f32(a(0), a(4)), vaddq_f32(a(2), a(6))),
-                        vaddq_f32(vaddq_f32(a(1), a(5)), vaddq_f32(a(3), a(7))),
-                    );
-                    let mut o = [0.0f32; 4];
-                    vst1q_f32(o.as_mut_ptr(), r);
-                    let row = r0 + 2 * t;
-                    *y.add(v0 * y_stride + row) = o[0];
-                    *y.add(v0 * y_stride + row + 1) = o[2];
-                    if v1 < nv {
-                        *y.add(v1 * y_stride + row) = o[1];
-                        *y.add(v1 * y_stride + row + 1) = o[3];
+            for p in 0..P {
+                for t in 0..2 {
+                    if S::BIAS {
+                        s[p][t] = vsubq_s32(s[p][t], vshlq_n_s32::<3>(e[p].sum));
                     }
+                    acc[p][t] = vfmaq_f32(acc[p][t], vmulq_f32(dk[t], e[p].d), vcvtq_f32_s32(s[p][t]));
                 }
+            }
+        };
+        if first {
+            for b in 0..nb {
+                for k in 0..8 {
+                    step(b, k, &mut sums[k]);
+                }
+            }
+        } else {
+            for k in 0..8 {
+                let mut acc = sums[k];
+                for b in 0..nb {
+                    step(b, k, &mut acc);
+                }
+                sums[k] = acc;
+            }
+        }
+        for p in 0..P {
+            let fold = |t: usize| {
+                let a = |k: usize| sums[k][p][t];
+                vaddq_f32(
+                    vaddq_f32(vaddq_f32(a(0), a(4)), vaddq_f32(a(2), a(6))),
+                    vaddq_f32(vaddq_f32(a(1), a(5)), vaddq_f32(a(3), a(7))),
+                )
+            };
+            let (a, b) = (fold(0), fold(1));
+            // each vector's four rows together
+            vst1q_f32(y.add(2 * p * y_stride), vuzp1q_f32(a, b));
+            if 2 * p + 1 < nv {
+                vst1q_f32(y.add((2 * p + 1) * y_stride), vuzp2q_f32(a, b));
             }
         }
     }
@@ -1890,29 +2003,23 @@ pub unsafe fn iq4nl_dot(w: &[u8], x: &[Groups32]) -> f32 {
     y[0]
 }
 
-/// Rows of IQ4_NL against ONE vector (single-token decode: the experts of ggml-org's Flash Next IQ4_NL), R rows a pass
-/// (2 or 4) sharing each sub-block's activations, with the scales of a block's 8 sub-blocks widened whole. Each row's
+/// Rows of IQ4_NL against ONE vector (single-token decode: the experts of ggml-org's Flash Next IQ4_NL), 2 rows a
+/// pass sharing each sub-block's activations, with the scales of a block's 8 sub-blocks widened whole. Each row's
 /// float steps are iq4nl_dot's, so the bits are the same. The outputs go to y[r] for r < rows, and an odd last row runs
 /// alone.
 ///
 /// # Safety
 /// FEAT_DotProd. (w holds rows * row_bytes, row_bytes >= x.len() * 8 * 18 and y >= rows: all asserted.)
 #[target_feature(enable = "dotprod")]
-pub unsafe fn iq4nl_dot_rows(w: &[u8], row_bytes: usize, rows: usize, x: &[Groups32], y: &mut [f32], r: usize) {
+pub unsafe fn iq4nl_dot_rows(w: &[u8], row_bytes: usize, rows: usize, x: &[Groups32], y: &mut [f32]) {
     assert!(row_bytes >= x.len() * 8 * Q4_0_BLOCK && w.len() >= rows * row_bytes && y.len() >= rows);
-    assert!(r == 1 || r == 2 || r == 4);
-    let rr = rows / r * r;
     // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
-        for r0 in (0..rr).step_by(r) {
-            let (wp, yp) = (w.as_ptr().add(r0 * row_bytes), y.as_mut_ptr().add(r0));
-            match r {
-                1 => iq4nl_dotr::<1>(wp, row_bytes, x, yp),
-                2 => iq4nl_dotr::<2>(wp, row_bytes, x, yp),
-                _ => iq4nl_dotr::<4>(wp, row_bytes, x, yp),
-            }
+        for r0 in (0..rows / 2 * 2).step_by(2) {
+            iq4nl_dotr::<2>(w.as_ptr().add(r0 * row_bytes), row_bytes, x, y.as_mut_ptr().add(r0));
         }
-        for i in rr..rows {
+        if !rows.is_multiple_of(2) {
+            let i = rows - 1;
             iq4nl_dotr::<1>(w.as_ptr().add(i * row_bytes), row_bytes, x, y.as_mut_ptr().add(i));
         }
     }
@@ -1968,14 +2075,8 @@ unsafe fn iq4nl_dotr<const R: usize>(w: *const u8, row_bytes: usize, x: &[Groups
             half!(0, acc0);
             half!(1, acc1);
         }
-        if R == 4 {
-            let s: [float32x4_t; 4] = core::array::from_fn(|i| vaddq_f32(acc0[i], acc1[i]));
-            let c = tr4(s.map(|v| vreinterpretq_s8_f32(v))).map(|v| vreinterpretq_f32_s8(v));
-            vst1q_f32(y, vaddq_f32(vaddq_f32(c[0], c[2]), vaddq_f32(c[1], c[3])));
-        } else {
-            for i in 0..R {
-                *y.add(i) = hsum4x2(acc0[i], acc1[i]);
-            }
+        for i in 0..R {
+            *y.add(i) = hsum4x2(acc0[i], acc1[i]);
         }
     }
 }
@@ -2726,8 +2827,8 @@ unsafe fn iq3s_dotv<const NV: usize>(w: *const u8, x: *const BlockQ8K, nb: usize
             let bs = core::slice::from_raw_parts(blk, crate::IQ3_S_BLOCK);
             let sc: [i32; 8] = core::array::from_fn(|g| crate::iq3s_group_scale(bs, g));
             let (sc0, sc1) = (vld1q_s32(sc.as_ptr()), vld1q_s32(sc.as_ptr().add(4)));
-            // the signed levels: (level ^ m) - m, with m all ones where the sign bit is set (through iq3s_group's
-            // byte array: building them in registers, as gemm_iqg does, measured slower here)
+            // the signed levels: (level ^ m) - m, with m all ones where the sign bit is set (through iq3s_group's byte
+            // array, which is faster here than building them in registers as gemm_iqg does)
             let mut q = [vdupq_n_s8(0); 16];
             for g in 0..8 {
                 let (l, s) = crate::iq3s_group(bs, g);
@@ -2995,7 +3096,7 @@ unsafe fn iqg_group_regs<const T: u32>(bs: &[u8], g: usize) -> ([int8x16_t; 2], 
         use crate::quant::{iq2s_grid::IQ2S_GRID, iq2xs_grid::IQ2XS_GRID, iq2xxs_grid::IQ2XXS_GRID};
         use crate::quant::{iq3s_grid::IQ3S_GRID, iq3xxs_grid::IQ3XXS_GRID, ksigns::KSIGNS64};
         // IQ2_XXS's and IQ3_XXS's words in one load (from four bytes the compiler keeps four loads and stitches them);
-        // the other types measured slower that way and keep the four bytes
+        // the other types are faster from the four bytes
         let word = |at: usize| {
             if T == 16 || T == 18 {
                 assert!(at + 4 <= bs.len());
@@ -3158,12 +3259,197 @@ pub unsafe fn gemm_iq3xxs_lay(
     unsafe { gemm_iqg_t::<IQ3XXS_LAID>(lay, nb * IQ3S_LAY_BLOCK, rows, pk, nv, nb, y, y_stride) }
 }
 
+/// Group k (32 weights) of two rows' blocks of type T (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ3_S 21 or IQ2_S 22) as a
+/// tile's four SMMLA operands, and each row's scales of its two runs of 16. The weights and scales are
+/// iqg_group_regs', but each operand is made in place, 8 weights of row i and 8 of row j, straight from the grid.
+#[inline(always)]
+///
+/// # Safety
+/// bi and bj are whole blocks of type T, and k < 8.
+unsafe fn grid_tile<const T: u32>(bi: &[u8], bj: &[u8], k: usize) -> ([int8x16_t; 4], [i32; 2], [i32; 2]) {
+    use crate::quant::{iq2s_grid::IQ2S_GRID, iq2xs_grid::IQ2XS_GRID, iq2xxs_grid::IQ2XXS_GRID};
+    use crate::quant::{iq3s_grid::IQ3S_GRID, iq3xxs_grid::IQ3XXS_GRID, ksigns::KSIGNS64};
+    // SAFETY: within this function's contract (its # Safety section above): the reads are inside the blocks, and every
+    // index is masked to its grid's (or KSIGNS64's 128) entries
+    unsafe {
+        assert!(bi.len() >= grid_block(T) && bj.len() >= grid_block(T) && k < 8);
+        let (pi, pj) = (bi.as_ptr(), bj.as_ptr());
+        let word = |p: *const u8, at: usize| u32::from_le(core::ptr::read_unaligned(p.add(at).cast::<u32>()));
+        // two grid entries of 8 weights, or four of 4
+        let two = |a: *const u64, b: *const u64| vreinterpretq_u8_u64(vcombine_u64(vld1_u64(a), vld1_u64(b)));
+        let four = |a: *const u32, b: *const u32, c: *const u32, d: *const u32| {
+            let v = vld1q_lane_u32::<1>(b, vld1q_lane_u32::<0>(a, vdupq_n_u32(0)));
+            vreinterpretq_u8_u32(vld1q_lane_u32::<3>(d, vld1q_lane_u32::<2>(c, v)))
+        };
+        // the levels times the signs of a 7-bit code a row
+        let code = |c: u32| KSIGNS64.as_ptr().cast::<u64>().add((c & 127) as usize);
+        let by_code = |l: uint8x16_t, a: u32, b: u32| {
+            vmulq_s8(vreinterpretq_s8_u8(l), vreinterpretq_s8_u8(two(code(a), code(b))))
+        };
+        // the levels with the sign bits of byte o of each row's word at `at`
+        let by_bits = |at: usize| {
+            let s = vld1_lane_u32::<0>(pi.add(at).cast(), vdup_n_u32(0));
+            let s = vreinterpret_u8_u32(vld1_lane_u32::<1>(pj.add(at).cast(), s));
+            let s = vcombine_u8(s, s);
+            const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+            const BYTE: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4];
+            let (bit, byte) = (vld1q_u8(BIT.as_ptr()), vld1q_u8(BYTE.as_ptr()));
+            move |l: uint8x16_t, o: u8| {
+                let m = vtstq_u8(vqtbl1q_u8(s, vaddq_u8(byte, vdupq_n_u8(o))), bit);
+                vreinterpretq_s8_u8(vsubq_u8(veorq_u8(l, m), m))
+            }
+        };
+        match T {
+            16 => {
+                let (ai, aj, ci, cj) =
+                    (word(pi, 2 + 8 * k), word(pj, 2 + 8 * k), word(pi, 6 + 8 * k), word(pj, 6 + 8 * k));
+                let gr = |a: u32, o: u32| IQ2XXS_GRID.as_ptr().add(((a >> (8 * o)) & 255) as usize);
+                let op = |o: u32| by_code(two(gr(ai, o), gr(aj, o)), ci >> (7 * o), cj >> (7 * o));
+                let s = |c: u32| [(2 * (c >> 28) + 1) as i32; 2];
+                ([op(0), op(1), op(2), op(3)], s(ci), s(cj))
+            }
+            17 => {
+                let q = |p: *const u8, o: usize| {
+                    u16::from_le(core::ptr::read_unaligned(p.add(2 + 2 * (4 * k + o)).cast::<u16>())) as u32
+                };
+                let op = |o: usize| {
+                    let (qi, qj) = (q(pi, o), q(pj, o));
+                    let gr = |v: u32| IQ2XS_GRID.as_ptr().add((v & 511) as usize);
+                    by_code(two(gr(qi), gr(qj)), qi >> 9, qj >> 9)
+                };
+                let s = |b: &[u8]| [2 * (b[66 + k] as i32 & 15) + 1, 2 * (b[66 + k] as i32 >> 4) + 1];
+                ([op(0), op(1), op(2), op(3)], s(bi), s(bj))
+            }
+            18 => {
+                let (ci, cj) = (word(pi, 66 + 4 * k), word(pj, 66 + 4 * k));
+                let gr = |p: *const u8, n: usize| IQ3XXS_GRID.as_ptr().add(*p.add(2 + 8 * k + n) as usize);
+                let op = |o: usize| {
+                    let l = four(gr(pi, 2 * o), gr(pi, 2 * o + 1), gr(pj, 2 * o), gr(pj, 2 * o + 1));
+                    by_code(l, ci >> (7 * o), cj >> (7 * o))
+                };
+                let s = |c: u32| [(2 * (c >> 28) + 1) as i32; 2];
+                ([op(0), op(1), op(2), op(3)], s(ci), s(cj))
+            }
+            21 => {
+                // the eight 9-bit indices of a row at once: a byte each, and a ninth bit from qh
+                const BIT: [u16; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+                let idx = |p: *const u8| {
+                    let ninth = vtstq_u16(vdupq_n_u16(*p.add(66 + k) as u16), vld1q_u16(BIT.as_ptr()));
+                    let v = vorrq_u16(vmovl_u8(vld1_u8(p.add(2 + 8 * k))), vandq_u16(ninth, vdupq_n_u16(256)));
+                    let mut i = [0u16; 8];
+                    vst1q_u16(i.as_mut_ptr(), v);
+                    i
+                };
+                let (xi, xj) = (idx(pi), idx(pj));
+                let gr = |x: &[u16; 8], n: usize| IQ3S_GRID.as_ptr().add(x[n] as usize);
+                let signed = by_bits(74 + 4 * k);
+                let op = |o: usize| {
+                    let l = four(gr(&xi, 2 * o), gr(&xi, 2 * o + 1), gr(&xj, 2 * o), gr(&xj, 2 * o + 1));
+                    signed(l, o as u8)
+                };
+                let (si, sj) = (crate::iq3s_group_scale(bi, k), crate::iq3s_group_scale(bj, k));
+                ([op(0), op(1), op(2), op(3)], [si; 2], [sj; 2])
+            }
+            _ => {
+                let gr = |b: &[u8], o: usize| {
+                    let i = b[2 + 4 * k + o] as usize | (((b[66 + k] as usize) << (8 - 2 * o)) & 0x300);
+                    IQ2S_GRID.as_ptr().add(i)
+                };
+                let signed = by_bits(34 + 4 * k);
+                let op = |o: usize| signed(two(gr(bi, o), gr(bj, o)), o as u8);
+                let s = |b: &[u8]| [1 + 2 * (b[74 + k] as i32 & 15), 1 + 2 * (b[74 + k] as i32 >> 4)];
+                ([op(0), op(1), op(2), op(3)], s(bi), s(bj))
+            }
+        }
+    }
+}
+
+/// The types gemm_iqg takes whose block starts with its d and whose rows need no final factor.
+const fn grid_plain(t: u32) -> bool {
+    matches!(t, 21 | 23 | IQ3S_LAID)
+}
+
+/// The bytes of one block of a row of type t, as gemm_iqg numbers them.
+const fn grid_block(t: u32) -> usize {
+    match t {
+        21 => crate::IQ3_S_BLOCK,
+        23 => crate::IQ4_XS_BLOCK,
+        IQ3S_LAID | IQ3XXS_LAID => IQ3S_LAY_BLOCK,
+        _ => crate::iqg_block_bytes(t),
+    }
+}
+
+/// gemm_iqg's rows for gemm_rows: rows of blocks of type T, row_bytes apart, each group built from its grid indices,
+/// signs and scales (iqg_group_regs).
+struct Grid<const T: u32> {
+    w: *const u8,
+    row_bytes: usize,
+}
+impl<const T: u32> Grid<T> {
+    /// # Safety
+    /// Quad q and block b are inside the rows, and r < 4.
+    #[inline(always)]
+    unsafe fn block(&self, q: usize, b: usize, r: usize) -> &[u8] {
+        let bb = grid_block(T);
+        // SAFETY: the caller's word that the block is inside the rows
+        unsafe { core::slice::from_raw_parts(self.w.add((4 * q + r) * self.row_bytes + b * bb), bb) }
+    }
+}
+impl<const T: u32> RowSrc for Grid<T> {
+    const HALVES: bool = !(grid_plain(T) || matches!(T, 16 | 18 | IQ3XXS_LAID));
+    const MIN: bool = false;
+    const KEEP: bool = true;
+    #[inline(always)]
+    unsafe fn group(&self, q: usize, b: usize, k: usize) -> Group {
+        // SAFETY: the trait's contract
+        unsafe {
+            let mut g = Group { a: [[vdupq_n_s8(0); 4]; 2], sc: [[vdupq_n_s32(0); 2]; 2] };
+            if matches!(T, 16 | 17 | 21) {
+                for t in 0..2 {
+                    let (ri, rj) = (self.block(q, b, 2 * t), self.block(q, b, 2 * t + 1));
+                    let (si, sj);
+                    (g.a[t], si, sj) = grid_tile::<T>(ri, rj, k);
+                    for h in 0..2 {
+                        g.sc[h][t] = vcombine_s32(vdup_n_s32(si[h]), vdup_n_s32(sj[h]));
+                    }
+                }
+                return g;
+            }
+            for t in 0..2 {
+                let (ri, si) = iqg_group_regs::<T>(self.block(q, b, 2 * t), k);
+                let (rj, sj) = iqg_group_regs::<T>(self.block(q, b, 2 * t + 1), k);
+                for h in 0..2 {
+                    (g.a[t][2 * h], g.a[t][2 * h + 1]) = pair64(ri[h], rj[h]);
+                    g.sc[h][t] = vcombine_s32(vdup_n_s32(si[h]), vdup_n_s32(sj[h]));
+                }
+            }
+            g
+        }
+    }
+    #[inline(always)]
+    unsafe fn d(&self, q: usize, b: usize) -> float32x4_t {
+        // SAFETY: the trait's contract
+        unsafe {
+            let h = |r: usize| {
+                let s = self.block(q, b, r);
+                if grid_plain(T) { u16::from_le_bytes([s[0], s[1]]) } else { crate::iqg_d::<T>(s) }
+            };
+            let hv = [h(0), h(1), h(2), h(3)];
+            fcvtl(vld1_u16(hv.as_ptr()))
+        }
+    }
+    #[inline(always)]
+    unsafe fn mins(&self, _: usize, _: usize) -> ([int8x16_t; 2], float32x4_t) {
+        unreachable!("no mins")
+    }
+}
+
 #[target_feature(enable = "i8mm")]
 #[allow(clippy::too_many_arguments)]
 ///
 /// # Safety
-/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
-/// is pack_q6 of nv vectors of nb blocks. (w's size is asserted here.)
+/// The CPU has FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk is pack_q6 of nv
+/// vectors of nb blocks. (w's size is asserted here.)
 unsafe fn gemm_iqg_t<const T: u32>(
     w: &[u8],
     row_bytes: usize,
@@ -3174,115 +3460,15 @@ unsafe fn gemm_iqg_t<const T: u32>(
     y: *mut f32,
     y_stride: usize,
 ) {
-    // the types whose group has one scale for both its runs: d at the block's start, no final factor
-    let plain = T == 21 || T == 23 || T == IQ3S_LAID;
-    let one_scale = plain || T == 16 || T == 18 || T == IQ3XXS_LAID;
-    let bb = match T {
-        21 => crate::IQ3_S_BLOCK,
-        23 => crate::IQ4_XS_BLOCK,
-        IQ3S_LAID | IQ3XXS_LAID => IQ3S_LAY_BLOCK,
-        _ => crate::iqg_block_bytes(T),
-    };
-    assert!(nv > 0 && rows.is_multiple_of(4) && row_bytes >= nb * bb && pk.len() >= pack_q6_len(nv, nb));
+    assert!(nv > 0 && rows.is_multiple_of(4) && row_bytes >= nb * grid_block(T) && pk.len() >= pack_q6_len(nv, nb));
     assert!(w.len() >= rows * row_bytes);
-    let np = nv.div_ceil(2);
+    let fin = match T {
+        _ if grid_plain(T) => 1.0,
+        IQ3XXS_LAID => crate::iqg_final(18),
+        _ => crate::iqg_final(T),
+    };
     // SAFETY: within this function's contract (its # Safety section above)
-    unsafe {
-        // acc[p * 2 + t] is tile t (rows r0 + 2t and r0 + 2t + 1) of pair p, lanes [r_i v0, r_i v1, r_j v0, r_j v1]
-        let mut stack = core::mem::MaybeUninit::<[float32x4_t; 128]>::uninit();
-        let mut heap = Vec::new();
-        let acc: &mut [float32x4_t] = if np <= 64 {
-            crate::zeroed_prefix(&mut stack, np * 2)
-        } else {
-            heap.resize(np * 2, vdupq_n_f32(0.0));
-            &mut heap
-        };
-        // isum[p * 2 + t]: the block's integer sums of tile t, pair p, built up group by group
-        let mut istack = core::mem::MaybeUninit::<[int32x4_t; 128]>::uninit();
-        let mut iheap = Vec::new();
-        let isum: &mut [int32x4_t] = if np <= 64 {
-            crate::zeroed_prefix(&mut istack, np * 2)
-        } else {
-            iheap.resize(np * 2, vdupq_n_s32(0));
-            &mut iheap
-        };
-        for r0 in (0..rows).step_by(4) {
-            acc.fill(vdupq_n_f32(0.0));
-            for b in 0..nb {
-                let blk = |i: usize| core::slice::from_raw_parts(w.as_ptr().add((r0 + i) * row_bytes + b * bb), bb);
-                isum.fill(vdupq_n_s32(0));
-                // a group (two runs of 16) at a time: the four rows' weights, the A halves and the scales of its two
-                // runs stay in registers while every pair of vectors goes past
-                for g in 0..8 {
-                    let mut q = [[vdupq_n_s8(0); 2]; 4];
-                    let mut s = [[0i32; 2]; 4];
-                    for i in 0..4 {
-                        (q[i], s[i]) = iqg_group_regs::<T>(blk(i), g);
-                    }
-                    let mut a = [[[vdupq_n_s8(0); 2]; 2]; 2];
-                    let mut sc = [[vdupq_n_s32(0); 2]; 2];
-                    for t in 0..2 {
-                        for h in 0..2 {
-                            let (lo, hi) = pair64(q[2 * t][h], q[2 * t + 1][h]);
-                            a[t][h] = [lo, hi];
-                            let sv = [s[2 * t][h], s[2 * t][h], s[2 * t + 1][h], s[2 * t + 1][h]];
-                            sc[t][h] = vld1q_s32(sv.as_ptr());
-                        }
-                    }
-                    for p in 0..np {
-                        let e = pk.get_unchecked(p * nb + b);
-                        for t in 0..2 {
-                            let is = isum.as_mut_ptr().add(p * 2 + t);
-                            let mut v = *is;
-                            let mut m = vdupq_n_s32(0);
-                            for h in 0..2 {
-                                let k = 2 * g + h;
-                                m = smmla(smmla(m, a[t][h][0], e.b[2 * k]), a[t][h][1], e.b[2 * k + 1]);
-                                if !one_scale {
-                                    v = vmlaq_s32(v, m, sc[t][h]);
-                                    m = vdupq_n_s32(0);
-                                }
-                            }
-                            if one_scale {
-                                v = vmlaq_s32(v, m, sc[t][0]);
-                            }
-                            *is = v;
-                        }
-                    }
-                }
-                let d16 = |s: &[u8]| if plain { u16::from_le_bytes([s[0], s[1]]) } else { crate::iqg_d::<T>(s) };
-                let dv = [0, 1, 2, 3].map(|i| crate::f16_to_f32(d16(blk(i))));
-                let dw = vld1q_f32(dv.as_ptr());
-                let dt = [vzip1q_f32(dw, dw), vzip2q_f32(dw, dw)];
-                for p in 0..np {
-                    let e = pk.get_unchecked(p * nb + b);
-                    for t in 0..2 {
-                        let ac = acc.as_mut_ptr().add(p * 2 + t);
-                        *ac = vfmaq_f32(*ac, vmulq_f32(dt[t], e.d), vcvtq_f32_s32(isum[p * 2 + t]));
-                    }
-                }
-            }
-            let fin = match T {
-                _ if plain => 1.0,
-                IQ3XXS_LAID => crate::iqg_final(18),
-                _ => crate::iqg_final(T),
-            };
-            for p in 0..np {
-                let (v0, v1) = (2 * p, 2 * p + 1);
-                for t in 0..2 {
-                    let mut o = [0.0f32; 4];
-                    vst1q_f32(o.as_mut_ptr(), acc[p * 2 + t]);
-                    let row = r0 + 2 * t;
-                    *y.add(v0 * y_stride + row) = o[0] * fin;
-                    *y.add(v0 * y_stride + row + 1) = o[2] * fin;
-                    if v1 < nv {
-                        *y.add(v1 * y_stride + row) = o[1] * fin;
-                        *y.add(v1 * y_stride + row + 1) = o[3] * fin;
-                    }
-                }
-            }
-        }
-    }
+    unsafe { gemm_rows(&Grid::<T> { w: w.as_ptr(), row_bytes }, fin, rows, pk, nv, nb, y, y_stride) }
 }
 
 /// Rows of Q6_K against nv vectors (x is nv x nb blocks, and vector v's outputs go to y[v * y_stride + r]), a row a
@@ -3569,80 +3755,82 @@ pub unsafe fn gemm_q6k(
 ) {
     assert!(nv > 0 && rows.is_multiple_of(4) && row_bytes >= nb * Q6_K_BLOCK && pk.len() >= pack_q6_len(nv, nb));
     assert!(w.len() >= rows * row_bytes);
-    let np = nv.div_ceil(2);
     // SAFETY: within this function's contract (its # Safety section above)
-    unsafe {
-        // acc[p * 2 + t] is tile t (rows r0 + 2t and r0 + 2t + 1) of pair p, with the lanes [r_i v0, r_i v1, r_j v0,
-        // r_j v1]
-        let mut stack = core::mem::MaybeUninit::<[float32x4_t; 128]>::uninit();
-        let mut heap = Vec::new();
-        let acc: &mut [float32x4_t] = if np <= 64 {
-            crate::zeroed_prefix(&mut stack, np * 2)
-        } else {
-            heap.resize(np * 2, vdupq_n_f32(0.0));
-            &mut heap
-        };
-        for r0 in (0..rows).step_by(4) {
-            acc.fill(vdupq_n_f32(0.0));
-            for b in 0..nb {
-                let blk = |i: usize| w.as_ptr().add((r0 + i) * row_bytes + b * Q6_K_BLOCK);
-                let mut q = [[vdupq_n_s8(0); 16]; 4];
-                for (i, qi) in q.iter_mut().enumerate() {
-                    q6k_unpack(blk(i), qi);
-                }
-                // for each tile and group: the A halves, and the scale per lane as [s_i, s_i, s_j, s_j]
-                let mut a = [[[vdupq_n_s8(0); 2]; 16]; 2];
-                let mut sc = [[vdupq_n_s32(0); 16]; 2];
-                for t in 0..2 {
-                    let (si, sj) = (blk(2 * t).add(192) as *const i8, blk(2 * t + 1).add(192) as *const i8);
-                    for g in 0..16 {
-                        let (lo, hi) = pair64(q[2 * t][g], q[2 * t + 1][g]);
-                        a[t][g] = [lo, hi];
-                        let sv = [*si.add(g) as i32, *si.add(g) as i32, *sj.add(g) as i32, *sj.add(g) as i32];
-                        sc[t][g] = vld1q_s32(sv.as_ptr());
-                    }
-                }
-                let h = |i: usize| u16::from_le_bytes([*blk(i).add(208), *blk(i).add(209)]);
-                let hv = [h(0), h(1), h(2), h(3)];
-                let dw = fcvtl(vld1_u16(hv.as_ptr()));
-                let dt = [vzip1q_f32(dw, dw), vzip2q_f32(dw, dw)];
-                for p in 0..np {
-                    let e = pk.get_unchecked(p * nb + b);
-                    for t in 0..2 {
-                        let mut isum = vdupq_n_s32(0);
-                        for g in 0..16 {
-                            let s = smmla(smmla(vdupq_n_s32(0), a[t][g][0], e.b[2 * g]), a[t][g][1], e.b[2 * g + 1]);
-                            isum = vmlaq_s32(isum, s, sc[t][g]);
-                        }
-                        let ac = acc.as_mut_ptr().add(p * 2 + t);
-                        *ac = vfmaq_f32(*ac, vmulq_f32(dt[t], e.d), vcvtq_f32_s32(isum));
-                    }
-                }
-            }
-            for p in 0..np {
-                let (v0, v1) = (2 * p, 2 * p + 1);
-                for t in 0..2 {
-                    let mut o = [0.0f32; 4];
-                    vst1q_f32(o.as_mut_ptr(), acc[p * 2 + t]);
-                    let row = r0 + 2 * t;
-                    *y.add(v0 * y_stride + row) = o[0];
-                    *y.add(v0 * y_stride + row + 1) = o[2];
-                    if v1 < nv {
-                        *y.add(v1 * y_stride + row) = o[1];
-                        *y.add(v1 * y_stride + row + 1) = o[3];
-                    }
-                }
-            }
+    unsafe { gemm_rows(&Own6 { w: w.as_ptr(), row_bytes }, 1.0, rows, pk, nv, nb, y, y_stride) }
+}
+
+/// gemm_q6k's rows for gemm_rows, row_bytes apart.
+struct Own6 {
+    w: *const u8,
+    row_bytes: usize,
+}
+impl Own6 {
+    /// Row r (0..4) of quad q's block b.
+    ///
+    /// # Safety
+    /// The rows reach it.
+    #[inline(always)]
+    unsafe fn block(&self, q: usize, b: usize, r: usize) -> *const u8 {
+        // SAFETY: the caller's word
+        unsafe { self.w.add((4 * q + r) * self.row_bytes + b * Q6_K_BLOCK) }
+    }
+}
+impl RowSrc for Own6 {
+    const HALVES: bool = true;
+    const MIN: bool = false;
+    const KEEP: bool = true;
+    #[inline(always)]
+    unsafe fn group(&self, q: usize, b: usize, k: usize) -> Group {
+        // SAFETY: the trait's contract: with k < 8 the loads are inside the blocks: the nibbles in bytes 0..128, the
+        // high pairs in 128..192 and the scales in 192..208
+        unsafe {
+            // weights 32k..32k + 16 and the next 16 (q6k_unpack's), and the scales of the two
+            let row = |r: usize| {
+                let p = self.block(q, b, r);
+                let (n, m) = (k / 4, k % 4);
+                let half = |h: usize| {
+                    let l = vld1q_u8(p.add(64 * n + 32 * (m % 2) + 16 * h));
+                    let l = if m < 2 { vandq_u8(l, vdupq_n_u8(15)) } else { vshrq_n_u8::<4>(l) };
+                    // the pair at bits 2m, to bits 4 and 5
+                    let u = vshlq_u8(vld1q_u8(p.add(128 + 32 * n + 16 * h)), vdupq_n_s8(4 - 2 * m as i8));
+                    vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(l, vandq_u8(u, vdupq_n_u8(48)))), vdupq_n_s8(32))
+                };
+                let s = |h: usize| vdup_n_s32(*p.add(192 + 2 * k + h).cast::<i8>() as i32);
+                ([half(0), half(1)], [s(0), s(1)])
+            };
+            let tile = |i: usize| {
+                let ((ri, si), (rj, sj)) = (row(i), row(i + 1));
+                let ((a0, a1), (a2, a3)) = (pair64(ri[0], rj[0]), pair64(ri[1], rj[1]));
+                ([a0, a1, a2, a3], [vcombine_s32(si[0], sj[0]), vcombine_s32(si[1], sj[1])])
+            };
+            let ((a0, s0), (a1, s1)) = (tile(0), tile(2));
+            Group { a: [a0, a1], sc: [[s0[0], s1[0]], [s0[1], s1[1]]] }
         }
+    }
+    #[inline(always)]
+    unsafe fn d(&self, q: usize, b: usize) -> float32x4_t {
+        // SAFETY: the trait's contract: the fp16 d is the block's last two bytes
+        unsafe {
+            let h: [u16; 4] =
+                core::array::from_fn(|r| core::ptr::read_unaligned(self.block(q, b, r).add(208).cast::<u16>()));
+            fcvtl(vld1_u16(h.as_ptr()))
+        }
+    }
+    #[inline(always)]
+    unsafe fn mins(&self, _: usize, _: usize) -> ([int8x16_t; 2], float32x4_t) {
+        unreachable!("no mins")
     }
 }
 
 /// One pair of vectors' block packed for gemm_q45k: what pack_q6 packs (the activations as SMMLA's B, and d per lane),
-/// plus each 32-weight sub-block's activation sum (its two bsums) per lane as [s_v0, s_v1, s_v0, s_v1].
+/// plus the eight 32-weight sub-blocks' activation sums s (two bsums each) as SMMLA's B: h holds s >> 6 and l holds
+/// s & 63, sub-blocks 0-7 of vector v0 and then of v1. |s| <= 4096, so both fit signed bytes, and a block's sum of
+/// min x s is 64 x (mins . h) + (mins . l) exactly.
 #[derive(Clone, Copy)]
 pub struct PackedK {
     q: PackedQ6,
-    s: [int32x4_t; 8],
+    h: int8x16_t,
+    l: int8x16_t,
 }
 
 impl Default for PackedK {
@@ -3662,8 +3850,8 @@ pub fn pack_k_len(nv: usize, nb: usize) -> usize {
 pub fn pack_k(x: &[BlockQ8K], nv: usize, out: &mut [PackedK]) {
     let nb = x.len() / nv;
     assert!(nv > 0 && x.len() == nv * nb && out.len() >= pack_k_len(nv, nb));
-    // SAFETY: NEON is baseline on aarch64; the loads read 16 * g..16 * g + 16 (g < 16) of a block's 256-byte qs, and
-    // the local arrays dv and sv
+    // SAFETY: NEON is baseline on aarch64; the loads read 16 * g..16 * g + 16 (g < 16) of a block's 256-byte qs, its 16
+    // bsums, and the local array dv
     unsafe {
         for p in 0..nv.div_ceil(2) {
             let (v0, v1) = (2 * p, (2 * p + 1).min(nv - 1));
@@ -3677,46 +3865,12 @@ pub fn pack_k(x: &[BlockQ8K], nv: usize, out: &mut [PackedK]) {
                 }
                 let dv = [x0.d, x1.d, x0.d, x1.d];
                 e.q.d = vld1q_f32(dv.as_ptr());
-                for j in 0..8 {
-                    let s = |xb: &BlockQ8K| (xb.bsums[2 * j] as i32) + (xb.bsums[2 * j + 1] as i32);
-                    let sv = [s(x0), s(x1), s(x0), s(x1)];
-                    e.s[j] = vld1q_s32(sv.as_ptr());
-                }
+                let s = |xb: &BlockQ8K| vpaddq_s16(vld1q_s16(xb.bsums.as_ptr()), vld1q_s16(xb.bsums.as_ptr().add(8)));
+                let (s0, s1) = (s(x0), s(x1));
+                let low = |s: int16x8_t| vmovn_s16(vandq_s16(s, vdupq_n_s16(63)));
+                e.h = vcombine_s8(vshrn_n_s16::<6>(s0), vshrn_n_s16::<6>(s1));
+                e.l = vcombine_s8(low(s0), low(s1));
             }
-        }
-    }
-}
-
-/// One Q4_K (FIVE = false) or Q5_K block of a row as 16 registers of weights (0..15, or 0..31), where register g holds
-/// weights 16g..16g+15. This is q45k_vec_dot's unpacking, with sub-block k in registers 2k and 2k + 1.
-#[inline]
-///
-/// # Safety
-/// blk points at one whole Q4_K block (144 bytes), or with FIVE one Q5_K block (176 bytes).
-unsafe fn q45k_unpack<const FIVE: bool>(blk: *const u8, q: &mut [int8x16_t; 16]) {
-    // SAFETY: within this function's contract (its # Safety section above)
-    unsafe {
-        let (m4, one) = (vdupq_n_u8(15), vdupq_n_u8(1));
-        let qs = blk.add(if FIVE { 48 } else { 16 });
-        let (h0, h1) =
-            if FIVE { (vld1q_u8(blk.add(16)), vld1q_u8(blk.add(32))) } else { (vdupq_n_u8(0), vdupq_n_u8(0)) };
-        for j in 0..4 {
-            let lo = vld1q_u8(qs.add(32 * j));
-            let hi = vld1q_u8(qs.add(32 * j + 16));
-            let (mut q0, mut q1) = (vandq_u8(lo, m4), vandq_u8(hi, m4));
-            let (mut q2, mut q3) = (vshrq_n_u8::<4>(lo), vshrq_n_u8::<4>(hi));
-            if FIVE {
-                let r0 = vdupq_n_s8(-(2 * j as i8));
-                let r1 = vdupq_n_s8(-(2 * j as i8 + 1));
-                q0 = vorrq_u8(q0, vshlq_n_u8::<4>(vandq_u8(vshlq_u8(h0, r0), one)));
-                q1 = vorrq_u8(q1, vshlq_n_u8::<4>(vandq_u8(vshlq_u8(h1, r0), one)));
-                q2 = vorrq_u8(q2, vshlq_n_u8::<4>(vandq_u8(vshlq_u8(h0, r1), one)));
-                q3 = vorrq_u8(q3, vshlq_n_u8::<4>(vandq_u8(vshlq_u8(h1, r1), one)));
-            }
-            q[4 * j] = vreinterpretq_s8_u8(q0);
-            q[4 * j + 1] = vreinterpretq_s8_u8(q1);
-            q[4 * j + 2] = vreinterpretq_s8_u8(q2);
-            q[4 * j + 3] = vreinterpretq_s8_u8(q3);
         }
     }
 }
@@ -3741,111 +3895,95 @@ pub unsafe fn gemm_q45k(
     y: *mut f32,
     y_stride: usize,
 ) {
+    let bs = if five { Q5_K_BLOCK } else { Q4_K_BLOCK };
+    assert!(nv > 0 && rows.is_multiple_of(4) && row_bytes >= nb * bs && pk.len() >= pack_k_len(nv, nb));
+    assert!(w.len() >= rows * row_bytes);
     // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
         if five {
-            gemm_q45k_t::<true>(w, row_bytes, rows, pk, nv, nb, y, y_stride)
+            gemm_rows(&Own45::<true> { w: w.as_ptr(), row_bytes }, 1.0, rows, pk, nv, nb, y, y_stride)
         } else {
-            gemm_q45k_t::<false>(w, row_bytes, rows, pk, nv, nb, y, y_stride)
+            gemm_rows(&Own45::<false> { w: w.as_ptr(), row_bytes }, 1.0, rows, pk, nv, nb, y, y_stride)
         }
     }
 }
 
-#[target_feature(enable = "i8mm")]
-#[allow(clippy::too_many_arguments)]
-///
-/// # Safety
-/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
-/// is pack_k of nv vectors of nb blocks. (w's size is asserted here.)
-unsafe fn gemm_q45k_t<const FIVE: bool>(
-    w: &[u8],
+/// gemm_q45k's rows for gemm_rows, row_bytes apart.
+struct Own45<const FIVE: bool> {
+    w: *const u8,
     row_bytes: usize,
-    rows: usize,
-    pk: &[PackedK],
-    nv: usize,
-    nb: usize,
-    y: *mut f32,
-    y_stride: usize,
-) {
-    let bs = if FIVE { Q5_K_BLOCK } else { Q4_K_BLOCK };
-    assert!(nv > 0 && rows.is_multiple_of(4) && row_bytes >= nb * bs && pk.len() >= pack_k_len(nv, nb));
-    assert!(w.len() >= rows * row_bytes);
-    let np = nv.div_ceil(2);
-    // SAFETY: within this function's contract (its # Safety section above)
-    unsafe {
-        // acc / accm[p * 2 + t] is tile t (rows r0 + 2t and r0 + 2t + 1) of pair p, with the lanes [r_i v0, r_i v1, r_j
-        // v0, r_j v1]
-        let mut heap = Vec::new();
-        heap.resize(np * 4, vdupq_n_f32(0.0));
-        let (acc, accm) = heap.split_at_mut(np * 2);
-        for r0 in (0..rows).step_by(4) {
-            acc.fill(vdupq_n_f32(0.0));
-            accm.fill(vdupq_n_f32(0.0));
-            for b in 0..nb {
-                let blk = |i: usize| w.as_ptr().add((r0 + i) * row_bytes + b * bs);
-                let mut q = [[vdupq_n_s8(0); 16]; 4];
-                for (i, qi) in q.iter_mut().enumerate() {
-                    q45k_unpack::<FIVE>(blk(i), qi);
-                }
-                // for each tile: the A halves per group, and the scale and min per sub-block and lane as [x_i, x_i,
-                // x_j, x_j]
-                let mut a = [[[vdupq_n_s8(0); 2]; 16]; 2];
-                let mut sc = [[vdupq_n_s32(0); 8]; 2];
-                let mut mn = [[vdupq_n_s32(0); 8]; 2];
-                for t in 0..2 {
-                    let (si, mi) = crate::q45k_scales(&*(blk(2 * t).add(4) as *const [u8; 12]));
-                    let (sj, mj) = crate::q45k_scales(&*(blk(2 * t + 1).add(4) as *const [u8; 12]));
-                    for g in 0..16 {
-                        let (lo, hi) = pair64(q[2 * t][g], q[2 * t + 1][g]);
-                        a[t][g] = [lo, hi];
+}
+impl<const FIVE: bool> Own45<FIVE> {
+    /// Row r (0..4) of quad q's block b.
+    ///
+    /// # Safety
+    /// The rows reach it.
+    #[inline(always)]
+    unsafe fn block(&self, q: usize, b: usize, r: usize) -> *const u8 {
+        // SAFETY: the caller's word
+        unsafe { self.w.add((4 * q + r) * self.row_bytes + b * if FIVE { Q5_K_BLOCK } else { Q4_K_BLOCK }) }
+    }
+    /// The 4 rows' fp16 at byte o of block b, widened (FCVTL, exact, as f16_to_f32).
+    ///
+    /// # Safety
+    /// As for block, with o + 2 inside it.
+    #[inline(always)]
+    unsafe fn halves(&self, q: usize, b: usize, o: usize) -> float32x4_t {
+        // SAFETY: the caller's word
+        unsafe {
+            let h: [u16; 4] =
+                core::array::from_fn(|r| core::ptr::read_unaligned(self.block(q, b, r).add(o).cast::<u16>()));
+            fcvtl(vld1_u16(h.as_ptr()))
+        }
+    }
+}
+impl<const FIVE: bool> RowSrc for Own45<FIVE> {
+    const HALVES: bool = false;
+    const MIN: bool = true;
+    const KEEP: bool = true;
+    #[inline(always)]
+    unsafe fn group(&self, q: usize, b: usize, k: usize) -> Group {
+        // SAFETY: the trait's contract: with k < 8 the loads are inside the blocks: the scales in bytes 4..16, Q5_K's
+        // fifth bits in 16..48, and the nibbles in the 128 bytes after those
+        unsafe {
+            // sub-block k's weights 0-15 and 16-31 (q45k_vec_dot's unpacking), and its scale (crate::q45k_scales)
+            let row = |r: usize| {
+                let p = self.block(q, b, r);
+                let half = |h: usize| {
+                    let n = vld1q_u8(p.add(if FIVE { 48 } else { 16 } + 32 * (k / 2) + 16 * h));
+                    let v = if k.is_multiple_of(2) { vandq_u8(n, vdupq_n_u8(15)) } else { vshrq_n_u8::<4>(n) };
+                    if !FIVE {
+                        return vreinterpretq_s8_u8(v);
                     }
-                    for k in 0..8 {
-                        let sv = [si[k] as i32, si[k] as i32, sj[k] as i32, sj[k] as i32];
-                        let mv = [mi[k] as i32, mi[k] as i32, mj[k] as i32, mj[k] as i32];
-                        sc[t][k] = vld1q_s32(sv.as_ptr());
-                        mn[t][k] = vld1q_s32(mv.as_ptr());
-                    }
-                }
-                let h = |i: usize, o: usize| u16::from_le_bytes([*blk(i).add(o), *blk(i).add(o + 1)]);
-                let (hd, hm) = ([h(0, 0), h(1, 0), h(2, 0), h(3, 0)], [h(0, 2), h(1, 2), h(2, 2), h(3, 2)]);
-                let (dw, mw) = (fcvtl(vld1_u16(hd.as_ptr())), fcvtl(vld1_u16(hm.as_ptr())));
-                let dt = [vzip1q_f32(dw, dw), vzip2q_f32(dw, dw)];
-                let mt = [vzip1q_f32(mw, mw), vzip2q_f32(mw, mw)];
-                for p in 0..np {
-                    let e = pk.get_unchecked(p * nb + b);
-                    for t in 0..2 {
-                        let (mut isum, mut imin) = (vdupq_n_s32(0), vdupq_n_s32(0));
-                        for k in 0..8 {
-                            let (g0, g1) = (2 * k, 2 * k + 1);
-                            let s = smmla(
-                                smmla(vdupq_n_s32(0), a[t][g0][0], e.q.b[2 * g0]),
-                                a[t][g0][1],
-                                e.q.b[2 * g0 + 1],
-                            );
-                            let s = smmla(smmla(s, a[t][g1][0], e.q.b[2 * g1]), a[t][g1][1], e.q.b[2 * g1 + 1]);
-                            isum = vmlaq_s32(isum, s, sc[t][k]);
-                            imin = vmlaq_s32(imin, e.s[k], mn[t][k]);
-                        }
-                        let i = p * 2 + t;
-                        acc[i] = vfmaq_f32(acc[i], vmulq_f32(dt[t], e.q.d), vcvtq_f32_s32(isum));
-                        accm[i] = vfmaq_f32(accm[i], vmulq_f32(mt[t], e.q.d), vcvtq_f32_s32(imin));
-                    }
-                }
-            }
-            for p in 0..np {
-                let (v0, v1) = (2 * p, 2 * p + 1);
-                for t in 0..2 {
-                    let mut o = [0.0f32; 4];
-                    vst1q_f32(o.as_mut_ptr(), vsubq_f32(acc[p * 2 + t], accm[p * 2 + t]));
-                    let row = r0 + 2 * t;
-                    *y.add(v0 * y_stride + row) = o[0];
-                    *y.add(v0 * y_stride + row + 1) = o[2];
-                    if v1 < nv {
-                        *y.add(v1 * y_stride + row) = o[1];
-                        *y.add(v1 * y_stride + row + 1) = o[3];
-                    }
-                }
-            }
+                    let f = vtstq_u8(vld1q_u8(p.add(16 + 16 * h)), vdupq_n_u8(1 << k));
+                    vreinterpretq_s8_u8(vorrq_u8(v, vandq_u8(f, vdupq_n_u8(16))))
+                };
+                let s = |i: usize| *p.add(4 + i) as i32;
+                let scale = if k < 4 { s(k) & 63 } else { (s(4 + k) & 15) | (s(k - 4) >> 6) << 4 };
+                (half(0), half(1), vdup_n_s32(scale))
+            };
+            let tile = |i: usize| {
+                let ((i0, i1, si), (j0, j1, sj)) = (row(i), row(i + 1));
+                let ((a0, a1), (a2, a3)) = (pair64(i0, j0), pair64(i1, j1));
+                ([a0, a1, a2, a3], vcombine_s32(si, sj))
+            };
+            let ((a0, s0), (a1, s1)) = (tile(0), tile(2));
+            Group { a: [a0, a1], sc: [[s0, s1]; 2] }
+        }
+    }
+    #[inline(always)]
+    unsafe fn d(&self, q: usize, b: usize) -> float32x4_t {
+        // SAFETY: the trait's contract
+        unsafe { self.halves(q, b, 0) }
+    }
+    #[inline(always)]
+    unsafe fn mins(&self, q: usize, b: usize) -> ([int8x16_t; 2], float32x4_t) {
+        // SAFETY: the trait's contract: bytes 4..16 are the scales and mins
+        unsafe {
+            let mins =
+                |r: usize| vld1_u8(crate::q45k_scales(&*self.block(q, b, r).add(4).cast::<[u8; 12]>()).1.as_ptr());
+            let tile = |i: usize| vreinterpretq_s8_u8(vcombine_u8(mins(i), mins(i + 1)));
+            ([tile(0), tile(2)], self.halves(q, b, 2))
         }
     }
 }
@@ -3876,9 +4014,8 @@ unsafe fn fifth(o: &mut [uint8x16_t; 4], h: uint8x16_t, t: usize, b16: uint8x16_
 /// gemm_q45k over rows laid out by q45k_lay4 (rows / 4 groups of nb * q45k_lay_bytes(five) bytes), with nothing left to
 /// unpack but a mask and a shift (and Q5_K's fifth bit), and the scales already bytes. For each block and (row, vector)
 /// it forms the same exact integers isum and imin, takes the same two fused steps, and goes through the blocks in the
-/// same order, so the bits are the same as gemm_q45k. It takes two quads (8 rows) a pass from TORC_KMM8_MIN vectors
-/// (default 8) when the rows allow, and the vectors' pairs a panel at a time (TORC_KMM_PANEL, default 16). rows must be
-/// a multiple of 4; the outputs go to y[v * y_stride + r].
+/// same order, so the bits are the same as gemm_q45k. gemm_rows takes a quad against four pairs of vectors at a time,
+/// with their sums in registers. rows must be a multiple of 4; the outputs go to y[v * y_stride + r].
 ///
 /// # Safety
 /// FEAT_I8MM; w holds rows / 4 laid-out quads; pk is pack_k of nv vectors of nb blocks; y is valid for writes at v *
@@ -3896,29 +4033,12 @@ pub unsafe fn gemm_q45k_lay(
 ) {
     let quad = nb * q45k_lay_bytes(five);
     assert!(nv > 0 && rows.is_multiple_of(4) && pk.len() >= pack_k_len(nv, nb) && w.len() >= rows / 4 * quad);
-    static MIN8: std::sync::LazyLock<usize> =
-        std::sync::LazyLock::new(|| crate::switches::num("TORC_KMM8_MIN").unwrap_or(8));
-    let r8 = if nv >= *MIN8 { rows / 8 * 8 } else { 0 };
     // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
-        let (rest, yr) = (&w[r8 / 4 * quad..], y.add(r8));
-        match five {
-            true => {
-                if r8 > 0 {
-                    gemm_q45k_lay_t::<true, 2>(w, r8, pk, nv, nb, y, y_stride);
-                }
-                if r8 < rows {
-                    gemm_q45k_lay_t::<true, 1>(rest, rows - r8, pk, nv, nb, yr, y_stride);
-                }
-            }
-            false => {
-                if r8 > 0 {
-                    gemm_q45k_lay_t::<false, 2>(w, r8, pk, nv, nb, y, y_stride);
-                }
-                if r8 < rows {
-                    gemm_q45k_lay_t::<false, 1>(rest, rows - r8, pk, nv, nb, yr, y_stride);
-                }
-            }
+        if five {
+            gemm_rows(&K45::<true> { w: w.as_ptr(), quad }, 1.0, rows, pk, nv, nb, y, y_stride)
+        } else {
+            gemm_rows(&K45::<false> { w: w.as_ptr(), quad }, 1.0, rows, pk, nv, nb, y, y_stride)
         }
     }
 }
@@ -4039,142 +4159,415 @@ unsafe fn q45k_lay_pass<const FIVE: bool, const NV: usize>(
     }
 }
 
-/// gemm_q45k_lay's body: Q quads (4Q rows, 2Q tiles) a pass (rows must be a multiple of 4Q).
+/// A tile's sums of min x activation sum for one pair of vectors, from its rows' mins ([row i k0-7, row j k0-7], 0..63)
+/// and the pair's packed sums (PackedK's h and l): exact.
+#[inline]
 #[target_feature(enable = "i8mm")]
 ///
 /// # Safety
-/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
-/// is pack_k of nv vectors of nb blocks. (w's size is asserted here.)
-unsafe fn gemm_q45k_lay_t<const FIVE: bool, const Q: usize>(
-    w: &[u8],
+/// The CPU must have FEAT_I8MM; it works on registers only.
+unsafe fn min_sums(mn: int8x16_t, h: int8x16_t, l: int8x16_t) -> int32x4_t {
+    // SAFETY: within this function's contract (its # Safety section above)
+    unsafe { smmla(vshlq_n_s32::<6>(smmla(vdupq_n_s32(0), mn, h)), mn, l) }
+}
+
+/// A group of 32 weights of a quad's 4 rows: a[t] is tile t's (rows 2t and 2t + 1) SMMLA A operands as signed bytes, 8
+/// weights of each of its rows an operand, and sc[h][t] its scales for half h as lanes [s_i, s_i, s_j, s_j].
+#[derive(Clone, Copy)]
+struct Group {
+    a: [[int8x16_t; 4]; 2],
+    sc: [[int32x4_t; 2]; 2],
+}
+
+/// Rows of 256-weight blocks as gemm_rows takes them, a quad (4 rows) at a time.
+trait RowSrc {
+    /// Whether each half of a group has its own scale; otherwise sc[0] is for all 32 weights and sc[1] is not read.
+    const HALVES: bool;
+    /// Whether the blocks have mins (Q4_K, Q5_K), whose sums go on a chain of their own.
+    const MIN: bool;
+    /// Whether the operands take enough work to make that they are kept for the vectors after the first four pairs.
+    const KEEP: bool;
+    /// Group k of block b of quad q.
+    ///
+    /// # Safety
+    /// The rows reach quad q and block b, and k < 8.
+    unsafe fn group(&self, q: usize, b: usize, k: usize) -> Group;
+    /// The 4 rows' d of block b of quad q.
+    ///
+    /// # Safety
+    /// The rows reach quad q and block b.
+    unsafe fn d(&self, q: usize, b: usize) -> float32x4_t;
+    /// The two tiles' mins as min_sums takes them, and the 4 rows' dmin (MIN only).
+    ///
+    /// # Safety
+    /// The rows reach quad q and block b.
+    unsafe fn mins(&self, q: usize, b: usize) -> ([int8x16_t; 2], float32x4_t);
+}
+
+/// q45k_lay4's layout, quad bytes a quad.
+struct K45<const FIVE: bool> {
+    w: *const u8,
+    quad: usize,
+}
+impl<const FIVE: bool> RowSrc for K45<FIVE> {
+    const HALVES: bool = false;
+    const MIN: bool = true;
+    const KEEP: bool = FIVE;
+    #[inline(always)]
+    unsafe fn group(&self, q: usize, b: usize, k: usize) -> Group {
+        // SAFETY: the trait's contract: with k < 8 the operands' loads end by 80 + 15 * 32 + 32 = 592 and Q5_K's fifth
+        // bits by 592 + 7 * 16 + 16 = 720, and bytes 16..48 are the scales
+        unsafe {
+            let g = self.w.add(q * self.quad + b * q45k_lay_bytes(FIVE));
+            let m15 = vdupq_n_u8(15);
+            let ops = |t: usize| {
+                let wp = g.add(80 + (2 * k + t) * 32);
+                let (r1, r2) = (vld1q_u8(wp), vld1q_u8(wp.add(16)));
+                let mut o = [vandq_u8(r1, m15), vshrq_n_u8::<4>(r1), vandq_u8(r2, m15), vshrq_n_u8::<4>(r2)];
+                if FIVE {
+                    fifth(&mut o, vld1q_u8(g.add(592 + 16 * k)), t, vdupq_n_u8(16));
+                }
+                [
+                    vreinterpretq_s8_u8(o[0]),
+                    vreinterpretq_s8_u8(o[1]),
+                    vreinterpretq_s8_u8(o[2]),
+                    vreinterpretq_s8_u8(o[3]),
+                ]
+            };
+            // bytes [r0 r1 r2 r3] go to the tile lanes [r0 r0 r1 r1] and [r2 r2 r3 r3]
+            let v = vmovl_u8(vreinterpret_u8_u32(vld1_dup_u32(g.add(16 + 4 * k) as *const u32)));
+            let z = vzip1q_u16(v, v);
+            let sc = [vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(z))), vreinterpretq_s32_u32(vmovl_high_u16(z))];
+            Group { a: [ops(0), ops(1)], sc: [sc; 2] }
+        }
+    }
+    #[inline(always)]
+    unsafe fn d(&self, q: usize, b: usize) -> float32x4_t {
+        // SAFETY: the trait's contract: bytes 0..8 are the four d
+        unsafe { fcvtl(vld1_u16(self.w.add(q * self.quad + b * q45k_lay_bytes(FIVE)) as *const u16)) }
+    }
+    #[inline(always)]
+    unsafe fn mins(&self, q: usize, b: usize) -> ([int8x16_t; 2], float32x4_t) {
+        // SAFETY: the trait's contract: bytes 48..80 are the mins, sub-block after sub-block, and 8..16 the four dmin
+        unsafe {
+            let g = self.w.add(q * self.quad + b * q45k_lay_bytes(FIVE));
+            let m = vld4_u8(g.add(48));
+            let tile = |i: uint8x8_t, j: uint8x8_t| vreinterpretq_s8_u8(vcombine_u8(i, j));
+            ([tile(m.0, m.1), tile(m.2, m.3)], fcvtl(vld1_u16(g.add(8) as *const u16)))
+        }
+    }
+}
+
+/// q6_lay4's layout (Q3 = false) and q3k_lay4's, quad bytes a quad.
+struct K6<const Q3: bool> {
+    w: *const u8,
+    quad: usize,
+}
+impl<const Q3: bool> K6<Q3> {
+    const LB: usize = if Q3 { Q3_LAY_BYTES } else { Q6_LAY_BYTES };
+}
+impl<const Q3: bool> RowSrc for K6<Q3> {
+    const HALVES: bool = true;
+    const MIN: bool = false;
+    const KEEP: bool = true;
+    #[inline(always)]
+    unsafe fn group(&self, q: usize, b: usize, k: usize) -> Group {
+        // SAFETY: the trait's contract is q6_lay_ops' and q3_lay_ops', and bytes 8..72 are the int8 scales
+        unsafe {
+            let g = self.w.add(q * self.quad + b * Self::LB);
+            let half = |h: usize, t: usize| {
+                if Q3 { q3_lay_ops(g, 2 * k + h, t) } else { q6_lay_ops(g, 2 * k + h, t) }
+            };
+            let ops = |t: usize| {
+                let ([o0, o1], [o2, o3]) = (half(0, t), half(1, t));
+                [o0, o1, o2, o3]
+            };
+            let scales = |h: usize| {
+                let v = vmovl_s8(vreinterpret_s8_u32(vld1_dup_u32(g.add(8 + 4 * (2 * k + h)) as *const u32)));
+                let z = vzip1q_s16(v, v);
+                [vmovl_s16(vget_low_s16(z)), vmovl_high_s16(z)]
+            };
+            Group { a: [ops(0), ops(1)], sc: [scales(0), scales(1)] }
+        }
+    }
+    #[inline(always)]
+    unsafe fn d(&self, q: usize, b: usize) -> float32x4_t {
+        // SAFETY: the trait's contract: bytes 0..8 are the four d
+        unsafe { fcvtl(vld1_u16(self.w.add(q * self.quad + b * Self::LB) as *const u16)) }
+    }
+    #[inline(always)]
+    unsafe fn mins(&self, _: usize, _: usize) -> ([int8x16_t; 2], float32x4_t) {
+        unreachable!("no mins")
+    }
+}
+
+/// One block of a quad as RowSrc gave it.
+struct Quad {
+    a: [[[int8x16_t; 4]; 2]; 8],
+    sc: [[[int32x4_t; 2]; 2]; 8],
+    mn: [int8x16_t; 2],
+    d: float32x4_t,
+    dm: float32x4_t,
+}
+
+/// S's quads from q0 on, kept in buf (nb blocks a quad) as they are made (MAKE), or read back from there.
+struct Kept<'a, S: RowSrc, const MAKE: bool> {
+    src: &'a S,
+    buf: *mut Quad,
+    q0: usize,
+    nb: usize,
+}
+impl<S: RowSrc, const MAKE: bool> Kept<'_, S, MAKE> {
+    /// # Safety
+    /// buf holds block b of quad q.
+    #[inline(always)]
+    unsafe fn at(&self, q: usize, b: usize) -> *mut Quad {
+        // SAFETY: the caller's word
+        unsafe { self.buf.add((q - self.q0) * self.nb + b) }
+    }
+}
+impl<S: RowSrc, const MAKE: bool> RowSrc for Kept<'_, S, MAKE> {
+    const HALVES: bool = S::HALVES;
+    const MIN: bool = S::MIN;
+    const KEEP: bool = false;
+    #[inline(always)]
+    unsafe fn group(&self, q: usize, b: usize, k: usize) -> Group {
+        // SAFETY: the trait's contract, and buf has room for the quad; only places inside a Quad are read or written
+        unsafe {
+            let at = self.at(q, b);
+            let a = (&raw mut (*at).a).cast::<[[int8x16_t; 4]; 2]>().add(k);
+            let sc = (&raw mut (*at).sc).cast::<[[int32x4_t; 2]; 2]>().add(k);
+            if MAKE {
+                let g = self.src.group(q, b, k);
+                *a = g.a;
+                (*sc)[0] = g.sc[0];
+                if S::HALVES {
+                    (*sc)[1] = g.sc[1];
+                }
+                return g;
+            }
+            Group { a: *a, sc: [(*sc)[0], if S::HALVES { (*sc)[1] } else { (*sc)[0] }] }
+        }
+    }
+    #[inline(always)]
+    unsafe fn d(&self, q: usize, b: usize) -> float32x4_t {
+        // SAFETY: as for group
+        unsafe {
+            let at = self.at(q, b);
+            if MAKE {
+                (*at).d = self.src.d(q, b);
+            }
+            (*at).d
+        }
+    }
+    #[inline(always)]
+    unsafe fn mins(&self, q: usize, b: usize) -> ([int8x16_t; 2], float32x4_t) {
+        // SAFETY: as for group
+        unsafe {
+            let at = self.at(q, b);
+            if MAKE {
+                ((*at).mn, (*at).dm) = self.src.mins(q, b);
+            }
+            ((*at).mn, (*at).dm)
+        }
+    }
+}
+
+/// A pair of vectors' packed block as gemm_rows reads it.
+trait RowPack {
+    fn q(&self) -> &PackedQ6;
+    /// The activation sums as min_sums takes them (rows with mins only).
+    fn sums(&self) -> (int8x16_t, int8x16_t);
+}
+impl RowPack for PackedQ6 {
+    #[inline(always)]
+    fn q(&self) -> &PackedQ6 {
+        self
+    }
+    #[inline(always)]
+    fn sums(&self) -> (int8x16_t, int8x16_t) {
+        unreachable!("no mins")
+    }
+}
+impl RowPack for PackedK {
+    #[inline(always)]
+    fn q(&self) -> &PackedQ6 {
+        &self.q
+    }
+    #[inline(always)]
+    fn sums(&self) -> (int8x16_t, int8x16_t) {
+        (self.h, self.l)
+    }
+}
+
+/// The SMMLA body of the 256-weight blocks: a quad against four pairs of vectors at a time (2 x 4 tiles), whose
+/// integer sums stay in registers through each block and whose float chains go from the row's first block to its last
+/// before anything is stored to y. The first four pairs take up to 16 rows, then the next four, so the weights and the
+/// vectors are both read from L1 after their first pass; with S::KEEP the operands the first pairs' pass makes are kept
+/// for the others. For each block and (row, vector) the integer sum is exact, so its order is free, and the fused steps
+/// (d's chain, and with S::MIN the mins' own, taken off at the end) go through the blocks in order. Each output is then
+/// multiplied by fin (the grid types' final factor, else 1).
+///
+/// # Safety
+/// The CPU has FEAT_I8MM; src has rows / 4 quads of nb blocks; pk holds nv vectors (nv > 0) of nb blocks; y is valid
+/// for writes at v * y_stride + r for every v < nv and r < rows.
+#[target_feature(enable = "i8mm")]
+unsafe fn gemm_rows<S: RowSrc, E: RowPack>(
+    src: &S,
+    fin: f32,
     rows: usize,
-    pk: &[PackedK],
+    pk: &[E],
     nv: usize,
     nb: usize,
     y: *mut f32,
     y_stride: usize,
 ) {
-    let lb = q45k_lay_bytes(FIVE);
-    let quad = nb * lb;
-    assert!(rows.is_multiple_of(4 * Q) && w.len() >= rows / 4 * quad);
+    // the blocks kept at a time (a quarter of L1 at most), on the stack unless a row is longer than that
+    const BLOCKS: usize = 16;
     let np = nv.div_ceil(2);
-    static PANEL: std::sync::LazyLock<usize> =
-        std::sync::LazyLock::new(|| crate::switches::num("TORC_KMM_PANEL").unwrap_or(16));
-    let panel = if *PANEL == 0 { np } else { (*PANEL).min(np) };
+    assert!(rows.is_multiple_of(4) && pk.len() >= np * nb);
+    let keep = S::KEEP && np > 4;
+    let quads = if keep { (16 / nb).clamp(1, 4) } else { 4 };
+    let mut stack = core::mem::MaybeUninit::<[Quad; BLOCKS]>::uninit();
+    let mut heap: Vec<Quad> = Vec::new();
+    let buf = if keep && quads * nb > BLOCKS {
+        heap.reserve_exact(quads * nb);
+        heap.as_mut_ptr()
+    } else {
+        stack.as_mut_ptr().cast::<Quad>()
+    };
+    for q0 in (0..rows / 4).step_by(quads) {
+        let qs = q0..(q0 + quads).min(rows / 4);
+        let mut p = 0;
+        while p < np {
+            // five pairs go as three and two, not four and a lone one
+            let n = if np - p == 5 { 3 } else { (np - p).min(4) };
+            // SAFETY: within this function's contract (its # Safety section above); with keep, buf has room for quads *
+            // nb blocks, and the first pairs' pass writes every one that the later passes read
+            unsafe {
+                let (pp, yp, v) = (pk.as_ptr().add(p * nb), y.add(2 * p * y_stride), nv - 2 * p);
+                if !keep {
+                    quads_pairs(src, qs.clone(), n, fin, pp, v, nb, yp, y_stride);
+                } else if p == 0 {
+                    let make = Kept::<S, true> { src, buf, q0, nb };
+                    quads_pairs(&make, qs.clone(), n, fin, pp, v, nb, yp, y_stride);
+                } else {
+                    let kept = Kept::<S, false> { src, buf, q0, nb };
+                    quads_pairs(&kept, qs.clone(), n, fin, pp, v, nb, yp, y_stride);
+                }
+            }
+            p += n;
+        }
+    }
+}
+
+/// gemm_rows' quads qs against n <= 4 pairs of vectors.
+///
+/// # Safety
+/// As for gemm_rows: pk points at the first pair's nb entries, the next pairs' following them, and y at row 0 of its
+/// first vector.
+#[target_feature(enable = "i8mm")]
+unsafe fn quads_pairs<S: RowSrc, E: RowPack>(
+    src: &S,
+    qs: core::ops::Range<usize>,
+    n: usize,
+    fin: f32,
+    pk: *const E,
+    nv: usize,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    for q in qs {
+        // SAFETY: within this function's contract (its # Safety section above)
+        unsafe {
+            let yq = y.add(4 * q);
+            match n {
+                4 => quad_pairs::<S, E, 4>(src, q, fin, pk, nv, nb, yq, y_stride),
+                3 => quad_pairs::<S, E, 3>(src, q, fin, pk, nv, nb, yq, y_stride),
+                2 => quad_pairs::<S, E, 2>(src, q, fin, pk, nv, nb, yq, y_stride),
+                _ => quad_pairs::<S, E, 1>(src, q, fin, pk, nv, nb, yq, y_stride),
+            }
+        }
+    }
+}
+
+/// gemm_rows' pass: quad q against P pairs of vectors. Vector v's four outputs go to y[v * y_stride..], for v < nv (an
+/// odd count's last pair is one vector twice).
+///
+/// # Safety
+/// As for quads_pairs, with y at the quad's first row.
+#[target_feature(enable = "i8mm")]
+unsafe fn quad_pairs<S: RowSrc, E: RowPack, const P: usize>(
+    src: &S,
+    q: usize,
+    fin: f32,
+    pk: *const E,
+    nv: usize,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
     // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
-        // acc / accm[p * 2Q + t] cover all the pairs, and the block's integer sums isum / imin[(p - p0) * 2Q + t] cover
-        // the panel's pairs. They live on the stack for up to 1024 vectors, and on the heap beyond that
-        let n = (2 * np + 2 * panel) * 2 * Q;
-        let mut stack = core::mem::MaybeUninit::<[int32x4_t; 1024]>::uninit();
-        let mut heap = Vec::new();
-        let all: &mut [int32x4_t] = if n <= 1024 {
-            crate::zeroed_prefix(&mut stack, n)
-        } else {
-            heap.resize(n, vdupq_n_s32(0));
-            &mut heap
-        };
-        let (accs, sums) = all.split_at_mut(2 * np * 2 * Q);
-        let accs = accs.as_mut_ptr() as *mut float32x4_t;
-        let (acc, accm) = (accs, accs.add(np * 2 * Q));
-        let (isum, imin) = sums.split_at_mut(panel * 2 * Q);
-        let (m15, b16) = (vdupq_n_u8(15), vdupq_n_u8(16));
-        for r0 in (0..rows).step_by(4 * Q) {
-            for i in 0..2 * np * 2 * Q {
-                *accs.add(i) = vdupq_n_f32(0.0);
-            }
-            let base = w.as_ptr().add(r0 / 4 * quad);
-            for p0 in (0..np).step_by(panel) {
-                let p1 = (p0 + panel).min(np);
-                for b in 0..nb {
-                    isum.fill(vdupq_n_s32(0));
-                    imin.fill(vdupq_n_s32(0));
-                    for k in 0..8 {
-                        // for each quad: the tile lanes of the sub-block's scales and mins, and the 4 operands of each
-                        // of its two tiles
-                        let mut a = [[vdupq_n_s8(0); 4]; 4];
-                        let mut sc = [vdupq_n_s32(0); 4];
-                        let mut mn = [vdupq_n_s32(0); 4];
-                        for q in 0..Q {
-                            let g = base.add(q * quad + b * lb);
-                            // bytes [r0 r1 r2 r3] go to the tile lanes [r0 r0 r1 r1] and [r2 r2 r3 r3]
-                            let lanes = |o: usize| {
-                                let v = vmovl_u8(vreinterpret_u8_u32(vld1_dup_u32(g.add(o) as *const u32)));
-                                let z = vzip1q_u16(v, v);
-                                (
-                                    vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(z))),
-                                    vreinterpretq_s32_u32(vmovl_high_u16(z)),
-                                )
-                            };
-                            (sc[2 * q], sc[2 * q + 1]) = lanes(16 + 4 * k);
-                            (mn[2 * q], mn[2 * q + 1]) = lanes(48 + 4 * k);
-                            let hq = if FIVE { vld1q_u8(g.add(592 + 16 * k)) } else { vdupq_n_u8(0) };
+        // [p][t]: tile t of pair p, lanes [r_i v0, r_i v1, r_j v0, r_j v1]
+        let mut acc = [[vdupq_n_f32(0.0); 2]; P];
+        let mut accm = [[vdupq_n_f32(0.0); 2]; P];
+        for b in 0..nb {
+            let e: [&E; P] = core::array::from_fn(|p| &*pk.add(p * nb + b));
+            let mut isum = [[vdupq_n_s32(0); 2]; P];
+            for k in 0..8 {
+                let Group { a, sc } = src.group(q, b, k);
+                let mut s = [[vdupq_n_s32(0); 2]; P];
+                for o in 0..4 {
+                    for p in 0..P {
+                        let x = *e[p].q().b.get_unchecked(4 * k + o);
+                        for t in 0..2 {
+                            s[p][t] = smmla(s[p][t], a[t][o], x);
+                        }
+                    }
+                    if o == 3 || S::HALVES && o == 1 {
+                        let h = if S::HALVES { o / 2 } else { 0 };
+                        for p in 0..P {
                             for t in 0..2 {
-                                let wp = g.add(80 + (2 * k + t) * 32);
-                                let (r1, r2) = (vld1q_u8(wp), vld1q_u8(wp.add(16)));
-                                let mut o =
-                                    [vandq_u8(r1, m15), vshrq_n_u8::<4>(r1), vandq_u8(r2, m15), vshrq_n_u8::<4>(r2)];
-                                if FIVE {
-                                    fifth(&mut o, hq, t, b16);
-                                }
-                                a[2 * q + t] = [
-                                    vreinterpretq_s8_u8(o[0]),
-                                    vreinterpretq_s8_u8(o[1]),
-                                    vreinterpretq_s8_u8(o[2]),
-                                    vreinterpretq_s8_u8(o[3]),
-                                ];
+                                isum[p][t] = vmlaq_s32(isum[p][t], s[p][t], sc[h][t]);
+                                s[p][t] = vdupq_n_s32(0);
                             }
-                        }
-                        for p in p0..p1 {
-                            let e = pk.get_unchecked(p * nb + b);
-                            let (is, im) =
-                                (isum.as_mut_ptr().add((p - p0) * 2 * Q), imin.as_mut_ptr().add((p - p0) * 2 * Q));
-                            let bq = &e.q.b[4 * k..4 * k + 4];
-                            for t in 0..2 * Q {
-                                let mut s = smmla(vdupq_n_s32(0), a[t][0], bq[0]);
-                                s = smmla(s, a[t][1], bq[1]);
-                                s = smmla(s, a[t][2], bq[2]);
-                                s = smmla(s, a[t][3], bq[3]);
-                                *is.add(t) = vmlaq_s32(*is.add(t), s, sc[t]);
-                                *im.add(t) = vmlaq_s32(*im.add(t), e.s[k], mn[t]);
-                            }
-                        }
-                    }
-                    // the block's two fused steps for each (pair, tile), going through the blocks in order as gemm_q45k
-                    // does
-                    let mut dt = [vdupq_n_f32(0.0); 4];
-                    let mut mt = [vdupq_n_f32(0.0); 4];
-                    for q in 0..Q {
-                        let g = base.add(q * quad + b * lb);
-                        let (d, m) = (fcvtl(vld1_u16(g as *const u16)), fcvtl(vld1_u16(g.add(8) as *const u16)));
-                        dt[2 * q] = vzip1q_f32(d, d);
-                        dt[2 * q + 1] = vzip2q_f32(d, d);
-                        mt[2 * q] = vzip1q_f32(m, m);
-                        mt[2 * q + 1] = vzip2q_f32(m, m);
-                    }
-                    for p in p0..p1 {
-                        let e = pk.get_unchecked(p * nb + b);
-                        for t in 0..2 * Q {
-                            let (i, j) = (p * 2 * Q + t, (p - p0) * 2 * Q + t);
-                            *acc.add(i) = vfmaq_f32(*acc.add(i), vmulq_f32(dt[t], e.q.d), vcvtq_f32_s32(isum[j]));
-                            *accm.add(i) = vfmaq_f32(*accm.add(i), vmulq_f32(mt[t], e.q.d), vcvtq_f32_s32(imin[j]));
                         }
                     }
                 }
             }
-            for p in 0..np {
-                let (v0, v1) = (2 * p, 2 * p + 1);
-                for t in 0..2 * Q {
-                    let mut o = [0.0f32; 4];
-                    vst1q_f32(o.as_mut_ptr(), vsubq_f32(*acc.add(p * 2 * Q + t), *accm.add(p * 2 * Q + t)));
-                    let row = r0 + 2 * t;
-                    *y.add(v0 * y_stride + row) = o[0];
-                    *y.add(v0 * y_stride + row + 1) = o[2];
-                    if v1 < nv {
-                        *y.add(v1 * y_stride + row) = o[1];
-                        *y.add(v1 * y_stride + row + 1) = o[3];
+            let d = src.d(q, b);
+            let dt = [vzip1q_f32(d, d), vzip2q_f32(d, d)];
+            for p in 0..P {
+                for t in 0..2 {
+                    acc[p][t] = vfmaq_f32(acc[p][t], vmulq_f32(dt[t], e[p].q().d), vcvtq_f32_s32(isum[p][t]));
+                }
+            }
+            if S::MIN {
+                let (mn, m) = src.mins(q, b);
+                let mt = [vzip1q_f32(m, m), vzip2q_f32(m, m)];
+                for p in 0..P {
+                    let (h, l) = e[p].sums();
+                    for t in 0..2 {
+                        let imin = min_sums(mn[t], h, l);
+                        accm[p][t] = vfmaq_f32(accm[p][t], vmulq_f32(mt[t], e[p].q().d), vcvtq_f32_s32(imin));
                     }
                 }
+            }
+        }
+        for p in 0..P {
+            let [mut a, mut b] = acc[p];
+            if S::MIN {
+                (a, b) = (vsubq_f32(a, accm[p][0]), vsubq_f32(b, accm[p][1]));
+            }
+            if fin != 1.0 {
+                (a, b) = (vmulq_n_f32(a, fin), vmulq_n_f32(b, fin));
+            }
+            // each vector's four rows together
+            vst1q_f32(y.add(2 * p * y_stride), vuzp1q_f32(a, b));
+            if 2 * p + 1 < nv {
+                vst1q_f32(y.add((2 * p + 1) * y_stride), vuzp2q_f32(a, b));
             }
         }
     }
@@ -4242,9 +4635,8 @@ pub unsafe fn gemm_q3_lay(w: &[u8], rows: usize, pk: &[PackedQ6], nv: usize, nb:
 /// gemm_q6k over rows laid out by q6_lay4 (rows / 4 groups of nb * Q6_LAY_BYTES bytes). The operands come out of a
 /// mask, a shift and an OR, and the scales are already bytes in row order. For each block and (row, vector) it forms
 /// the same exact integer sum, takes the same fused step, and goes through the blocks in the same order, so the bits
-/// are the same as gemm_q6k. It takes two quads (8 rows) a pass from TORC_KMM8_MIN vectors (default 8) when the rows
-/// allow, and the vectors' pairs a panel at a time (TORC_KMM_PANEL, default 16). rows must be a multiple of 4; the
-/// outputs go to y[v * y_stride + r].
+/// are the same as gemm_q6k. gemm_rows takes a quad against four pairs of vectors at a time, with their sums in
+/// registers. rows must be a multiple of 4; the outputs go to y[v * y_stride + r].
 ///
 /// # Safety
 /// FEAT_I8MM; w holds rows / 4 laid-out quads; pk is pack_q6 of nv vectors of nb blocks; y is valid for writes at v *
@@ -4260,8 +4652,8 @@ pub unsafe fn gemm_q6_lay(w: &[u8], rows: usize, pk: &[PackedQ6], nv: usize, nb:
 #[target_feature(enable = "i8mm")]
 ///
 /// # Safety
-/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
-/// is pack_q6 of nv vectors of nb blocks. (The sizes are asserted here.)
+/// The CPU has FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk is pack_q6 of nv
+/// vectors of nb blocks. (The sizes are asserted here.)
 unsafe fn gemm_lay16<const Q3: bool>(
     w: &[u8],
     rows: usize,
@@ -4273,123 +4665,8 @@ unsafe fn gemm_lay16<const Q3: bool>(
 ) {
     let quad = nb * if Q3 { Q3_LAY_BYTES } else { Q6_LAY_BYTES };
     assert!(nv > 0 && rows.is_multiple_of(4) && pk.len() >= pack_q6_len(nv, nb) && w.len() >= rows / 4 * quad);
-    static MIN8: std::sync::LazyLock<usize> =
-        std::sync::LazyLock::new(|| crate::switches::num("TORC_KMM8_MIN").unwrap_or(8));
-    let r8 = if nv >= *MIN8 { rows / 8 * 8 } else { 0 };
     // SAFETY: within this function's contract (its # Safety section above)
-    unsafe {
-        if r8 > 0 {
-            gemm_q6_lay_t::<2, Q3>(w, r8, pk, nv, nb, y, y_stride);
-        }
-        if r8 < rows {
-            gemm_q6_lay_t::<1, Q3>(&w[r8 / 4 * quad..], rows - r8, pk, nv, nb, y.add(r8), y_stride);
-        }
-    }
-}
-
-/// gemm_lay16's body: Q quads (4Q rows, 2Q tiles) a pass (rows must be a multiple of 4Q).
-#[target_feature(enable = "i8mm")]
-///
-/// # Safety
-/// The CPU has FEAT_DotProd and FEAT_I8MM; y is valid for writes at v * y_stride + r for every v < nv and r < rows; pk
-/// is pack_q6 of nv vectors of nb blocks. (w's size is asserted here.)
-unsafe fn gemm_q6_lay_t<const Q: usize, const Q3: bool>(
-    w: &[u8],
-    rows: usize,
-    pk: &[PackedQ6],
-    nv: usize,
-    nb: usize,
-    y: *mut f32,
-    y_stride: usize,
-) {
-    let lb = if Q3 { Q3_LAY_BYTES } else { Q6_LAY_BYTES };
-    let quad = nb * lb;
-    assert!(rows.is_multiple_of(4 * Q) && w.len() >= rows / 4 * quad);
-    let np = nv.div_ceil(2);
-    static PANEL: std::sync::LazyLock<usize> =
-        std::sync::LazyLock::new(|| crate::switches::num("TORC_KMM_PANEL").unwrap_or(16));
-    let panel = if *PANEL == 0 { np } else { (*PANEL).min(np) };
-    // SAFETY: within this function's contract (its # Safety section above)
-    unsafe {
-        // acc[p * 2Q + t] covers all the pairs, and the block's integer sums isum[(p - p0) * 2Q + t] cover the panel's
-        // pairs. They live on the stack for up to 1024 vectors, and on the heap beyond that
-        let n = (np + panel) * 2 * Q;
-        let mut stack = core::mem::MaybeUninit::<[int32x4_t; 1024]>::uninit();
-        let mut heap = Vec::new();
-        let all: &mut [int32x4_t] = if n <= 1024 {
-            crate::zeroed_prefix(&mut stack, n)
-        } else {
-            heap.resize(n, vdupq_n_s32(0));
-            &mut heap
-        };
-        let (accs, isum) = all.split_at_mut(np * 2 * Q);
-        let acc = accs.as_mut_ptr() as *mut float32x4_t;
-        for r0 in (0..rows).step_by(4 * Q) {
-            for i in 0..np * 2 * Q {
-                *acc.add(i) = vdupq_n_f32(0.0);
-            }
-            let base = w.as_ptr().add(r0 / 4 * quad);
-            for p0 in (0..np).step_by(panel) {
-                let p1 = (p0 + panel).min(np);
-                for b in 0..nb {
-                    isum.fill(vdupq_n_s32(0));
-                    for g in 0..16 {
-                        let mut a = [[vdupq_n_s8(0); 2]; 4];
-                        let mut sc = [vdupq_n_s32(0); 4];
-                        for q in 0..Q {
-                            let g0 = base.add(q * quad + b * lb);
-                            // int8 scales [r0 r1 r2 r3] go to the tile lanes [r0 r0 r1 r1] and [r2 r2 r3 r3]
-                            let v = vmovl_s8(vreinterpret_s8_u32(vld1_dup_u32(g0.add(8 + 4 * g) as *const u32)));
-                            let z = vzip1q_s16(v, v);
-                            sc[2 * q] = vmovl_s16(vget_low_s16(z));
-                            sc[2 * q + 1] = vmovl_high_s16(z);
-                            (a[2 * q], a[2 * q + 1]) = if Q3 {
-                                (q3_lay_ops(g0, g, 0), q3_lay_ops(g0, g, 1))
-                            } else {
-                                (q6_lay_ops(g0, g, 0), q6_lay_ops(g0, g, 1))
-                            };
-                        }
-                        for p in p0..p1 {
-                            let e = pk.get_unchecked(p * nb + b);
-                            let is = isum.as_mut_ptr().add((p - p0) * 2 * Q);
-                            for t in 0..2 * Q {
-                                let s = smmla(smmla(vdupq_n_s32(0), a[t][0], e.b[2 * g]), a[t][1], e.b[2 * g + 1]);
-                                *is.add(t) = vmlaq_s32(*is.add(t), s, sc[t]);
-                            }
-                        }
-                    }
-                    // the block's fused step for each (pair, tile), going through the blocks in order as gemm_q6k does
-                    let mut dt = [vdupq_n_f32(0.0); 4];
-                    for q in 0..Q {
-                        let d = fcvtl(vld1_u16(base.add(q * quad + b * lb) as *const u16));
-                        dt[2 * q] = vzip1q_f32(d, d);
-                        dt[2 * q + 1] = vzip2q_f32(d, d);
-                    }
-                    for p in p0..p1 {
-                        let e = pk.get_unchecked(p * nb + b);
-                        for t in 0..2 * Q {
-                            let (i, j) = (p * 2 * Q + t, (p - p0) * 2 * Q + t);
-                            *acc.add(i) = vfmaq_f32(*acc.add(i), vmulq_f32(dt[t], e.d), vcvtq_f32_s32(isum[j]));
-                        }
-                    }
-                }
-            }
-            for p in 0..np {
-                let (v0, v1) = (2 * p, 2 * p + 1);
-                for t in 0..2 * Q {
-                    let mut o = [0.0f32; 4];
-                    vst1q_f32(o.as_mut_ptr(), *acc.add(p * 2 * Q + t));
-                    let row = r0 + 2 * t;
-                    *y.add(v0 * y_stride + row) = o[0];
-                    *y.add(v0 * y_stride + row + 1) = o[2];
-                    if v1 < nv {
-                        *y.add(v1 * y_stride + row) = o[1];
-                        *y.add(v1 * y_stride + row + 1) = o[3];
-                    }
-                }
-            }
-        }
-    }
+    unsafe { gemm_rows(&K6::<Q3> { w: w.as_ptr(), quad }, 1.0, rows, pk, nv, nb, y, y_stride) }
 }
 
 /// Rows laid out by q6_lay4 against 1-3 vectors by SDOT, 4 rows a pass with one row per lane (q45k_lay_matmul's
@@ -4523,7 +4800,7 @@ pub fn delta_rule_f32(
         let sp: *const f32 = src.map_or(mp as *const f32, |s| s.as_ptr());
         let mut j0 = 0;
         // the group size is a constant in each call of f32_rows, so its accumulators stay in registers (a group size
-        // known only at run time kept them on the stack: about 3x slower). The same operations per row
+        // known only at run time kept them on the stack, which is much slower). The same operations per row
         while j0 < rr {
             f32_rows::<R>(sp, mp, k.as_ptr(), q.as_ptr(), v, o, j0, alpha, beta, q_scale, dim);
             j0 += R;

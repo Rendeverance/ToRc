@@ -3,11 +3,13 @@
 
 use super::*;
 
-/// Maps why a reply ended, as the servers say it ("stop", "length" or "tool_calls"), to Anthropic's terms.
-fn anthropic_stop(reason: &str) -> &'static str {
+/// Maps why a reply ended, as the servers say it ("stop", "length" or "tool_calls"), and the stop sequence it ended at,
+/// if any, to Anthropic's terms.
+fn anthropic_stop(reason: &str, stop: Option<&str>) -> &'static str {
     match reason {
         "length" => "max_tokens",
         "tool_calls" => "tool_use",
+        _ if stop.is_some() => "stop_sequence",
         _ => "end_turn",
     }
 }
@@ -35,25 +37,9 @@ pub fn from_messages(req: &Value) -> Chat {
                         None => text += t,
                     }
                 }
-                // a picture block becomes the content part the vision path already reads; its source is either
-                // base64 inline (the usual) or a plain url, which the server refuses by name further down
+                // a picture block becomes the content part the vision path already reads
                 "image" => {
-                    let src = &b["source"];
-                    let url = match src["type"].as_str() {
-                        // base64 (the usual): the media type names the bytes, the data is the bytes
-                        Some("base64") => match src["data"].as_str() {
-                            Some(d) => {
-                                format!("data:{};base64,{d}", src["media_type"].as_str().unwrap_or("image/png"))
-                            }
-                            None => continue,
-                        },
-                        // a plain url: kept as one, which the vision path then refuses by name
-                        Some("url") => match src["url"].as_str() {
-                            Some(u) => u.to_string(),
-                            None => continue,
-                        },
-                        _ => continue,
-                    };
+                    let url = picture_url(b).unwrap_or_default();
                     let p = parts.get_or_insert_with(|| {
                         let mut v = Vec::new();
                         if !text.is_empty() {
@@ -64,10 +50,14 @@ pub fn from_messages(req: &Value) -> Chat {
                     p.push(json!({"image_url": {"url": url}}));
                 }
                 // a tool's answer becomes its own message, before the user's words that came with it
+                // (with its pictures, if it has any: the engine reads them or refuses the request)
                 "tool_result" => {
-                    let mut out = content_text(&b["content"]);
+                    let mut out = content_parts(&b["content"]);
                     if b["is_error"].as_bool() == Some(true) {
-                        out = format!("Error: {out}");
+                        match &mut out {
+                            Value::Array(parts) => parts.insert(0, json!({"type": "text", "text": "Error: "})),
+                            v => *v = json!(format!("Error: {}", v.as_str().unwrap_or(""))),
+                        }
                     }
                     msgs.push(json!({"role": "tool", "tool_call_id": b["tool_use_id"], "content": out}));
                 }
@@ -122,6 +112,7 @@ pub fn from_messages(req: &Value) -> Chat {
         presence_penalty: 0.0,
         frequency_penalty: 0.0,
         parallel: !req["tool_choice"]["disable_parallel_tool_use"].as_bool().unwrap_or(false),
+        stops: stop_list(&req["stop_sequences"]),
     }
 }
 
@@ -137,6 +128,7 @@ pub fn messages_reply(
     text: &str,
     calls: &Value,
     reason: &str,
+    stop: Option<&str>,
     u: &Usage,
     show_reasoning: bool,
 ) -> Value {
@@ -153,7 +145,7 @@ pub fn messages_reply(
         content.push(json!({"type": "tool_use", "id": new_id("toolu"), "name": name, "input": input}));
     }
     json!({"id": new_id("msg"), "type": "message", "role": "assistant", "model": model, "content": content,
-        "stop_reason": anthropic_stop(reason), "stop_sequence": null, "usage": messages_usage(u)})
+        "stop_reason": anthropic_stop(reason, stop), "stop_sequence": stop, "usage": messages_usage(u)})
 }
 
 /// The Messages API's event stream: [`start`](Self::start), then [`delta`](Self::delta) for each piece of text or
@@ -219,7 +211,7 @@ impl MessagesStream {
     }
 
     /// The tool calls (each one a block), the stop reason and the usage, then message_stop.
-    pub fn finish(&mut self, calls: &Value, reason: &str, u: &Usage) -> String {
+    pub fn finish(&mut self, calls: &Value, reason: &str, stop: Option<&str>, u: &Usage) -> String {
         let mut out = self.close();
         for c in calls.as_array().map(|v| v.as_slice()).unwrap_or(&[]) {
             let (name, args) = call_parts(c);
@@ -240,7 +232,7 @@ impl MessagesStream {
         out += &sse(
             "message_delta",
             &json!({"type": "message_delta",
-            "delta": {"stop_reason": anthropic_stop(reason), "stop_sequence": null}, "usage": messages_usage(u)}),
+            "delta": {"stop_reason": anthropic_stop(reason, stop), "stop_sequence": stop}, "usage": messages_usage(u)}),
         );
         out + &sse("message_stop", &json!({"type": "message_stop"}))
     }

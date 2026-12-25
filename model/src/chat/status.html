@@ -1,4 +1,5 @@
 <!doctype html>
+<html lang="en">
 <!-- What this server is doing: the model it runs, how far the prompt in progress has been read, and the replies that
      went through it. Everything on the page is a number the server measured over a named interval - the seconds a
      prompt has been reading, the seconds a reply has been writing - so the page does arithmetic with nothing but a
@@ -20,9 +21,9 @@
    colour, a stalled prompt is the warn colour. */
 :root {
   --ground: #F4F5F7; --panel: #FFFFFF; --panel2: #F9FAFB; --line: #E2E5E9;
-  --ink: #1B1F24; --ink2: #5A646F; --ink3: #8A939D;
+  --ink: #1B1F24; --ink2: #5A646F; --ink3: #66707A;
   --accent: #2F5D8A; --accent-soft: #E7EEF5;
-  --good: #2E7D4F; --good-soft: #E6F2EB; --warn: #A86A12; --warn-soft: #FBF1E1; --bad: #B83227; --bad-soft: #FBE9E7;
+  --good: #2A7449; --good-soft: #E6F2EB; --warn: #96600F; --warn-soft: #FBF1E1; --bad: #B83227; --bad-soft: #FBE9E7;
   --shadow: 0 1px 2px rgba(16, 24, 32, .06), 0 8px 24px rgba(16, 24, 32, .08);
   --ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
@@ -33,7 +34,7 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --ground: #101317; --panel: #161A1F; --panel2: #1B2026; --line: #262C33;
-    --ink: #E5E8EC; --ink2: #9AA4AF; --ink3: #6C7681;
+    --ink: #E5E8EC; --ink2: #9AA4AF; --ink3: #838D98;
     --accent: #79A9D8; --accent-soft: #1C2A38;
     --good: #5FB585; --good-soft: #17271E; --warn: #D9A04A; --warn-soft: #2A2214; --bad: #E06A5F; --bad-soft: #2E1816;
     --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 10px 30px rgba(0, 0, 0, .35);
@@ -347,7 +348,7 @@ function tuneNote(d) {
   const byRule = kinds.length - tuned - bySwitch;
   let label, bad;
   if (!tuned && !bySwitch) {
-    label = "not measured on this machine — the numbers below run the engine's built-in rules"; bad = true;
+    label = "not measured on this machine - the numbers below run the engine's built-in rules"; bad = true;
   } else if (tuned === keys.length) { label = "measured on this machine"; bad = false; }
   else {
     const parts = [];
@@ -357,9 +358,12 @@ function tuneNote(d) {
     label = parts.join(" · "); bad = !tuned;
   }
   const src = { tuned: "measured", switch: "switch" };
+  // no hot experts by the engine's own rule is how Qwen4 runs, not an NPU left idle: its whole layers are on the NPU
+  const why = (k) => (k === "npu_hot" && u[k] === 0 && c[k] === "default"
+    ? "built-in rule: the NPU runs whole layers instead" : src[c[k]] || "built-in rule");
   const what = keys.filter((k) => k in u)
     .map((k) => `${k} ${k === "guided" || k === "pin" ? (u[k] ? "on" : "off") : num(u[k])}`
-      + ` (${src[c[k]] || "built-in rule"})`).join(" · ");
+      + ` (${why(k)})`).join(" · ");
   // a hover is read in lines, so the answer is built as three of them instead of one long sentence
   return {text: [label, what, d.tune_file].filter(Boolean).join("\n"), bad};
 }

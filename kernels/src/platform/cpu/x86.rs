@@ -13,6 +13,8 @@ const PF_BLOCKS: usize = 16;
 /// never faults.
 #[inline(always)]
 unsafe fn prefetch_block(wb: *const u8) {
+    // SAFETY: a prefetch never faults and changes nothing the program reads; the addresses are formed with
+    // wrapping_add
     unsafe {
         let p = wb.wrapping_add(PF_BLOCKS * 8 * Q4_0_BLOCK) as *const i8;
         _mm_prefetch::<_MM_HINT_T0>(p);
@@ -26,6 +28,8 @@ unsafe fn prefetch_block(wb: *const u8) {
 /// sub-block k + 4 in its high half, uh[k] the high nibbles (weights 16-31) the same way.
 #[inline(always)]
 unsafe fn nibbles_paired(wb: *const u8) -> ([__m256i; 4], [__m256i; 4]) {
+    // SAFETY: the caller's block at wb is 8 x Q4_0_BLOCK bytes, and sub-block k + 4 (at most 7) is read to its own
+    // end
     unsafe {
         let m15 = _mm256_set1_epi8(15);
         let mut ul = [_mm256_setzero_si256(); 4];
@@ -47,6 +51,7 @@ unsafe fn nibbles_paired(wb: *const u8) -> ([__m256i; 4], [__m256i; 4]) {
 /// kernel does.
 #[inline(always)]
 unsafe fn q4_0_sums(ul: &[__m256i; 4], uh: &[__m256i; 4], xb: &Groups32) -> __m256i {
+    // SAFETY: k is at most 3, so the last 16 activations read start at 32 x 7 + 16, inside qs' 256; sums is eight i16
     unsafe {
         let ones = _mm256_set1_epi16(1);
         let a = xb.qs.as_ptr();
@@ -72,6 +77,7 @@ unsafe fn q4_0_sums(ul: &[__m256i; 4], uh: &[__m256i; 4], xb: &Groups32) -> __m2
 /// The block's eight fp16 scales as floats, sub-block k in lane k.
 #[inline(always)]
 unsafe fn q4_0_scales(wb: *const u8) -> __m256 {
+    // SAFETY: the caller's block at wb is 8 x Q4_0_BLOCK bytes, each sub-block starting with its two scale bytes
     unsafe {
         let h = |k: usize| i16::from_le_bytes([*wb.add(k * Q4_0_BLOCK), *wb.add(k * Q4_0_BLOCK + 1)]);
         _mm256_cvtph_ps(_mm_setr_epi16(h(0), h(1), h(2), h(3), h(4), h(5), h(6), h(7)))
@@ -99,6 +105,8 @@ pub unsafe fn q4_0_dot_multi(
     let nb = x.len() / nv;
     assert!(nv > 0 && x.len() == nv * nb && row_bytes >= nb * 8 * Q4_0_BLOCK && w.len() >= rows * row_bytes);
     const G: usize = 8;
+    // SAFETY: w and x hold every block read (checked above), and y is writable at v * y_stride + r (this function's
+    // contract)
     unsafe {
         for r in 0..rows {
             let wr = w.as_ptr().add(r * row_bytes);
@@ -149,6 +157,7 @@ pub unsafe fn q4_0_gemm8(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: this function's contract is gemm8's
     unsafe { gemm8::<false>(w, row_bytes, rows, x, nv, y, y_stride) }
 }
 
@@ -168,6 +177,7 @@ pub unsafe fn q8_0_gemm8(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: this function's contract is gemm8's
     unsafe { gemm8::<true>(w, row_bytes, rows, x, nv, y, y_stride) }
 }
 
@@ -187,6 +197,9 @@ unsafe fn gemm8<const Q8: bool>(
     let nb = x.len() / nv;
     assert!(nv > 0 && x.len() == nv * nb && rows.is_multiple_of(8) && row_bytes >= nb * 8 * blk);
     assert!(w.len() >= rows * row_bytes);
+    // SAFETY: the lengths are checked above: rows is a multiple of 8, so rows r0..r0 + 8 are inside w and each block
+    // is read to its own end; acc holds nv * 8 registers, and y is writable at v * y_stride + r (the caller's
+    // contract)
     unsafe {
         let low4 = _mm_set1_epi8(0x0f);
         let sign = _mm256_set1_epi8(-128);
@@ -285,6 +298,7 @@ unsafe fn gemm8<const Q8: bool>(
 pub unsafe fn q4_0_dot(w: &[u8], x: &[Groups32]) -> f32 {
     let nb = x.len();
     assert!(w.len() >= nb * 8 * Q4_0_BLOCK);
+    // SAFETY: w holds x.len() x 8 blocks (checked above), and each step reads the eight at wb
     unsafe {
         let mut acc = _mm256_setzero_ps();
         for (b, xb) in x.iter().enumerate() {
@@ -335,6 +349,8 @@ pub unsafe fn delta_rule_h(
         dim.is_multiple_of(16) && dim <= 256 && rows.is_multiple_of(4) && o.len() == rows && state.len() >= rows * dim
     );
     assert!(q.len() >= dim && k.len() >= dim);
+    // SAFETY: the lengths are checked above: rows is a multiple of 4 and dim one of 16, at most 256, so the 16
+    // numbers from i are inside k, q, a row of state and a row of decayed
     unsafe {
         let alpha_v = _mm256_set1_ps(alpha);
         let mut decayed = [[0.0f32; 256]; 4];
@@ -405,6 +421,8 @@ pub unsafe fn delta_rule_f32(
     assert!(src.is_none_or(|s| s.len() >= rows * dim));
     const R: usize = 4;
     let rr = rows / R * R;
+    // SAFETY: the lengths are checked above: state, and src when there is one, hold rows * dim, k and q dim (a
+    // multiple of 16), v and o rows; j0 + n never passes rows
     unsafe {
         let alpha_v = _mm256_set1_ps(alpha);
         let (kp, qp) = (k.as_ptr(), q.as_ptr());
@@ -455,6 +473,21 @@ pub unsafe fn delta_rule_f32(
 /// scales[g] * (q - 32) for its 16-weight group g.
 pub const Q6K_BLOCK: usize = 210;
 
+/// s + the four byte products of each lane of u (unsigned) and a (signed), in VNNI form E (1 AVX-VNNI, 2 AVX512-VNNI on
+/// 256-bit registers: x86mm::vnni).
+#[inline(always)]
+unsafe fn dp4<const E: u8>(s: __m256i, u: __m256i, a: __m256i) -> __m256i {
+    // SAFETY: register arithmetic; E is a form the CPU has (q6k_gemm8 and q45k_gemm8 pick it by x86mm::vnni)
+    unsafe { if E == 2 { _mm256_dpbusd_epi32(s, u, a) } else { _mm256_dpbusd_avx_epi32(s, u, a) } }
+}
+
+/// s + the two int16 products of each lane of p and a, in VNNI form E.
+#[inline(always)]
+unsafe fn dp2<const E: u8>(s: __m256i, p: __m256i, a: __m256i) -> __m256i {
+    // SAFETY: as dp4
+    unsafe { if E == 2 { _mm256_dpwssd_epi32(s, p, a) } else { _mm256_dpwssd_avx_epi32(s, p, a) } }
+}
+
 /// An 8 x 8 dword transpose: lane i of out[j] is dword j of rr[i].
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -496,11 +529,58 @@ unsafe fn transpose8(rr: &[__m256i; 8]) -> [__m256i; 8] {
 /// (float)isum, acc), lane-wise, with the blocks in order and no reduction. So every result has the reference's bits.
 ///
 /// # Safety
-/// AVX2, FMA, F16C and AVX-VNNI; w holds rows * row_bytes (row_bytes >= nb * 210) and x holds nv * nb blocks; y is
-/// valid for writes at v * y_stride + r for v < nv and r < rows, with no other access to those elements during the
-/// call.
-#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+/// AVX2, FMA, F16C and VNNI in either form (x86mm::vnni() > 0); w holds rows * row_bytes (row_bytes >= nb * 210) and x
+/// holds nv * nb blocks; y is valid for writes at v * y_stride + r for v < nv and r < rows, with no other access to
+/// those elements during the call.
 pub unsafe fn q6k_gemm8(
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: &[BlockQ8K],
+    nv: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    // SAFETY: this function's contract is q6k_gemm8_t's; each form is called only where the CPU has it
+    unsafe {
+        match crate::x86mm::vnni() {
+            1 => q6k_gemm8_avx(w, row_bytes, rows, x, nv, y, y_stride),
+            2 => q6k_gemm8_512(w, row_bytes, rows, x, nv, y, y_stride),
+            _ => panic!("q6k_gemm8: the CPU has no VNNI"),
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn q6k_gemm8_avx(
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: &[BlockQ8K],
+    nv: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    // SAFETY: q6k_gemm8's call; the features enabled here are the ones VNNI form 1 uses
+    unsafe { q6k_gemm8_t::<1>(w, row_bytes, rows, x, nv, y, y_stride) }
+}
+
+#[target_feature(enable = "avx2,fma,f16c,avx512vnni,avx512vl")]
+unsafe fn q6k_gemm8_512(
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: &[BlockQ8K],
+    nv: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    // SAFETY: q6k_gemm8's call; the features enabled here are the ones VNNI form 2 uses
+    unsafe { q6k_gemm8_t::<2>(w, row_bytes, rows, x, nv, y, y_stride) }
+}
+
+#[inline(always)]
+unsafe fn q6k_gemm8_t<const E: u8>(
     w: &[u8],
     row_bytes: usize,
     rows: usize,
@@ -512,6 +592,8 @@ pub unsafe fn q6k_gemm8(
     let nb = x.len() / nv.max(1);
     assert!(nv > 0 && x.len() == nv * nb && rows.is_multiple_of(8) && row_bytes >= nb * Q6K_BLOCK);
     assert!(w.len() >= rows * row_bytes);
+    // SAFETY: the lengths are checked above: rows r0..r0 + 8 are inside w, and of each block's 210 bytes ql ends at
+    // 128, qh at 192, the scales at 208 and d at 210; y is writable at v * y_stride + r (this function's contract)
     unsafe {
         let low4 = _mm256_set1_epi8(0x0f);
         let low2 = _mm256_set1_epi8(0x03);
@@ -575,11 +657,11 @@ pub unsafe fn q6k_gemm8(
                 }
                 let mut v = 0;
                 while v + 4 <= nv {
-                    q6k_vecs::<4>(&wt, &sc, &sp, dw, x, v, nb, b, acc);
+                    q6k_vecs::<4, E>(&wt, &sc, &sp, dw, x, v, nb, b, acc);
                     v += 4;
                 }
                 while v < nv {
-                    q6k_vecs::<1>(&wt, &sc, &sp, dw, x, v, nb, b, acc);
+                    q6k_vecs::<1, E>(&wt, &sc, &sp, dw, x, v, nb, b, acc);
                     v += 1;
                 }
             }
@@ -595,10 +677,9 @@ pub unsafe fn q6k_gemm8(
 }
 
 /// Block b of vectors v0..v0+V against the 8 transposed rows: the exact block sums, then the float step.
-#[inline]
-#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn q6k_vecs<const V: usize>(
+unsafe fn q6k_vecs<const V: usize, const E: u8>(
     wt: &[__m256i; 64],
     sc: &[__m256i; 16],
     sp: &[__m256i; 8],
@@ -609,6 +690,8 @@ unsafe fn q6k_vecs<const V: usize>(
     b: usize,
     acc: &mut [__m256],
 ) {
+    // SAFETY: q6k_gemm8's call: v0 + V <= nv and b < nb, with x nv * nb blocks and acc nv registers; the 64 dwords
+    // are qs' 256 bytes, and the 8 pairs bsums' sixteen i16
     unsafe {
         let xb: [&BlockQ8K; V] = core::array::from_fn(|k| x.get_unchecked((v0 + k) * nb + b));
         let qa: [*const i32; V] = core::array::from_fn(|k| xb[k].qs.as_ptr() as *const i32);
@@ -618,7 +701,7 @@ unsafe fn q6k_vecs<const V: usize>(
             for k in 0..V {
                 let mut s = _mm256_setzero_si256();
                 for (j, wj) in wg.iter().enumerate() {
-                    s = _mm256_dpbusd_avx_epi32(s, *wj, _mm256_set1_epi32(qa[k].add(4 * g + j).read_unaligned()));
+                    s = dp4::<E>(s, *wj, _mm256_set1_epi32(qa[k].add(4 * g + j).read_unaligned()));
                 }
                 isum[k] = _mm256_add_epi32(isum[k], _mm256_mullo_epi32(s, sc[g]));
             }
@@ -627,7 +710,7 @@ unsafe fn q6k_vecs<const V: usize>(
             let bs = xb[k].bsums.as_ptr() as *const i32;
             let mut off = _mm256_setzero_si256();
             for (p, spp) in sp.iter().enumerate() {
-                off = _mm256_dpwssd_avx_epi32(off, *spp, _mm256_set1_epi32(bs.add(p).read_unaligned()));
+                off = dp2::<E>(off, *spp, _mm256_set1_epi32(bs.add(p).read_unaligned()));
             }
             let is = _mm256_sub_epi32(isum[k], _mm256_slli_epi32::<5>(off));
             let a = acc.get_unchecked_mut(v0 + k);
@@ -651,10 +734,9 @@ pub const Q5K_BLOCK: usize = 176;
 /// result is acc - accm, the same bits as x86mm's q45k_pass.
 ///
 /// # Safety
-/// AVX2, FMA, F16C and AVX-VNNI; w holds rows * row_bytes (row_bytes >= nb x the block size) and x holds nv * nb
-/// blocks; y is valid for writes at v * y_stride + r for v < nv and r < rows, with no other access to those elements
-/// during the call.
-#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+/// AVX2, FMA, F16C and VNNI in either form (x86mm::vnni() > 0); w holds rows * row_bytes (row_bytes >= nb x the block
+/// size) and x holds nv * nb blocks; y is valid for writes at v * y_stride + r for v < nv and r < rows, with no other
+/// access to those elements during the call.
 pub unsafe fn q45k_gemm8(
     five: bool,
     w: &[u8],
@@ -665,17 +747,48 @@ pub unsafe fn q45k_gemm8(
     y: *mut f32,
     y_stride: usize,
 ) {
+    // SAFETY: this function's contract is q45k_gemm8_t's; each form is called only where the CPU has it
     unsafe {
-        if five {
-            q45k_gemm8_t::<true>(w, row_bytes, rows, x, nv, y, y_stride)
-        } else {
-            q45k_gemm8_t::<false>(w, row_bytes, rows, x, nv, y, y_stride)
+        match (crate::x86mm::vnni(), five) {
+            (1, false) => q45k_gemm8_avx::<false>(w, row_bytes, rows, x, nv, y, y_stride),
+            (1, true) => q45k_gemm8_avx::<true>(w, row_bytes, rows, x, nv, y, y_stride),
+            (2, false) => q45k_gemm8_512::<false>(w, row_bytes, rows, x, nv, y, y_stride),
+            (2, true) => q45k_gemm8_512::<true>(w, row_bytes, rows, x, nv, y, y_stride),
+            _ => panic!("q45k_gemm8: the CPU has no VNNI"),
         }
     }
 }
 
 #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
-unsafe fn q45k_gemm8_t<const FIVE: bool>(
+unsafe fn q45k_gemm8_avx<const FIVE: bool>(
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: &[BlockQ8K],
+    nv: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    // SAFETY: q45k_gemm8's call; the features enabled here are the ones VNNI form 1 uses
+    unsafe { q45k_gemm8_t::<FIVE, 1>(w, row_bytes, rows, x, nv, y, y_stride) }
+}
+
+#[target_feature(enable = "avx2,fma,f16c,avx512vnni,avx512vl")]
+unsafe fn q45k_gemm8_512<const FIVE: bool>(
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: &[BlockQ8K],
+    nv: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    // SAFETY: q45k_gemm8's call; the features enabled here are the ones VNNI form 2 uses
+    unsafe { q45k_gemm8_t::<FIVE, 2>(w, row_bytes, rows, x, nv, y, y_stride) }
+}
+
+#[inline(always)]
+unsafe fn q45k_gemm8_t<const FIVE: bool, const E: u8>(
     w: &[u8],
     row_bytes: usize,
     rows: usize,
@@ -688,6 +801,8 @@ unsafe fn q45k_gemm8_t<const FIVE: bool>(
     let nb = x.len() / nv.max(1);
     assert!(nv > 0 && x.len() == nv * nb && rows.is_multiple_of(8) && row_bytes >= nb * bs);
     assert!(w.len() >= rows * row_bytes);
+    // SAFETY: the lengths are checked above: rows r0..r0 + 8 are inside w, and a block's scales end at 16, Q5_K's qh
+    // at 48 and qs at bs; all holds 2 * nv registers, and y is writable at v * y_stride + r (the caller's contract)
     unsafe {
         let (low4, one) = (_mm256_set1_epi8(0x0f), _mm256_set1_epi8(1));
         // acc[v] and then accm[v]: on the stack for up to 64 vectors, else on the heap
@@ -760,11 +875,11 @@ unsafe fn q45k_gemm8_t<const FIVE: bool>(
                 }
                 let mut v = 0;
                 while v + 4 <= nv {
-                    q45k_vecs::<4>(&wt, &sc, &mp, dw, dm, x, v, nv, nb, b, all);
+                    q45k_vecs::<4, E>(&wt, &sc, &mp, dw, dm, x, v, nv, nb, b, all);
                     v += 4;
                 }
                 while v < nv {
-                    q45k_vecs::<1>(&wt, &sc, &mp, dw, dm, x, v, nv, nb, b, all);
+                    q45k_vecs::<1, E>(&wt, &sc, &mp, dw, dm, x, v, nv, nb, b, all);
                     v += 1;
                 }
             }
@@ -781,10 +896,9 @@ unsafe fn q45k_gemm8_t<const FIVE: bool>(
 
 /// Block b of vectors v0..v0+V against the 8 transposed Q4_K / Q5_K rows: the exact block sums, then the two float
 /// steps (all[v] = acc, all[nv + v] = accm).
-#[inline]
-#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn q45k_vecs<const V: usize>(
+unsafe fn q45k_vecs<const V: usize, const E: u8>(
     wt: &[__m256i; 64],
     sc: &[__m256i; 8],
     mp: &[__m256i; 4],
@@ -797,6 +911,8 @@ unsafe fn q45k_vecs<const V: usize>(
     b: usize,
     all: &mut [__m256],
 ) {
+    // SAFETY: q45k_gemm8_t's call: v0 + V <= nv and b < nb, with x nv * nb blocks and all 2 * nv registers; the 64
+    // dwords are qs' 256 bytes, and the 4 pairs s32's eight i16
     unsafe {
         let xb: [&BlockQ8K; V] = core::array::from_fn(|k| x.get_unchecked((v0 + k) * nb + b));
         let qa: [*const i32; V] = core::array::from_fn(|k| xb[k].qs.as_ptr() as *const i32);
@@ -805,11 +921,7 @@ unsafe fn q45k_vecs<const V: usize>(
             for u in 0..V {
                 let mut s = _mm256_setzero_si256();
                 for j in 0..8 {
-                    s = _mm256_dpbusd_avx_epi32(
-                        s,
-                        wt[8 * k + j],
-                        _mm256_set1_epi32(qa[u].add(8 * k + j).read_unaligned()),
-                    );
+                    s = dp4::<E>(s, wt[8 * k + j], _mm256_set1_epi32(qa[u].add(8 * k + j).read_unaligned()));
                 }
                 isum[u] = _mm256_add_epi32(isum[u], _mm256_mullo_epi32(s, sc[k]));
             }
@@ -820,7 +932,7 @@ unsafe fn q45k_vecs<const V: usize>(
             let bs = s32.as_ptr() as *const i32;
             let mut im = _mm256_setzero_si256();
             for (p, mpp) in mp.iter().enumerate() {
-                im = _mm256_dpwssd_avx_epi32(im, *mpp, _mm256_set1_epi32(bs.add(p).read_unaligned()));
+                im = dp2::<E>(im, *mpp, _mm256_set1_epi32(bs.add(p).read_unaligned()));
             }
             let xd = _mm256_set1_ps(xb[u].d);
             let a = all.get_unchecked_mut(v0 + u);

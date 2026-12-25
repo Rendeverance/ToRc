@@ -25,7 +25,7 @@ pub fn prompt(msgs: &[Value], tools: &[Value]) -> String {
             "assistant" => s += &format!("Assistant: {}{}<|end_of_sentence|>", text_of(m), json_calls::written(m)),
             "system" => s += &format!("{}\n", text_of(m)),
             "tool" => {
-                s += &format!("User: {}\n{ANSWER_HINT}\n", tool_answers(rest, &mut i));
+                s += &format!("User: {}\n{ANSWER_HINT}\n", tool_answers(rest, &mut i, text_of));
                 continue;
             }
             _ => {}

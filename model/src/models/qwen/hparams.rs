@@ -32,9 +32,14 @@ pub struct Hparams {
     pub rope_base: f32,
     /// `rope.dimension_sections`: how many of the n_rot/2 rope pairs each position plane drives, in the order
     /// (temporal, height, width, extra). All zero means one position per token, which is how every text model here
-    /// reads. qwen35moe stores {11, 11, 10, 0}: pairs 0..11 take the first plane, 11..22 the second, 22..32 the third,
-    /// and the fourth plane drives nothing. A text token's four planes are equal, so the angles are the plain ones.
+    /// reads. qwen35moe stores {11, 11, 10, 0}: 11 pairs take the first plane, 11 the second, 10 the third, and the
+    /// fourth plane drives nothing (Qwen3 VL's {24, 20, 20, 0} leaves two of 64 pairs over: attn::rope_table); which
+    /// pairs those are is rope_interleaved's. A text token's four planes are equal,
+    /// so the angles are the plain ones.
     pub rope_sections: [u32; 4],
+    /// the sections are interleaved over the pairs (ops::rope_row_interleaved), not laid one after another
+    /// (INTERLEAVED). Read for a prompt with a picture only
+    pub rope_interleaved: bool,
     /// how many of the first layers take a deepstack plane from the vision tower (Qwen3 VL: 3, every other model: 0).
     /// The tower's own file says which of its blocks the planes come from; the two counts have to agree, and
     /// `qwen/serve.rs` refuses a pairing that does not.
@@ -91,6 +96,10 @@ pub struct Hparams {
 
 const QK: u32 = 256;
 
+/// The architectures whose rope sections are interleaved over the pairs, as llama.cpp has them (llama_model_rope_type:
+/// LLAMA_ROPE_TYPE_IMROPE).
+const INTERLEAVED: [&str; 4] = ["qwen35", "qwen35moe", "qwen3vl", "qwen4exp"];
+
 impl Hparams {
     pub fn from_file(f: &File) -> Result<Hparams> {
         let m = Meta::parse(&f.metadata)?;
@@ -111,7 +120,7 @@ impl Hparams {
         // sigmoid MoE like deepseek2's. llama.cpp's bailingmoe3 graph is the reference; where its GGUF carries
         // expert_group_count and expert_group_used_count, its routing keeps only the best groups (moe.rs)
         let ling = arch == "bailingmoe3";
-        // qwen3vl (Qwen3 VL): the text half of the vision model, a dense Qwen3 — attention on every layer, no
+        // qwen3vl (Qwen3 VL): the text half of the vision model, a dense Qwen3 - attention on every layer, no
         // DeltaNet, and no MTP block. Its picture arrives through the vision tower (vision/), which writes rows into
         // the token embeddings the forward pass reads, so nothing here differs from qwen3moe's attention layout.
         let plain = arch == "qwen3moe" || arch == "qwen3vl" || ernie || ds || lfm2 || arch == "dflash";
@@ -283,6 +292,7 @@ impl Hparams {
             eps: needf("attention.layer_norm_rms_epsilon")?,
             rope_base: needf("rope.freq_base")?,
             rope_sections,
+            rope_interleaved: INTERLEAVED.contains(&arch.as_str()),
             n_deepstack: m.arch_u32("n_deepstack_layers").unwrap_or(0) as usize,
             full_attention_interval,
             n_expert: g.n_expert,

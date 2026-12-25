@@ -17,7 +17,7 @@ use crate::moe::{EJob, mats_of, run_ejobs};
 use crate::pipe::Conn;
 use crate::weights::Weights;
 use format::{Result, err};
-use kernels::{Q8, Q8s};
+use kernels::{Q8, Q8s, QK};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Mutex, OnceLock};
@@ -133,6 +133,34 @@ fn read_u32(s: &mut TcpStream) -> std::io::Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
+/// A connection with a reply still to come (after send). Dropped before the reply was read, by an error in between, it
+/// is shut: the next block would otherwise read this one's rows as its own.
+pub struct Owed<'a>(Option<std::sync::MutexGuard<'a, Conn>>);
+
+impl<'a> Owed<'a> {
+    pub fn new(s: std::sync::MutexGuard<'a, Conn>) -> Self {
+        Owed(Some(s))
+    }
+
+    /// Reads the reply (recv). An error shuts the connection too.
+    pub fn recv(mut self, pairs: usize, dm: usize, out: &mut [f32]) -> Result<()> {
+        let mut s = self.0.take().expect("taken here only");
+        let r = recv(&mut s, pairs, dm, out);
+        if r.is_err() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+        r
+    }
+}
+
+impl Drop for Owed<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = &self.0 {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 /// Reads the reply's rows (pairs x dm f32, with the jobs in order).
 pub fn recv(s: &mut Conn, pairs: usize, dm: usize, out: &mut [f32]) -> Result<()> {
     let t = std::time::Instant::now();
@@ -175,10 +203,46 @@ pub fn serve(w: &Weights, port: u16) -> Result<()> {
     Ok(())
 }
 
-/// The most a request may ask for: tokens in a block, quantised blocks a token, and the output width.
+/// The most tokens a request's block may hold.
 const MAX_N: usize = 1 << 14;
-const MAX_NB: usize = 1 << 12;
-const MAX_DM: usize = 1 << 16;
+
+/// What a request's first 28 bytes ask for.
+#[derive(Debug, PartialEq)]
+struct Ask {
+    layer: u32,
+    group: u32,
+    hc: bool,
+    gelu: bool,
+    n: usize,
+    nb: usize,
+    dm: usize,
+}
+
+/// Reads those bytes against the experts this machine holds, before anything is allocated or indexed with a number off
+/// the wire. The blocks a token and the output's width are the pack's own, and the layer is the one the group belongs
+/// to: the expert cache's slots are sized by layer, and the pack read out of one is the group's.
+fn ask(h: &[u8; 28], experts: &[format::Experts]) -> Result<Ask> {
+    let g = |i: usize| u32::from_le_bytes(h[4 * i..4 * i + 4].try_into().unwrap());
+    let a = Ask {
+        layer: g(1),
+        group: g(2),
+        hc: g(3) & 1 != 0,
+        gelu: g(3) & 2 != 0,
+        n: g(4) as usize,
+        nb: g(5) as usize,
+        dm: g(6) as usize,
+    };
+    let ours = |x: &format::Experts| {
+        x.layer == a.layer
+            && a.nb * QK == x.pack.gate.cols as usize
+            && x.pack.up.cols == x.pack.gate.cols
+            && a.dm == x.pack.down.rows as usize
+    };
+    if g(0) != MAGIC || a.n == 0 || a.n > MAX_N || !experts.get(a.group as usize).is_some_and(ours) {
+        return err("two boxes: bad request");
+    }
+    Ok(a)
+}
 
 /// One request; returns false when the connection closed cleanly.
 fn serve_one(w: &Weights, s: &mut Conn) -> Result<bool> {
@@ -189,17 +253,7 @@ fn serve_one(w: &Weights, s: &mut Conn) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
         Err(e) => return Err(io(e)),
     }
-    let g = |i: usize| u32::from_le_bytes(h[4 * i..4 * i + 4].try_into().unwrap());
-    if g(0) != MAGIC {
-        return err("two boxes: bad request");
-    }
-    let (layer, group, hc, gelu, n, nb, dm) =
-        (g(1), g(2), g(3) & 1 != 0, g(3) & 2 != 0, g(4) as usize, g(5) as usize, g(6) as usize);
-    // sizes off the wire are bounded before anything is allocated or indexed with them
-    if n == 0 || n > MAX_N || nb == 0 || nb > MAX_NB || dm == 0 || dm > MAX_DM || group as usize >= w.file.experts.len()
-    {
-        return err("two boxes: bad request");
-    }
+    let Ask { layer, group, hc, gelu, n, nb, dm } = ask(&h, &w.file.experts)?;
     let n_expert = w.layer_experts(group).n_expert;
     let mut xq = Q8::new(n * nb);
     let mut xm = xq.view_mut();
@@ -267,4 +321,48 @@ fn serve_one(w: &Weights, s: &mut Conn) -> Result<bool> {
         eprintln!("two boxes worker: {} requests, compute {:.2} s, reply {:.2} s, {} pairs", g.0, g.1, g.2, g.3);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use format::{Experts, Pack, Piece};
+
+    /// A layer's experts, `d` wide in and out and `w` in the middle.
+    fn experts(layer: u32, d: u32, w: u32) -> Experts {
+        let piece = |rows, cols| Piece { rows, cols, ..Default::default() };
+        let pack = Pack { gate: piece(w, d), up: piece(w, d), down: piece(d, w), ..Default::default() };
+        Experts { layer, n_expert: 8, n_used: 2, d_in: d, width: w, pack, ..Default::default() }
+    }
+
+    /// A request names a layer and that layer's own group, with the sizes of the group's pack. Anything else is refused
+    /// before a buffer is made or the cache is asked: a layer that is not the group's (its slots may be smaller than
+    /// the group's packs), more blocks a token than the experts read, another output width.
+    #[test]
+    fn a_request_has_to_fit_the_experts_it_names() {
+        let ours = [experts(3, 2048, 512), experts(4, 2048, 1024)];
+        let head = |v: [u32; 6]| {
+            let mut b = Vec::new();
+            u32s(&mut b, &[MAGIC]);
+            u32s(&mut b, &v);
+            <[u8; 28]>::try_from(b).unwrap()
+        };
+        let good = ask(&head([4, 1, 3, 512, 8, 2048]), &ours).unwrap();
+        assert_eq!(good, Ask { layer: 4, group: 1, hc: true, gelu: true, n: 512, nb: 8, dm: 2048 });
+        for (v, why) in [
+            ([3, 1, 0, 512, 8, 2048], "a layer that is not the group's"),
+            ([4, 2, 0, 512, 8, 2048], "a group past the last"),
+            ([4, 1, 0, 0, 8, 2048], "no tokens"),
+            ([4, 1, 0, 1 << 15, 8, 2048], "too many tokens"),
+            ([4, 1, 0, 512, 4096, 2048], "more blocks a token than the gate reads"),
+            ([4, 1, 0, 512, 0, 2048], "no blocks"),
+            ([4, 1, 0, 512, 8, 2047], "another output width"),
+            ([4, 1, 0, 512, u32::MAX, u32::MAX], "sizes of nothing here"),
+        ] {
+            assert!(ask(&head(v), &ours).is_err(), "{why}");
+        }
+        let mut other = head([4, 1, 0, 512, 8, 2048]);
+        other[0] ^= 1;
+        assert!(ask(&other, &ours).is_err(), "another protocol");
+    }
 }

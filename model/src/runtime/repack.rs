@@ -184,11 +184,11 @@ pub fn find(w: &[u8], rows: usize) -> Option<&'static [u8]> {
     Some(&e.packed[q0 * e.pq..(q0 + rows / 4) * e.pq])
 }
 
-/// Whether the experts' K-quant matrices (klay_kind: Q3_K, Q4_K, Q5_K, Q6_K) are also held laid out for SMMLA (lay4),
-/// with their products going through gemm_q45k_lay / gemm_q6_lay / gemm_q3_lay, and 1-3 vectors through
-/// q45k_lay_matmul / q6_lay_matmul / q3k_lay_matmul, all with the same bits. On by default; TORC_KLAY=0 turns it off.
-/// ARM with FEAT_I8MM, and no expert cache. It is a copy of the mapped originals (1.036x the Q3_K bytes, 1.028x the
-/// Q4_K, 1.023x the Q5_K, 1x the Q6_K), made per layer (at load in
+/// Whether the experts' K-quant matrices (klay_type_on: Q3_K, Q4_K, Q5_K, Q6_K, and IQ4_NL if asked for) are also held
+/// laid out for SMMLA (lay4), with their products going through gemm_q45k_lay / gemm_q6_lay / gemm_q3_lay / gemm_x4,
+/// and 1-3 vectors through q45k_lay_matmul / q6_lay_matmul / q3k_lay_matmul / x4_matmul, all with the same bits. On by
+/// default; TORC_KLAY=0 turns it off. ARM with FEAT_I8MM, and no expert cache. It is a copy of the mapped originals
+/// (1.036x the Q3_K bytes, 1.028x the Q4_K, 1.023x the Q5_K, 1x the Q6_K and the IQ4_NL), made per layer (at load in
 /// torc-server, at first use elsewhere: weights::klay_group), after which the originals' pages leave the working set.
 pub fn klay_on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
@@ -207,12 +207,14 @@ pub fn klay_on() -> bool {
 /// rows). There is one entry per type here, with its lay function in lay4 and its kernels in moe.rs's klay_* dispatch.
 #[cfg(target_arch = "aarch64")]
 pub fn klay_kind(ty: u32) -> Option<(usize, usize)> {
-    use kernels::neon::{Q3_LAY_BYTES, Q4_K_BLOCK, Q5_K_BLOCK, Q6_K_BLOCK, Q6_LAY_BYTES, q45k_lay_bytes};
+    use kernels::neon::{Q3_LAY_BYTES, Q4_K_BLOCK, Q4X4_GROUP, Q5_K_BLOCK, Q6_K_BLOCK, Q6_LAY_BYTES, q45k_lay_bytes};
     match ty {
         11 => Some((kernels::Q3_K_BLOCK, Q3_LAY_BYTES)),
         12 => Some((Q4_K_BLOCK, q45k_lay_bytes(false))),
         13 => Some((Q5_K_BLOCK, q45k_lay_bytes(true))),
         14 => Some((Q6_K_BLOCK, Q6_LAY_BYTES)),
+        // IQ4_NL: Q4_0's blocks, 8 of them to 256 columns, so Q4_0's layout
+        20 => Some((8 * kernels::Q4_0_BLOCK, 8 * Q4X4_GROUP)),
         // IQ3_S and IQ3_XXS as nibbles (lay.rs iq3s_lay4, iq3xxs_lay4): the 4 rows one after another, each of its own
         // laid-out blocks
         21 => Some((kernels::IQ3_S_BLOCK, 4 * kernels::neon::IQ3S_LAY_BLOCK)),
@@ -221,12 +223,19 @@ pub fn klay_kind(ty: u32) -> Option<(usize, usize)> {
     }
 }
 
-/// Whether matrices of type ty are laid out: it must be a klay_kind; for Q6_K, TORC_KLAY_Q6 must not be 0; IQ3_S as
-/// iq3_nibbles says, IQ3_XXS as iq3xxs_nibbles says.
+/// Whether matrices of type ty are laid out: it must be a klay_kind; for Q6_K, TORC_KLAY_Q6 must not be 0;
+/// IQ4_NL only with TORC_KLAY_IQ4=1; IQ3_S as iq3_nibbles says, IQ3_XXS as iq3xxs_nibbles says.
 #[cfg(target_arch = "aarch64")]
 pub fn klay_type_on(ty: u32) -> bool {
     static Q6: LazyLock<bool> = LazyLock::new(|| crate::switches::get("TORC_KLAY_Q6").as_deref() != Some("0"));
-    klay_kind(ty).is_some() && (ty != 14 || *Q6) && (ty != 21 || iq3_nibbles()) && (ty != 18 || iq3xxs_nibbles())
+    static IQ4: LazyLock<bool> = LazyLock::new(|| crate::switches::on("TORC_KLAY_IQ4"));
+    match ty {
+        14 => *Q6,
+        20 => *IQ4,
+        21 => iq3_nibbles(),
+        18 => iq3xxs_nibbles(),
+        _ => klay_kind(ty).is_some(),
+    }
 }
 
 /// TORC_KLAY_IQ3: Some(true) for 1, Some(false) for 0, None unset.
@@ -240,9 +249,8 @@ fn iq3_set() -> Option<bool> {
     *SET
 }
 
-/// Whether IQ3_XXS matrices are laid out as nibbles: only when TORC_KLAY_IQ3=1. Unset it stays off: on UD-IQ2_M the
-/// copy gave the same speed once warm, 159 / 37 tok/s at 1k either way, and cost about 4 s on the first prompt after a
-/// load while it was being made.
+/// Whether IQ3_XXS matrices are laid out as nibbles: only when TORC_KLAY_IQ3=1. Unset it stays off, as the copy gains
+/// nothing once warm and takes time to make on the first prompt after a load.
 #[cfg(target_arch = "aarch64")]
 pub fn iq3xxs_nibbles() -> bool {
     iq3_set() == Some(true)
@@ -272,6 +280,7 @@ fn lay4(ty: u32, src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
     match ty {
         12 | 13 => kernels::neon::q45k_lay4(ty == 13, src, row_bytes, nb, out),
         14 => kernels::neon::q6_lay4(src, row_bytes, nb, out),
+        20 => kernels::neon::q4_0_repack4(src, row_bytes, nb, out),
         11 => kernels::neon::q3k_lay4(src, row_bytes, nb, out),
         21 => kernels::neon::iq3s_lay4(src, row_bytes, nb, out),
         18 => kernels::neon::iq3xxs_lay4(src, row_bytes, nb, out),

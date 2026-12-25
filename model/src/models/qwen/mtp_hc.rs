@@ -20,14 +20,13 @@ use crate::hc::{HcBufs, LayerHc, Mixer, combine, hc_mix, norm_gg, prep};
 use crate::hparams::Hparams;
 use crate::moe::{Mat, MoeLayer, apply_group_multi, moe_tokens};
 use crate::mtp::{DRAFT_V, MAX_NOTED};
+use crate::picture::Pictures;
 use crate::weights::Weights;
 use format::{BlockKind, Result, err};
 use kernels::{Q8, QK, ops as kops};
 
 /// Whether a model whose file carries its own block uses it without TORC_MTP_FILE (set_own_default): torc-server does,
-/// on one machine and as the main of two (measured: the same replies on a CPU pair, writing 25 -> 33 to 38
-/// tokens/s). Code drafts 2.4 tokens a pass with it and writes a third faster (Qwen4 GSQ, Snapdragon X), with the
-/// same text.
+/// on one machine and as the main of two. The reply is the same text, written faster.
 static OWN_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// torc-server's, before it loads the model.
@@ -175,7 +174,9 @@ impl MtpHc {
 
     /// Rows j = 0..n at positions pos0 + j: token tokens[j] with the main model's streams hid[j] (n x hc d_model, taken
     /// before its final mixer). Returns the block's streams (n x hc d_model), and `logits` (empty, or the full
-    /// vocabulary) gets the last row's draft logits.
+    /// vocabulary) gets the last row's draft logits. `pic` is the prompt's pictures: tokens[j] is the prompt's row
+    /// pos0 + j + 1, so where that is a picture's, the row joins the picture's embedding, and its rope planes go with
+    /// it (Planes::ahead).
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &mut self,
@@ -185,18 +186,18 @@ impl MtpHc {
         tokens: &[u32],
         hid: &[f32],
         pos0: u32,
+        pic: Pictures,
         logits: &mut [f32],
     ) -> Result<Vec<f32>> {
-        self.run(w, h, eng, tokens, hid, pos0, logits, false)
+        self.run(w, h, eng, tokens, hid, pos0, pic, logits, false)
     }
 
     /// For a long prompt's fill of n rows from pos0: how many of its first rows to leave unwritten, having told the
     /// cache to forget them (KvCache::ix_forget). Drafts are checked by the whole model, so what the block has read
-    /// changes how many are kept and never the reply. The default is 0, the whole prompt: with a tail of twice the
-    /// indexer's budget the block kept fewer drafts after a 16k prompt (GSQ Qwen4, one box, the same reply: 63 to 66
-    /// passes for 128 tokens against 40 to 45, 27 tok/s against 31), for 1% of the read on the CPU. TORC_MTP_TAIL=n
-    /// fills the last n tokens only (never less than the budget and a pool), from a pool's first position so every
-    /// pool in the tail is whole; 0 also for a prompt not much longer than n.
+    /// changes how many are kept and never the reply. The default is 0, the whole prompt: a block that has read only
+    /// the tail keeps fewer drafts after a long prompt, for very little of the read. TORC_MTP_TAIL=n fills the last n
+    /// tokens only (never less than the budget and a pool), from a pool's first position so every pool in the tail is
+    /// whole; 0 also for a prompt not much longer than n.
     pub fn tail_skip(&mut self, pos0: u32, n: usize) -> usize {
         let Some((kp, top)) = self.attn.ix_geometry() else { return 0 };
         let floor = (top + 1) * kp;
@@ -220,6 +221,7 @@ impl MtpHc {
     /// the rows' streams, the first mixer, the indexer's keys and the K and V rows (attn_fill_kv), with the bits the
     /// whole layer writes there, and no queries, attention, second mixer or experts. TORC_MTP_FILL_FULL=1 runs the
     /// whole layer; TORC_MTP_FILLHASH=1 runs both and compares the cache (the full one last).
+    #[allow(clippy::too_many_arguments)]
     pub fn fill(
         &mut self,
         w: &Weights,
@@ -228,12 +230,13 @@ impl MtpHc {
         tokens: &[u32],
         hid: &[f32],
         pos0: u32,
+        pic: Pictures,
     ) -> Result<()> {
         static FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_MTP_FILL_FULL"));
         if crate::switches::on("TORC_MTP_FILLHASH") {
-            self.run(w, h, eng, tokens, hid, pos0, &mut [], true)?;
+            self.run(w, h, eng, tokens, hid, pos0, pic, &mut [], true)?;
             let a = self.cache_hash();
-            self.run(w, h, eng, tokens, hid, pos0, &mut [], false)?;
+            self.run(w, h, eng, tokens, hid, pos0, pic, &mut [], false)?;
             let b = self.cache_hash();
             eprintln!(
                 "mtp fill: {} rows from {pos0}, cache hash keys-and-values {a:016x}, full {b:016x}: {}",
@@ -242,7 +245,7 @@ impl MtpHc {
             );
             return Ok(());
         }
-        self.run(w, h, eng, tokens, hid, pos0, &mut [], !*FULL).map(|_| ())
+        self.run(w, h, eng, tokens, hid, pos0, pic, &mut [], !*FULL).map(|_| ())
     }
 
     /// FNV-1a over the attention cache's keys, values, scales and indexer keys (TORC_MTP_FILLHASH).
@@ -283,6 +286,7 @@ impl MtpHc {
         tokens: &[u32],
         hid: &[f32],
         pos0: u32,
+        pic: Pictures,
         logits: &mut [f32],
         kv_only: bool,
     ) -> Result<Vec<f32>> {
@@ -306,6 +310,11 @@ impl MtpHc {
             }
             kops::dequantize(emb.t.ty, &emb.data[t as usize * rb..(t as usize + 1) * rb], &mut e[j * dm..(j + 1) * dm]);
         }
+        for (j, row) in pic.rows(pos0 + 1, n, dm) {
+            e[j * dm..(j + 1) * dm].copy_from_slice(row);
+        }
+        let planes = pic.planes.map(|p| p.ahead());
+        let pos4 = planes.map(|p| p.block(pos0, n));
         // the inputs to the block's streams, with row r = (token j, stream s): [enorm(e_j); hnorm_s(hid_j,s)] in Q8
         let mut catq = Q8::new(n * hc * nbc);
         {
@@ -337,11 +346,13 @@ impl MtpHc {
             if part == 1 {
                 moe_tokens(ow, &self.moe, &xn, xq.view(), &mut x, n)?;
             } else {
-                qsa_prepare_mtp(ow, h, &self.attn, &mut self.kv, &xn, n, pos0);
+                qsa_prepare_mtp(ow, h, &self.attn, &mut self.kv, &xn, n, pos0, planes);
+                let pos4 = pos4.as_deref();
                 if kv_only {
-                    return attn_fill_kv(ow, h, &self.attn, &mut self.kv, pos0, &xn, xq.view(), n).map(|_| Vec::new());
+                    return attn_fill_kv(ow, h, &self.attn, &mut self.kv, pos0, pos4, &xn, xq.view(), n)
+                        .map(|_| Vec::new());
                 }
-                attn_block(ow, h, &self.attn, eng, &mut self.kv, pos0, None, &xn, xq.view(), &mut x, n)?;
+                attn_block(ow, h, &self.attn, eng, &mut self.kv, pos0, pos4, &xn, xq.view(), &mut x, n)?;
             }
             combine(h, &mut res, &x, &self.bufs.inj, n);
         }

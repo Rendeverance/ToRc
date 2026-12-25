@@ -14,6 +14,7 @@ const FIRST = [
   'TORC_WARM',
   'TORC_NPU',
   'TORC_NPU_HOT',
+  'TORC_NPU_PIPE',
   'TORC_GPU_ATTN',
   'TORC_GPU',
   'TORC_GPU_SHARE',
@@ -51,6 +52,7 @@ function openAdvanced(openName) {
   const body = sheet('Advanced settings', lead, true);
   const search = el('input');
   search.placeholder = 'Search switches';
+  search.setAttribute('aria-label', 'Search switches');
   const list = el('div');
   const draw = () => list.replaceChildren(...switchGroups(search.value.trim().toLowerCase(), openName));
   const reset = confirmButton('btn', 'Reset all', 'Reset every switch?', async () => {
@@ -72,8 +74,16 @@ function switchGroups(wanted, openName) {
     return at < 0 ? FIRST.length : at;
   };
   const groups = [];
+  const all = S.switches;
+  // one set in an earlier version and not offered any more: shown while it is set, so it can be taken out
+  const stray = Object.keys(S.settings.env).filter((n) => !all.some((w) => w.name === n));
+  if (stray.length && !wanted) {
+    const text = 'Set in an earlier version and no longer offered. Empty the box to remove it';
+    const rows = stray.map((name) => switchRow({ name, kind: 'setting', text, row: [name] }));
+    groups.push(group('No longer offered', rows));
+  }
   for (const [kind, title] of SECTIONS) {
-    const found = S.switches.filter(
+    const found = all.filter(
       (w) => w.kind === kind && (!wanted || `${w.name} ${w.text}`.toLowerCase().includes(wanted)),
     );
     if (!found.length) continue;

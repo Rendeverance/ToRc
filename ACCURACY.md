@@ -69,8 +69,8 @@ The Snapdragon NPU (Hexagon, through GenieX's ggml backend) gets each matrix in 
   dequantiser's); IQ4_NL and Q5_0 as Q8_0 (the same scale, each code as an int8).
 - **Requantised Q8_0 copies, slightly lossy:** every other type the runtime does not take.
 - **Wider types on a newer runtime:** at load ToRc asks the backend which of Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K,
-  Q5_K, IQ2_XXS, IQ4_NL, BF16 and MXFP4 it takes as they are (`takes` in
+  Q5_K, IQ2_XXS, IQ4_NL, IQ4_XS, BF16 and MXFP4 it takes as they are (`takes` in
   [kernels/src/platform/npu/split.rs](kernels/src/platform/npu/split.rs)) and sends those as they are; the log says
-  `npu: the runtime takes N of 11 wider weight types as they are`. GenieX 0.13 takes all 11; an older runtime takes
-  only the first three.
+  `npu: the runtime takes N of 12 wider weight types as they are`. GenieX 0.13 takes all but IQ4_XS; an older runtime
+  takes only the first three.
 - Anything the NPU cannot take stays on the CPU, and the model still runs.

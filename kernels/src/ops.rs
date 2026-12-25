@@ -16,6 +16,14 @@ pub fn q8k_quantize_gg(x: &[f32], y: Q8m) {
     crate::q8k::quantize_gg(x, y);
 }
 
+/// q8k_quantize_gg (gg) or q8k_quantize into one array alone, for a matrix whose kernels read no other: the groups of
+/// 32 (groups) or the blocks of 256. The other array keeps what it had.
+pub fn q8k_quantize_one(gg: bool, groups: bool, x: &[f32], y: Q8m) {
+    assert_eq!(x.len(), y.len() * crate::QK);
+    let fill = if groups { crate::q8k::Fill::Groups } else { crate::q8k::Fill::Blocks };
+    if gg { crate::q8k::quantize_gg_into(x, y, fill) } else { crate::q8k::quantize_into(x, y, fill) }
+}
+
 /// a . b.
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     crate::fvec::dot_f32(a, b)

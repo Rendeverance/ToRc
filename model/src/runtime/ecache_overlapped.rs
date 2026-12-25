@@ -6,7 +6,7 @@
 //! a predicate selects are in. Compared with reader threads, this keeps the compute threads, one pinned to each core,
 //! from sharing their cores with the I/O.
 
-use super::Job;
+use super::{Failed, Job};
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::windows::io::AsRawHandle;
@@ -51,7 +51,8 @@ struct Inner {
     flight: Vec<Read>,
     /// the events of finished reads, to reuse for the next ones
     free: Vec<*mut c_void>,
-    failed: bool,
+    /// the reads that failed since they were last asked for (take_failed)
+    failed: Vec<Failed>,
 }
 
 pub struct Overlap {
@@ -81,7 +82,7 @@ impl Overlap {
             .read(true)
             .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED)
             .open(path)?;
-        Ok(Overlap { file, inner: Mutex::new(Inner { flight: Vec::new(), free: Vec::new(), failed: false }) })
+        Ok(Overlap { file, inner: Mutex::new(Inner { flight: Vec::new(), free: Vec::new(), failed: Vec::new() }) })
     }
 
     fn handle(&self) -> *mut c_void {
@@ -144,7 +145,8 @@ impl Overlap {
     /// Collects a read: its slot's piece is counted as landed, and its event is free again.
     fn land(inner: &mut Inner, r: Read, ok: bool, loading: &[Vec<AtomicU16>]) {
         if !ok {
-            inner.failed = true;
+            // before the count below: whoever finds the slot landed finds the failure too
+            inner.failed.push((r.job.arena, r.job.slot, r.job.key));
         }
         loading[r.job.arena][r.job.slot].fetch_sub(1, Ordering::AcqRel);
         inner.free.push(r.o.event);
@@ -188,9 +190,8 @@ impl Overlap {
         }
     }
 
-    /// Waits for the reads `pick` chooses (and collects any others that are done); returns true if no read has
-    /// ever failed (a failure is kept).
-    pub fn wait(&self, loading: &[Vec<AtomicU16>], pick: impl Fn(&Job) -> bool) -> bool {
+    /// Waits for the reads `pick` chooses, and collects any others that are done.
+    pub fn wait(&self, loading: &[Vec<AtomicU16>], pick: impl Fn(&Job) -> bool) {
         let mut g = self.inner.lock().unwrap();
         let mut i = 0;
         while i < g.flight.len() {
@@ -204,8 +205,11 @@ impl Overlap {
                 }
             }
         }
-        // a failure is kept: the slot the read was for is still indexed, and must never be computed on
-        !g.failed
+    }
+
+    /// The reads that have failed since the last call.
+    pub fn take_failed(&self) -> Vec<Failed> {
+        std::mem::take(&mut self.inner.lock().unwrap().failed)
     }
 }
 

@@ -32,7 +32,7 @@
 //! architecture.
 
 use model::api;
-use model::chat::serve::{Reply, Serve, tool_calls};
+use model::chat::serve::{Reply, Serve, Stops, tool_calls};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -122,7 +122,8 @@ fn head_line(r: &mut BufReader<Deadline>, left: &mut usize) -> Option<String> {
     Some(h)
 }
 
-/// Whether a Host header's value names this machine: localhost, a loopback address, or ::1, with or without a port.
+/// Whether a Host header's value can only mean this machine for a request that came from it: localhost, a container's
+/// name for its host, or any address, with or without a port.
 fn local_host(v: &str) -> bool {
     let host = v.trim();
     let name = if host.starts_with('[') {
@@ -130,7 +131,13 @@ fn local_host(v: &str) -> bool {
     } else {
         host.split(':').next().unwrap_or("")
     };
-    name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    // (a container's names for the machine it runs on, Docker's and Podman's: its own runtime answers for them, so no
+    // site can point one of them here)
+    ["localhost", "host.docker.internal", "gateway.docker.internal", "host.containers.internal"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+        // (an address is no name: no site can point one of its own at this machine)
+        || name.parse::<std::net::IpAddr>().is_ok()
 }
 
 /// Whether an Origin header's value names this machine (a page served from it), as against another site's page.
@@ -197,6 +204,14 @@ fn allowed(key: Option<&str>, local: bool, given: &[String]) -> bool {
         Some(_) if local => true,
         Some(k) => given.iter().any(|g| same_key(g.as_bytes(), k.as_bytes())),
     }
+}
+
+/// Whether a GET from this machine came under another site's name (a page that points its own name at 127.0.0.1, DNS
+/// rebinding). The browser takes such a page's requests for its own site's, so they carry no Origin and the page may
+/// read the answers: the model, the settings and the machine, what the server is doing. A client that has a name of
+/// its own for this machine (a proxy, a container) shows with the API key that it is no such page.
+fn rebound(local: bool, named: bool, key: Option<&str>, given: &[String]) -> bool {
+    local && !named && !(key.is_some() && allowed(key, false, given))
 }
 
 /// A connection from this machine: 127.0.0.1 and the rest of 127/8, ::1, and 127.0.0.1 written as IPv6.
@@ -502,6 +517,16 @@ fn slots() -> Value {
     Value::Array(all)
 }
 
+/// GET /health: "ok", the NPU tier's state ("on", "off" or "failed") and, when it is not on, why (left out unless
+/// `told`).
+fn health((npu, why): (&str, String), told: bool) -> Value {
+    let mut j = json!({"status": "ok", "npu": npu});
+    if told && !why.is_empty() {
+        j["npu_why"] = json!(why);
+    }
+    j
+}
+
 /// GET /torc/status: what the page at / draws. The model, what is being read and written at this moment, the totals
 /// of this run, and the replies the server still remembers.
 ///
@@ -643,6 +668,7 @@ impl Serve for Noted<'_> {
     }
 
     fn reply(&mut self, c: &api::Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
+        model::chat::serve::refuse_unseen(&*self.0, c)?;
         let me = self.1;
         let (task, asked, client) = {
             let mut st = state();
@@ -664,6 +690,16 @@ impl Serve for Noted<'_> {
         // of four thousand tokens is not kept here for a page that shows the first two hundred characters of it
         let mut opening = String::new();
         let mut thinking = String::new();
+        // the request's stop sequences, looked for here so that every engine's replies end at them
+        let mut stops = Stops::new(&c.stops);
+        let mut send = |reasoning: bool, t: &str| {
+            if opening.len() < 4 * model::status::SNIPPET && !reasoning {
+                opening.push_str(t);
+            } else if reasoning && thinking.len() < 4 * model::status::SNIPPET {
+                thinking.push_str(t);
+            }
+            emit(reasoning, t)
+        };
         let r = self.0.reply(c, &mut |reasoning, t| {
             if !t.is_empty() {
                 state().slot(me).decoded += 1;
@@ -672,14 +708,12 @@ impl Serve for Noted<'_> {
                     // writing of the answer
                     model::status::read_end();
                 }
-                if opening.len() < 4 * model::status::SNIPPET && !reasoning {
-                    opening.push_str(t);
-                } else if reasoning && thinking.len() < 4 * model::status::SNIPPET {
-                    thinking.push_str(t);
-                }
             }
-            emit(reasoning, t)
+            stops.pass(reasoning, t, &mut send) && !model::stop::stopping()
         });
+        if r.is_ok() {
+            stops.end(&mut send);
+        }
         let (pn, ps, first, wn, ws) = self.0.timed();
         let kept = self.0.kept();
         let mut st = state();
@@ -694,6 +728,15 @@ impl Serve for Noted<'_> {
         // llama-server answer. The shared engine already ends the reply at its first call; this holds for every engine
         if !c.parallel {
             r.calls.truncate(1);
+        }
+        // the engine ended the reply when it was told nobody wants more of it, which is not its own reason to end: the
+        // API says why (a reply that had made its calls still ends for them)
+        if let Some(s) = stops.hit() {
+            if r.calls.is_empty() {
+                (r.finish, r.stop) = ("stop", Some(s.to_string()));
+            } else {
+                r.finish = "tool_calls";
+            }
         }
         st.prompt += pn as u64;
         st.cached += kept as u64;
@@ -808,11 +851,13 @@ fn handle(mut s: TcpStream, jobs: &std::sync::mpsc::Sender<Job>, open: Open, por
         let why = json!({"error": "requests from another site's web page are refused"}).to_string();
         return refuse(&mut s, &mut r, "403 Forbidden", &why);
     }
-    // whether the server is up, for monitors and frameworks that probe before they start: no key needed (it says
-    // nothing but that), as llama-server's /health
+    // whether the server is up, for monitors and frameworks that probe before they start: no key needed, as
+    // llama-server's /health. It says that and whether the NPU is working; why it is not may name this machine's
+    // folders, so that is for a request that may have the rest as well
     if method == "GET" && route(&raw) == "/v1/health" {
         drain(&mut r, len);
-        respond(&mut s, "200 OK", "application/json", r#"{"status":"ok"}"#);
+        let told = allowed(key, local, &given) && !rebound(local, named, key, &given);
+        respond(&mut s, "200 OK", "application/json", &health(model::npu::state(), told).to_string());
         return;
     }
     // the status page and the numbers it draws. Answered here, on the connection's own thread, like the other
@@ -831,7 +876,7 @@ fn handle(mut s: TcpStream, jobs: &std::sync::mpsc::Sender<Job>, open: Open, por
                 return refuse(&mut s, &mut r, "403 Forbidden", &status_refused());
             }
             if local && !named {
-                let why = "this server's status page answers this machine only as localhost or a loopback address";
+                let why = "this server's status page answers this machine only as localhost or by an IP address";
                 let why = json!({"error": {"message": why, "type": "permission_error"}}).to_string();
                 return refuse(&mut s, &mut r, "403 Forbidden", &why);
             }
@@ -859,6 +904,15 @@ fn handle(mut s: TcpStream, jobs: &std::sync::mpsc::Sender<Job>, open: Open, por
     if port == Port::Status {
         let why = json!({"error": {"message": "this port serves the status page only", "type": "not_found_error"}});
         return refuse(&mut s, &mut r, "404 Not Found", &why.to_string());
+    }
+    // and every other GET, for the same reason as the status page (a POST from such a page carries its Origin, and is
+    // refused above). With a key set, a POST under another name too: it came through a proxy on this machine, from
+    // anywhere
+    if (method == "GET" || key.is_some()) && rebound(local, named, key, &given) {
+        let why = "this server answers this machine only as localhost or by an IP address, or with its API key \
+                       (TORC_API_KEY; in the app, turn on Share on my network). A proxy can send Host: localhost";
+        let why = json!({"error": {"message": why, "type": "permission_error"}}).to_string();
+        return refuse(&mut s, &mut r, "403 Forbidden", &why);
     }
     if !allowed(key, local, &given) {
         return refuse(&mut s, &mut r, "401 Unauthorized", &key_refused(&raw));
@@ -888,6 +942,10 @@ fn handle(mut s: TcpStream, jobs: &std::sync::mpsc::Sender<Job>, open: Open, por
             return refuse(&mut s, &mut r, "503 Service Unavailable", &why.to_string());
         }
         body.extend_from_slice(&chunk[..n]);
+    }
+    if model::stop::stopping() {
+        let why = json!({"error": {"code": 503, "message": "the server is stopping", "type": "unavailable_error"}});
+        return refuse(&mut s, &mut r, "503 Service Unavailable", &why.to_string());
     }
     let path = route(&raw);
     let name = SERVED.get().map_or("", |m| m.0.as_str());
@@ -961,6 +1019,10 @@ fn still_there(looks: &mut u32) -> bool {
 
 /// A request on the model's thread: the routes that need the model, or that change what it starts with next.
 fn run(e: &mut Noted, j: Job) {
+    // the program is ending (stop.rs): what waited is not started
+    if model::stop::stopping() {
+        return;
+    }
     let Job { method, path, body, mut s, waited, client, .. } = j;
     let s = &mut s;
     // whose request this is, for the status page: set here rather than where it was read, because a slot's thread
@@ -1037,8 +1099,12 @@ fn status(e: &format::Error) -> &'static str {
 
 /// Runs a request and writes its reply in the shape of the API it came in by: one JSON body, or that API's stream of
 /// events.
-fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, c: api::Chat) {
+fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, mut c: api::Chat) {
     let name = e.name().to_string();
+    // pictures this model cannot read: refused with a status of its own, which a stream already begun cannot carry
+    if c.stream && model::chat::serve::refuse_unseen(&*e, &c).is_err() {
+        c.stream = false;
+    }
     if c.stream {
         let _ = write!(
             s,
@@ -1065,7 +1131,7 @@ fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, c: api::Chat) {
                     send(&format!("data: {}\n\n", chunk(d, Value::Null)))
                 });
                 match r {
-                    Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, calls }) => {
+                    Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, calls, .. }) => {
                         if !calls.is_empty() {
                             send(&format!(
                                 "data: {}\n\n",
@@ -1096,7 +1162,7 @@ fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, c: api::Chat) {
                     }
                     still_there(&mut looks)
                 }) {
-                    Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, calls }) => {
+                    Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, calls, .. }) => {
                         let mut msg = json!({"role": "assistant", "content": reply});
                         if !reasoning.is_empty() {
                             msg["reasoning_content"] = json!(reasoning);
@@ -1123,8 +1189,8 @@ fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, c: api::Chat) {
                 send(&ms.start(&name, np0));
                 let r = e.reply(&c, &mut |rs, t| send(&ms.delta(rs, t)));
                 match r {
-                    Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, calls }) => {
-                        send(&ms.finish(&tool_calls(&calls), fin, &u(np, nr, nt, e.kept())));
+                    Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, stop, calls }) => {
+                        send(&ms.finish(&tool_calls(&calls), fin, stop.as_deref(), &u(np, nr, nt, e.kept())));
                     }
                     Err(err) => {
                         send(&api::MessagesStream::error(&err.to_string()));
@@ -1140,13 +1206,14 @@ fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, c: api::Chat) {
                     }
                     still_there(&mut looks)
                 }) {
-                    Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, calls }) => {
+                    Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, stop, calls }) => {
                         let j = api::messages_reply(
                             &name,
                             &reasoning,
                             &reply,
                             &tool_calls(&calls),
                             fin,
+                            stop.as_deref(),
                             &u(np, nr, nt, e.kept()),
                             c.show_reasoning,
                         );
@@ -1168,7 +1235,7 @@ fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, c: api::Chat) {
             let r =
                 e.reply(&c, &mut |reasoning, t| send(&rs.delta(reasoning, t)) && (c.stream || still_there(&mut looks)));
             match r {
-                Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, calls }) => {
+                Ok(Reply { prompt: np, output: nr, reasoning: nt, finish: fin, calls, .. }) => {
                     let u = api::Usage { prompt: np, cached: e.kept(), output: nr, reasoning: nt };
                     let body = rs.finish(&tool_calls(&calls), fin, &u);
                     if c.stream {
@@ -1244,6 +1311,8 @@ fn main() {
         }
         return;
     }
+    // Ctrl+C and the like: the reply in hand ends, then the NPU and the second machine are let go (stop.rs)
+    model::stop::install(|| state().busy() == 0);
     let port: u16 = a.get(2).and_then(|v| v.parse().ok()).unwrap_or(8080);
     if !cfg!(feature = "gpu") && model::switches::on("TORC_GPU_ATTN") {
         eprintln!("torc-server: TORC_GPU_ATTN is set, but this build has no GPU tier (--features torc-model/gpu)");
@@ -1286,16 +1355,24 @@ fn main() {
         _ if n_slots > 1 => {
             let mut v = model::models::qwen::serve::open_slots(path, ctx, name, n_slots);
             if v.len() > 1 {
-                model::pool::apply_tuned_pin();
+                apply_tune();
                 return listen_slots(v, port, ctx);
             }
             v.remove(0)
         }
         _ => model::models::qwen::serve::open(path, ctx, name),
     };
-    // the pinning torc-tune chose for this model on this machine, now that its tune file can be found
-    model::pool::apply_tuned_pin();
+    apply_tune();
     listen(&mut *e, port, ctx);
+}
+
+/// The pinning torc-tune chose for this model on this machine, now that its tune file can be found, and a line when
+/// its choices are from an older engine.
+fn apply_tune() {
+    model::pool::apply_tuned_pin();
+    if let Some(note) = model::tune::old_note() {
+        eprintln!("{note}");
+    }
 }
 
 /// Serves requests on the port until the process ends. Connections are taken on a thread of their own, each read on
@@ -1647,6 +1724,76 @@ mod guards {
         assert_eq!(status(&format::Error("position past the context".into())), "500 Internal Server Error");
     }
 
+    /// A model that writes the same reply whatever it is asked, a piece at a time.
+    struct Says(&'static [&'static str]);
+
+    impl Serve for Says {
+        fn name(&self) -> &str {
+            "says"
+        }
+        fn count(&self, _: &api::Chat) -> usize {
+            1
+        }
+        fn reply(&mut self, _: &api::Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
+            let mut output = 0;
+            for t in self.0 {
+                output += 1;
+                if !emit(false, t) {
+                    break;
+                }
+            }
+            Ok(Reply { prompt: 1, output, reasoning: 0, finish: "length", stop: None, calls: Vec::new() })
+        }
+        fn kept(&self) -> usize {
+            0
+        }
+        fn timed(&self) -> (usize, f64, f64, usize, f64) {
+            (1, 0.0, 0.0, 1, 0.0)
+        }
+        fn replies(&self) -> u64 {
+            0
+        }
+    }
+
+    /// `stop` and `stop_sequences` end the reply of any engine: the text before the sequence goes out, the engine is
+    /// told to stop there, and each API gives its own reason.
+    #[test]
+    fn a_stop_sequence_ends_any_engines_reply() {
+        let ask = |c: &api::Chat| {
+            let mut says = Says(&["one", " tw", "o\nUs", "er: more", " and more"]);
+            let mut got = String::new();
+            let r = Noted(&mut says, 0)
+                .reply(c, &mut |_, t| {
+                    got.push_str(t);
+                    true
+                })
+                .unwrap();
+            (got, r)
+        };
+        let m = json!([{"role": "user", "content": "hi"}]);
+        let (got, r) = ask(&api::from_chat_completions(&json!({"messages": m, "stop": "\nUser:"})));
+        assert_eq!((got.as_str(), r.finish, r.output), ("one two", "stop", 4));
+        let (got, r) = ask(&api::from_messages(&json!({"messages": m, "stop_sequences": ["zzz", "\nUser:"]})));
+        assert_eq!((got.as_str(), r.finish, r.stop.as_deref()), ("one two", "stop", Some("\nUser:")));
+        let u = api::Usage::default();
+        let j = api::messages_reply("x", "", &got, &json!([]), r.finish, r.stop.as_deref(), &u, false);
+        assert_eq!((&j["stop_reason"], &j["stop_sequence"]), (&json!("stop_sequence"), &json!("\nUser:")));
+        // no sequence met: the whole reply, what was held back at its end too, and the engine's own reason
+        let (got, r) = ask(&api::from_chat_completions(&json!({"messages": m, "stop": ["more and more!"]})));
+        assert_eq!((got.as_str(), r.finish, r.stop), ("one two\nUser: more and more", "length", None));
+    }
+
+    #[test]
+    fn a_picture_an_engine_cannot_read_is_the_callers_error() {
+        // Says reads none, as Gemma, gpt-oss and Inkling do
+        let picture = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}});
+        let c = api::from_chat_completions(&json!({"messages": [{"role": "user", "content": [picture]}]}));
+        let e = Noted(&mut Says(&["a guess"]), 0).reply(&c, &mut |_, _| panic!("answered without the picture"));
+        assert_eq!(status(&e.err().expect("refused")), "400 Bad Request");
+        let c = api::from_chat_completions(&json!({"messages": [{"role": "user", "content": "hi"}]}));
+        assert!(Noted(&mut Says(&["hello"]), 0).reply(&c, &mut |_, _| true).is_ok());
+    }
+
     #[test]
     fn keys_are_read_the_two_standard_ways() {
         assert_eq!(carried_key("Authorization: Bearer abc-123\r\n"), Some("abc-123"));
@@ -1677,12 +1824,68 @@ mod guards {
 
     #[test]
     fn only_this_machines_own_names_count_as_its_host() {
-        for h in [" localhost:8080", "LOCALHOST", "127.0.0.1:8080", "127.8.0.2", "[::1]:8080", "[::1]"] {
+        for h in [
+            " localhost:8080",
+            "LOCALHOST",
+            "127.0.0.1:8080",
+            "127.8.0.2",
+            "[::1]:8080",
+            "[::1]",
+            "host.docker.internal:8080",
+        ] {
             assert!(local_host(h), "{h}");
         }
-        for h in [" evil.example:8080", "192.168.1.20:8080", "localhost.evil.example", "[fe80::1]:8080", ""] {
+        for h in [" evil.example:8080", "localhost.evil.example", "192.168.1.20.evil.example", ""] {
             assert!(!local_host(h), "{h}");
         }
+    }
+
+    /// What the server answers one request sent to it from this machine.
+    fn answer(request: &str) -> String {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        OPEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let t = std::thread::spawn(move || {
+            let (jobs, _queue) = std::sync::mpsc::channel::<Job>();
+            handle(s, &jobs, Open(&OPEN), Port::Api)
+        });
+        c.write_all(request.as_bytes()).unwrap();
+        let mut got = String::new();
+        c.read_to_string(&mut got).unwrap();
+        drop(c);
+        t.join().unwrap();
+        got
+    }
+
+    /// A page that has pointed its own name at this machine reads nothing here; the machine's own clients, and a
+    /// monitor's look at whether the server is up, are answered as before.
+    #[test]
+    fn a_get_under_another_sites_name_is_refused() {
+        for path in ["/v1/models", "/v1/slots", "/slots", "/v1/metrics", "/metrics", "/torc/settings"] {
+            let got = answer(&format!("GET {path} HTTP/1.1\r\nHost: evil.example:8080\r\n\r\n"));
+            assert!(got.starts_with("HTTP/1.1 403 "), "{path}: {got}");
+        }
+        for (path, host) in [("/v1/slots", "localhost:8080"), ("/metrics", "127.0.0.1"), ("/health", "evil.example")] {
+            let got = answer(&format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+            assert!(got.starts_with("HTTP/1.1 200 "), "{path} as {host}: {got}");
+        }
+        // the NPU's state is in /health for everyone, and why it is not on for those who may read the rest
+        let got = answer("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(got.contains(r#""status":"ok""#) && got.contains(r#""npu":"off""#) && got.contains("npu_why"), "{got}");
+        let got = answer("GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+        assert!(got.contains(r#""npu":"off""#) && !got.contains("npu_why"), "{got}");
+        assert_eq!(health(("on", String::new()), true), json!({"status": "ok", "npu": "on"}));
+        let failed = json!({"status": "ok", "npu": "failed", "npu_why": "no HTP0 device"});
+        assert_eq!(health(("failed", "no HTP0 device".into()), true), failed);
+        // no Host at all is no browser
+        assert!(answer("GET /v1/slots HTTP/1.0\r\n\r\n").starts_with("HTTP/1.1 200 "));
+        // the key, when one is set, says the client is no page; another machine's requests are the key's business alone
+        let k = |s: &str| vec![s.to_string()];
+        assert!(rebound(true, false, Some("s3cret"), &k("wrong")));
+        assert!(!rebound(true, false, Some("s3cret"), &k("s3cret")));
+        assert!(rebound(true, false, None, &k("s3cret")), "no key is set, so none can be right");
+        assert!(!rebound(false, false, Some("s3cret"), &[]));
     }
 
     #[test]

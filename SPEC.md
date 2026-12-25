@@ -17,7 +17,7 @@ Status words: **built** (in ToRc, from this spec), **planned**, **open** (not de
 values of positions j, with j <= p (causal) and p - j < window when the layer has a sliding window (llama.cpp's
 rule: `is_masked_swa`, standard type: masked when p - j >= n_swa). Grouped queries: query head h reads KV head
 h / (n_head / n_kv). The cache holds per (KV head, position) a row of head_dim numbers at 8 bits (Qwen) or 16 bits
-(Gemma 4) and one f32 scale; a number's value is int · scale.
+(Gemma 4, Qwen4 and Flash Next) and one f32 scale; a number's value is int · scale.
 
 **Required property: block invariance.** A token's output has the same bits whether it runs alone (decode), in
 a block of a few (an MTP verify pass) or in a long block (prefill), on any number of threads. MTP's promise that
@@ -80,7 +80,14 @@ tile, then each slot's weights over the page, then the value tiles with each slo
 (values_tile). Scores are per position and values chained in position order, so the bits are the same
 (blocks_are_tokens with the switch on).
 
-**Open:** a 16-bit-query path (an exact integer score); not used by ToRc's models today.
+**Off by default, with other bits:** a 16-bit query against the 8-bit keys, an exact integer score (TORC_ATTN_FAST=1);
+for Qwen4 and Flash Next int8 scores over the picked positions (TORC_ATTN_Q8=1, which fast mode and TORC_NPU=1 turn on).
+
+**Positions of a picture** (Qwen3.5, Qwen3.6, Qwen3 VL and Qwen4; `model/src/layers/ops.rs`, `rope_row_interleaved`): a
+picture's row stands at three positions, temporal, height and width, and rope pair i turns by number i mod 3 of them
+until that one's section (`rope.dimension_sections`) has run out. A pair left over (Qwen3 VL's 61 and 62) turns by the
+temporal position. A word's three are equal, so text has the bits of plain rope.
+[docs/vision-vs-llama-cpp.md](docs/vision-vs-llama-cpp.md) has the pairs written out.
 
 ## 2. Speculative decoding (MTP)
 
@@ -109,31 +116,58 @@ drafter gives less than 0.9 (TORC_DRAFT_P; "plan" = the cost-model planner).
 
 **NPU-only tier:** the CPU drafts from a copy of the NPU's last two KV layers (Gemma::mirror_kv).
 
-## 3. Whole model on the NPU (Snapdragon X, Hexagon)
+## 3. The NPU (Snapdragon X, Hexagon)
 
-**Built:** `model/src/models/gemma/npu_gemma.rs`: the model as one ggml graph (llama.cpp's gemma4 graph, MIT) run by the
-HTP backend of the ggml DLLs GenieX ships (loaded at run time, `kernels/src/platform/npu/ggml.rs`). The HTP maps about
-16 GB per session and 2.9 GB per op batch.
+**Qwen4's layers (`model/src/models/qwen/forward.rs` `hc_layers_pipe`, `kernels/src/platform/npu/split/rec.rs` and
+`att.rs`; on by default with TORC_NPU=1, but not for Flash Next; TORC_NPU_PIPE=0 turns it off, =1 on):** a prompt
+block of 128 tokens or more is cut into halves A and B. At each layer the NPU runs A's layer as one ggml graph while the
+CPU runs B's routed experts of the layer before, then B's layer while the CPU runs A's routed experts of this one. B's
+always follows A's, since it reads the state and the cache rows A leaves.
+- A DeltaNet layer's graph holds both mixes, the products, the convolution, the recurrence, the norm, the router and the
+  shared expert. The state stays the CPU's: it is copied in and its new value out.
+- An attention layer's graph starts at the attention itself. Its first mix, the indexer and its picks, and the cache rows
+  are the CPU's. It attends over every position with a mask, so past 32,768 positions (TORC_NPU_ATT_SPAN) the layer
+  runs on the CPU, which reads the picked ones alone.
+- A graph the NPU does not take runs on the CPU's path for that half.
+- **Wrong values.** GenieX 0.13 now and then gives 32 neighbouring values of a product wrong, on the same inputs. A
+  product of fewer than 256 values a row therefore goes up with its rows repeated, and where the CPU reads it the value
+  is taken from a copy that another copy agrees with (`agreed` in `split.rs`). For a DeltaNet layer's q|k|v product the
+  CPU makes the block's last 3 rows too: when one group of 32 is off by more than 3.5 times what the row's middle group
+  is, the graph runs again, and a result that comes back with the same bits is taken (`right` in `rec.rs`;
+  TORC_NPU_CHECK=0 turns it off).
+- On the Snapdragon X2 Elite the graphs read and write the block's streams in memory the CPU uses too, with no copies and
+  the same results (TORC_NPU_SHARE).
+
+Not bit-exact, and checked by KL against the model's BF16 original: 0.382 nats for the GSQ file, 0.372 on the CPU.
+
+**A wait has an end (`kernels/src/platform/npu/wait.rs`):** a graph is waited for on a thread of its own, at most
+TORC_NPU_WAIT_S seconds (30). Without an answer the session is given up, and the CPU does its work until a restart. A
+call that runs on the engine's own thread can't be taken back, so there the process ends (exit code 4). An exception
+inside ggml comes back as an error (`guard.cpp` on Linux, `guard_win.c` on Windows).
+
+**Gemma 4 whole on the NPU (TORC_NPU=pure):** `model/src/models/gemma/npu_gemma.rs`: the model as one ggml graph
+(llama.cpp's gemma4 graph, MIT) run by the HTP backend of the ggml DLLs GenieX ships (loaded at run time,
+`kernels/src/platform/npu/ggml.rs`). The HTP maps about 16 GB per session and 2.9 GB per op batch.
 
 The experts' weight multiply is built as a 2-D broadcast, [dm, k·n] by [1, k·n]: the 3-D form, [dm, k, n] by
 [1, k, n], gives wrong results on the HTP for tokens 3.. of a block.
 
 ## 4. Quantised kernels
 
-**Built:** dot products of Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0 / Q3_K / Q4_K / Q5_K / Q6_K / IQ4_NL / IQ3_S / IQ4_XS
-against Q8 activations (formats: ggml, MIT); ARM SDOT / SMMLA and x86 AVX2 / VNNI (AVX or AVX-512) kernels, mine. The
-bits are pinned by `kernels/tests/parity.rs`: every path for a type gives the same bits as the others for the same row
-and vector, and every product is within rounding of an f64 product of the weights dequantised by ggml's definitions.
+**Built:** dot products of Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0 / Q3_K / Q4_K / Q5_K / Q6_K / IQ4_NL / MXFP4 / IQ4_XS /
+IQ3_S / IQ3_XXS / IQ2_S / IQ2_XS / IQ2_XXS / IQ1_M against Q8 activations (formats: ggml, MIT); ARM SDOT / SMMLA and x86
+AVX2 / VNNI (AVX or AVX-512) kernels, mine. The bits are pinned by `kernels/tests/parity.rs`: every path for a type
+gives the same bits as the others for the same row and vector, and every product is within rounding of an f64 product of
+the weights dequantised by ggml's definitions.
 
 **Portable:** Q2_K / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ1_M, ported from ggml's generic `ggml_vec_dot_*_q8_K`
 kernels and their tables (`kernels::quant::{q2k, iq2xxs, iq2xs, iq2s, iq3xxs, iq1m}_matmul_scalar`), and Q2_0 from
 `ggml_vec_dot_q2_0_q8_0` (`q2_0_matmul_scalar`, over the 32-wide groups). `model/src/layers/moe.rs::native_multi` runs
-these for every target - which is what lets a model whose tensors are mixed quants of this family (GSQ-RCO and the
-like) run without requantising it. Inside them, the int8 dots are vector code where it measured faster
-(`kernels::quant::dots`: x86 AVX2 for all, NEON's dot_w32 for Q2_0 and IQ3_XXS and dot_w16 for IQ1_M), and Q2_0 and
-Q2_K blocks are unpacked by the run (x86mm / neon `unpack_q2_0`, `unpack_q2_k`); the integers are the same, so the bits
-are (parity tests, `torc-golden`). Their
-grids and sign tables are copied unchanged by `scripts/gen_ggml_tables.py`.
+these on any CPU: Q2_K and Q2_0 everywhere, the IQ types where their vector kernels are not used (TORC_IQG=0). Inside
+them, the int8 dots are vector code where it measured faster (`kernels::quant::dots`: x86 AVX2 for all, NEON's dot_w32
+for Q2_0 and IQ3_XXS and dot_w16 for IQ1_M), and Q2_0 and Q2_K blocks are unpacked by the run (x86mm / neon
+`unpack_q2_0`, `unpack_q2_k`); the integers are the same, so the bits are (parity tests, `torc-golden`). Their grids and
+sign tables are copied unchanged by `scripts/gen_ggml_tables.py`.
 
 **Activations (`kernels::Q8`: each 256 numbers quantised twice, into two arrays side by side. `k` is ggml's block_q8_K,
 d, qs[256], bsums[16]; `g` is the same numbers as eight 32-groups with block_q8_0's scales, d[8], qs[256] and one sum
@@ -158,6 +192,18 @@ Q8_K scales):** the 256's multiplier 127 / amax and d its reciprocal; each 32's 
 identical on ARM and x86 (the fp16 conversion tested on every exponent's edge cases and a million random floats,
 tests/gdn32.rs).
 
+**A prompt block's experts (ARM with I8MM and x86-64 with AVX2, blocks of 64 tokens and more; `experts_fused` in
+`model/src/layers/moe.rs`):** each expert's tokens are cut into parts of at most 64. One sweep of the pool takes a part
+a task, the largest first: its activations gathered and packed, gate and up 64 rows at a time, the activation, the
+rounding to 8 bits (only in the form down's kernels read) and the packing for down, all in one core's caches. The second
+sweep takes a range of output rows a task, through every part in increasing expert id, and adds each output to its
+token's row at once (on ARM to the task's own copy of its range of the rows, copied back at the end), the shared expert
+last. So each element is summed by one task in the experts' order, and the bits are those of a token at a time. Where
+some of the block's experts run on the NPU, the second sweep stores each (expert, token) output instead, and the sums
+follow once the NPU's are in. Smaller blocks, and blocks that make fewer than 4 parts a thread (a dense model's
+feed-forward is one expert), share each matrix out by rows (`jobs_by_rows`, `run_ejobs_with`). `TORC_MOE_FUSED=0` does
+so everywhere, with the same bits.
+
 **Float dot and axpy (`kernels/src/platform/cpu/fvec.rs`):** dot = sixteen lanes of fused multiply-adds (number i in
 lane i mod 16), eight more steps in lanes 0-7 if eight remain, lane l plus lane l + 8, fold8, then the last n mod 8
 products fused onto the sum in order; axpy = one fused multiply-add a number. One definition for every platform (the
@@ -172,7 +218,7 @@ The paths are identical (parity tests).
 **Q4_0 repacked, 4 rows interleaved (ARM):** each block position of 4 rows held as their 4 fp16 scales, then per pair of
 rows two 16-byte registers whose nibbles are SMMLA's operands as they stand (`q4_0_repack4`); a permutation, so the same
 integers and scales. Kernels on it: `q4x4_matmul` (1-3 vectors, SDOT, lanes = the 4 rows, the 8 activation bytes
-doubled) and `gemm_q4x4` (4+ vectors, SMMLA; 8 rows a pass from 16 vectors, pairs in panels). Per (row, vector,
+doubled) and `gemm_q4x4` (4+ vectors, SMMLA; 4 rows against 8 vectors a pass). Per (row, vector,
 sub-block) the order above, so identical to the row kernels (parity tests). A pass reads 4 rows as one stream with
 nothing to unpack but a mask and a shift. The copy lives in RAM (`model/src/runtime/repack.rs`): on by default for Gemma
 on the CPU, TORC_Q4X4=1 for Qwen, TORC_Q4X4=0 off. The table of copies is a published snapshot, so a lookup takes no
@@ -212,6 +258,13 @@ on the generation for a time (TORC_SPIN_US, default 200 microseconds; checked ev
 asleep, checks the generation once more and parks; the caller unparks the workers marked asleep after bumping the
 generation (the two sequentially consistent accesses on each side make a lost wake-up impossible). A job started from
 inside a job is a bug (the pool is one level), reported and aborted, not deadlocked.
+
+**Which CPUs (Windows):** the fastest class Windows reports. On ARM only where that class is at least half of the cores
+and its clocks are more than 5% above the rest's (12 of a Snapdragon X2 Elite's 18), else all cores. On ARM fewer threads than that are
+shared out evenly over the clusters. TORC_SPREAD=0 takes CPUs 0..n.
+
+**A written token on ARM:** its small steps run as stages of one sweep, and threads claim the next chunk as they get
+free; while a thread waits for a stage it reads its next chunk's weights (`par_stages_dynamic`, `wait_reading`).
 
 **Switch:** TORC_POOL=rayon.
 
@@ -254,7 +307,7 @@ reading every expert from RAM. **Built:** the expert cache (`model/src/runtime/e
    orders the slots within a layer so that experts chosen together sit next to each other; a miss on one then reads its
    likely partners in the same sequential run, if the probe says longer runs are cheaper per byte than separate
    requests.
-4. *The cache:* RAM slots per layer (the budget from installed RAM), the profile pre-warming it at start; reads issued
+4. *The cache:* RAM slots per layer (the budget from the free RAM), the profile pre-warming it at start; reads issued
    as overlapped I/O on Windows (plain positional reads on Linux so far), compute starting on whichever experts arrive
    first (the MoE sum stays in id order, so the bits do not depend on arrival). **Built** (ecache_own.rs).
 5. *Prediction* (**built, off by default**: `TORC_READ_AHEAD`): the next layer's router run on the current hidden

@@ -18,11 +18,23 @@ pub fn from_responses(req: &Value) -> Chat {
         match ty {
             "message" => {
                 let role = it["role"].as_str().unwrap_or("user");
-                let text = content_text(&it["content"]);
                 match role {
-                    // the system's words, wherever they appear, go first with the instructions
-                    "system" | "developer" => system.push(text),
-                    _ => msgs.push(json!({"role": role, "content": text})),
+                    // the system's words, wherever they appear, go first with the instructions; its pictures stay
+                    // where they are, as the user's: no template has a place for one in the system's part
+                    "system" | "developer" => {
+                        system.push(content_text(&it["content"]));
+                        let pics: Vec<Value> = it["content"]
+                            .as_array()
+                            .map_or(&[][..], |v| v.as_slice())
+                            .iter()
+                            .filter_map(picture_url)
+                            .map(|url| json!({"image_url": {"url": url}}))
+                            .collect();
+                        if !pics.is_empty() {
+                            msgs.push(json!({"role": "user", "content": pics}));
+                        }
+                    }
+                    _ => msgs.push(json!({"role": role, "content": content_parts(&it["content"])})),
                 }
             }
             "function_call" => {
@@ -42,8 +54,8 @@ pub fn from_responses(req: &Value) -> Chat {
             }
             "function_call_output" => {
                 let out = match &it["output"] {
-                    Value::String(t) => t.clone(),
-                    v => content_text(v),
+                    Value::String(t) => json!(t),
+                    v => content_parts(v),
                 };
                 msgs.push(json!({"role": "tool", "tool_call_id": it["call_id"], "content": out}));
             }
@@ -79,6 +91,8 @@ pub fn from_responses(req: &Value) -> Chat {
         presence_penalty: req["presence_penalty"].as_f64().unwrap_or(0.0) as f32,
         frequency_penalty: req["frequency_penalty"].as_f64().unwrap_or(0.0) as f32,
         parallel: req["parallel_tool_calls"].as_bool().unwrap_or(true),
+        // the Responses API has no stop sequences
+        stops: Vec::new(),
     }
 }
 

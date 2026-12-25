@@ -8,6 +8,8 @@
 use crate::pool::{self, SyncPtr};
 use crate::weights::{TensorRef, Weights};
 use format::{Result, err};
+#[cfg(target_arch = "aarch64")]
+use kernels::neon::{IQ4NL, IQ4NLx4};
 use kernels::{Q8, Q8m, Q8s, QK, f16_to_f32, ops as kops};
 
 /// Blocks of at most this many tokens split their row tasks by guided claims of contiguous runs (pool::par_for_guided).
@@ -43,12 +45,25 @@ impl<'a> Mat<'a> {
         }
         let yp = SyncPtr::new(y);
         // SAFETY: chunk i owns its rows of y
-        dense_deal()(self.chunks(), &|i| unsafe { self.apply_chunk(x, yp, i) });
+        pool::par_for_token(self.chunks(), &|i| unsafe { self.apply_chunk(x, yp, i) });
     }
 
     /// The number of row chunks apply splits a big matrix into, so they can run as items of another sweep.
     pub fn chunks(&self) -> usize {
         self.rows.div_ceil(self.chunk_rows())
+    }
+
+    /// The bytes dot_rows reads for rows r0..r0 + n: the laid-out copy where there is one.
+    pub fn reads(&self, r0: usize, n: usize) -> &'a [u8] {
+        let rb = self.data.len() / self.rows;
+        let w = &self.data[r0 * rb..(r0 + n) * rb];
+        crate::repack::find(w, n).unwrap_or(w)
+    }
+
+    /// reads for chunk i (apply_chunk).
+    pub fn chunk_reads(&self, i: usize) -> &'a [u8] {
+        let r0 = i * self.chunk_rows();
+        self.reads(r0, self.chunk_rows().min(self.rows - r0))
     }
 
     fn chunk_rows(&self) -> usize {
@@ -109,14 +124,15 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
         // IQ4_NL (the Flash Next experts): 2 rows a pass, bit-identical to the reference (parity test)
         static IQ: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::arch::is_aarch64_feature_detected!("dotprod"));
+        // a laid-out copy of these rows (TORC_KLAY_IQ4=1) goes through x4_matmul, with the same bits
+        // SAFETY: w is these y.len() rows (sliced, so checked), x the one vector, and y has a slot for each row (one
+        // vector, stride y.len()), as dot_multi_rows asks of klay_matmul
+        if ty == 20 && unsafe { klay_matmul(ty, &w[..y.len() * rb], y.len(), x, 1, y.as_mut_ptr(), y.len()) } {
+            return;
+        }
         if ty == 20 && *IQ {
-            // TORC_IQ4_ROWS=4 (or 1): that many rows a pass instead of 2 (a development switch; every row keeps
-            // iq4nl_dot's steps, so the same bits)
-            static R: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-                crate::switches::num::<usize>("TORC_IQ4_ROWS").filter(|r| [1, 2, 4].contains(r)).unwrap_or(2)
-            });
             // SAFETY: FEAT_DotProd was checked above; the kernel asserts the slice sizes
-            return unsafe { kernels::neon::iq4nl_dot_rows(w, rb, y.len(), x.g, y, *R) };
+            return unsafe { kernels::neon::iq4nl_dot_rows(w, rb, y.len(), x.g, y) };
         }
         // Q8_0: bit-identical to the reference (parity test), as are Q6_K and Q4_1 below
         static Q8: std::sync::LazyLock<bool> =
@@ -213,6 +229,14 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
         // Q8_0 (and Q5_0, whose weights go Q8_0's way), Q4_1, Q5_1, Q6_K, IQ4_NL, MXFP4, Q3_K, Q4_K, Q5_K, IQ3_S,
         // IQ4_XS and the grid types IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S: kernels::x86mm over one vector, bit-identical
         // (parity test)
+        // the grid types with 16 rows in the lanes, where the CPU has AVX512-VNNI: ahead of a row at a time even over
+        // one vector, with the same bits
+        if (ty == 21 || kernels::iqg_on(ty)) && iq_from(ty, true) == 1 {
+            // SAFETY: y holds y.len() rows (one vector)
+            if unsafe { rows16(ty, w, rb, y.len(), x, 1, y.as_mut_ptr(), y.len()) } {
+                return;
+            }
+        }
         if kernels::x86mm::covers(ty) {
             // SAFETY: as above; y holds y.len() rows (one vector)
             return unsafe { kernels::x86mm::matmul(ty, w, rb, y.len(), x, 1, y.as_mut_ptr(), y.len()) };
@@ -220,19 +244,6 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
     }
     // SAFETY: y holds y.len() rows (one vector)
     unsafe { rest_multi(ty, w, rb, y.len(), x, 1, y.as_mut_ptr(), y.len()) }
-}
-
-/// How one vector's dense products (apply_group_and, Mat::apply) are dealt out to the pool: TORC_DENSE_DYN=2 uses
-/// guided runs, 1 dynamic claims, and anything else (the default) par_for. Each task writes its own rows, so the bits
-/// are the same whichever is used.
-fn dense_deal() -> fn(usize, &(dyn Fn(usize) + Sync)) {
-    static D: std::sync::LazyLock<u8> =
-        std::sync::LazyLock::new(|| crate::switches::num("TORC_DENSE_DYN").unwrap_or(0));
-    match *D {
-        1 => pool::par_for_dynamic,
-        2 => pool::par_for_guided,
-        _ => pool::par_for,
-    }
 }
 
 /// Several products over the same input in one sweep of the pool - one fork-join for a layer's products instead of one
@@ -261,7 +272,7 @@ pub fn apply_group_and(jobs: &mut [(Mat, &mut [f32])], x: Q8s, extra: usize, f: 
         }
     }
     let mats: Vec<Mat> = jobs.iter().map(|(m, _)| *m).collect();
-    dense_deal()(tasks.len() + extra, &|t| {
+    pool::par_for_token(tasks.len() + extra, &|t| {
         if t >= tasks.len() {
             return f(t - tasks.len());
         }
@@ -419,38 +430,40 @@ fn pack6(x: Q8s, nv: usize, out: &mut [Pk6]) {
 }
 
 /// Whether products of type ty over nv vectors go by SMMLA (and so whether their vectors are worth packing): ARM with
-/// FEAT_I8MM, Q4_0 or Q8_0, from TORC_MMLA_MIN vectors (default 4, where packing inside the call starts to pay).
-/// TORC_MMLA=0 turns it off.
-#[allow(unused_variables)]
+/// FEAT_I8MM and a type with 32 weights a scale, from TORC_MMLA_MIN vectors (default 16: short batches, such as MTP
+/// verify passes, are faster on the dot kernels). TORC_MMLA=0 turns it off.
 fn use_mmla(ty: u32, nv: usize) -> bool {
+    use_mmla_from(ty, nv, 16)
+}
+
+/// use_mmla in experts_fused, whose parts of an expert's tokens are packed and used by one task: IQ4_NL from 6 vectors.
+fn use_mmla_fused(ty: u32, nv: usize) -> bool {
+    use_mmla_from(ty, nv, if ty == 20 { 6 } else { 16 })
+}
+
+/// use_mmla from `min` vectors, or from TORC_MMLA_MIN where that is set.
+#[allow(unused_variables)]
+fn use_mmla_from(ty: u32, nv: usize, min: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
         static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::arch::is_aarch64_feature_detected!("i8mm")
                 && crate::switches::get("TORC_MMLA").is_none_or(|v| v != "0")
         });
-        // from 16 vectors by default: short batches (MTP verify passes) stay on the dot kernels
-        static MIN: std::sync::LazyLock<usize> =
-            std::sync::LazyLock::new(|| crate::switches::num("TORC_MMLA_MIN").unwrap_or(16));
+        static MIN: std::sync::LazyLock<Option<usize>> =
+            std::sync::LazyLock::new(|| crate::switches::num("TORC_MMLA_MIN"));
         // IQ4_NL (Flash Next): neon::IQ4NL, bit-identical (parity test) (and Q4_0 over a repacked copy from 4 vectors,
         // since gemm_q4x4 takes the packed vectors too). Q4_1 (Qwen 3.6's expert down): neon::Q41, bit-identical to
-        // q4_1_matmul (parity test); TORC_MMLA_Q41=0 keeps it on the dot kernels
-        static Q41: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_MMLA_Q41", "0"));
-        // Q5_0 and Q5_1: neon::Q50 / Q51, bit-identical to q5_0_matmul / dm_matmul (parity test); TORC_MMLA_Q5=0 keeps
-        // them on the dot kernels
-        static Q5: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_MMLA_Q5", "0"));
-        // MXFP4 (gpt-oss's experts): neon::MXFP4, bit-identical to mxfp4_matmul (parity test); TORC_MMLA_MXFP4=0 keeps
-        // it on the dot kernels
-        static MX: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| !crate::switches::is("TORC_MMLA_MXFP4", "0"));
+        // q4_1_matmul (parity test)
+        // Q5_0 and Q5_1: neon::Q50 / Q51, bit-identical to q5_0_matmul / dm_matmul (parity test)
+        // MXFP4 (gpt-oss's experts): neon::MXFP4, bit-identical to mxfp4_matmul (parity test)
         return (((ty == kernels::GGML_Q4_0 && !grouped(nv))
-            || ty == 8
-            || ty == 20
-            || ty == 3 && *Q41
-            || (ty == 6 || ty == 7) && *Q5
-            || ty == 39 && *MX)
-            && nv >= (*MIN).max(2)
+            || matches!(ty, 3 | 6 | 7 | 8 | 20 | 39))
+            && nv >= MIN.unwrap_or(min).max(2)
             && *ON)
+            // IQ4_NL laid out (TORC_KLAY_IQ4=1): from 4 vectors, as the laid-out K-quants, so no product reads the
+            // original rows again
+            || nv >= 4 && ty == 20 && crate::repack::klay_on() && crate::repack::klay_type_on(ty)
             || nv >= 4 && q4x4(ty, nv);
     }
     #[allow(unreachable_code)]
@@ -687,7 +700,11 @@ unsafe fn dot_multi_rows(
                 } else if ty == 39 {
                     kernels::neon::gemm_mmla_packed::<kernels::neon::MXFP4>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
                 } else if ty == 20 {
-                    kernels::neon::gemm_mmla_packed::<kernels::neon::IQ4NL>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
+                    // a laid-out copy of these rows (TORC_KLAY_IQ4=1) goes through gemm_x4, with the same bits
+                    match crate::repack::klay_on().then(|| crate::repack::find(w4, r4)).flatten() {
+                        Some(lay) => kernels::neon::gemm_x4::<IQ4NLx4>(lay, r4, pk, nv, nb, y, y_stride),
+                        None => kernels::neon::gemm_mmla_packed::<IQ4NL>(w4, row_bytes, r4, pk, nv, nb, y, y_stride),
+                    }
                 } else {
                     kernels::neon::gemm_mmla_packed::<kernels::neon::Q40>(w4, row_bytes, r4, pk, nv, nb, y, y_stride);
                 }
@@ -729,6 +746,9 @@ unsafe fn dot_multi_rows(
         static MIN: std::sync::LazyLock<usize> =
             std::sync::LazyLock::new(|| crate::switches::num("TORC_GEMM_MIN").unwrap_or(2));
         let packed = vnni > 0 && nv >= *MIN && nv >= *PACKED_MIN;
+        if packed && unsafe { rows16(ty, w, row_bytes, rows, x, nv, y, y_stride) } {
+            return;
+        }
         let r8 = if packed || vnni == 1 && nv >= *MIN { rows / 8 * 8 } else { 0 };
         unsafe {
             if r8 > 0 && packed {
@@ -757,12 +777,15 @@ unsafe fn dot_multi_rows(
         }
         return;
     }
-    // Q6_K (attn_q, the vocabulary head) with AVX-VNNI from 4 vectors: 8 rows in the lanes
+    // Q6_K (attn_q, the vocabulary head) with VNNI (kernels::x86mm::vnni) from 4 vectors: 8 rows in the lanes
     #[cfg(target_arch = "x86_64")]
     static Q6MIN: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| crate::switches::num("TORC_Q6_MIN").unwrap_or(4));
     #[cfg(target_arch = "x86_64")]
-    if ty == 14 && nv >= *Q6MIN && std::arch::is_x86_feature_detected!("avxvnni") {
+    if ty == 14 && nv >= *Q6MIN && kernels::x86mm::vnni() > 0 {
+        if unsafe { rows16(ty, w, row_bytes, rows, x, nv, y, y_stride) } {
+            return;
+        }
         let r8 = rows / 8 * 8;
         unsafe {
             if r8 > 0 {
@@ -784,7 +807,10 @@ unsafe fn dot_multi_rows(
             None => 4,
         });
     #[cfg(target_arch = "x86_64")]
-    if matches!(ty, 12 | 13) && nv >= *KMIN && std::arch::is_x86_feature_detected!("avxvnni") {
+    if matches!(ty, 12 | 13) && nv >= *KMIN && kernels::x86mm::vnni() > 0 {
+        if unsafe { rows16(ty, w, row_bytes, rows, x, nv, y, y_stride) } {
+            return;
+        }
         let r8 = rows / 8 * 8;
         unsafe {
             if r8 > 0 {
@@ -798,21 +824,16 @@ unsafe fn dot_multi_rows(
     }
     // Q8_0 the same way (the resident Q8_0 products: ssm_out, k, v and the shared expert), and MXFP4 (gpt-oss's
     // experts) and IQ4_NL (the Inkling and Flash Next experts) by the packed GEMM alone, with the same bits as
-    // x86mm's lanes_pass (parity test). IQ4_NL went through x86mm alone before, which reads a row's weights again for
-    // every 4 vectors, so a prompt's experts were bound by memory and gained nothing from more threads. TORC_GEMM_IQ4=0
-    // keeps x86mm
-    #[cfg(target_arch = "x86_64")]
-    static IQ4: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_GEMM_IQ4", "0"));
-    // Q4_1, Q5_0 and Q5_1 (Qwen3.6 Q4_0's down experts are Q4_1) by the packed GEMM too, the same bits as lanes_pass;
-    // TORC_GEMM_Q45=0 keeps x86mm
-    #[cfg(target_arch = "x86_64")]
-    static Q45: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_GEMM_Q45", "0"));
+    // x86mm's lanes_pass (parity test), which reads a row's weights again for every 4 vectors.
+    // Q4_1, Q5_0 and Q5_1 (Qwen3.6 Q4_0's down experts are Q4_1) by the packed GEMM too, the same bits as lanes_pass
     #[cfg(target_arch = "x86_64")]
     {
         let vnni = kernels::x86mm::vnni();
         let packed = vnni > 0 && nv >= 2 && nv >= *PACKED_MIN;
-        let q45 = matches!(ty, 3 | 6 | 7) && *Q45;
-        if ty == 8 && (packed || vnni == 1 && nv >= 2) || (ty == 39 || ty == 20 && *IQ4 || q45) && packed {
+        if ty == 8 && (packed || vnni == 1 && nv >= 2) || matches!(ty, 3 | 6 | 7 | 20 | 39) && packed {
+            if packed && unsafe { rows16(ty, w, row_bytes, rows, x, nv, y, y_stride) } {
+                return;
+            }
             let r8 = rows / 8 * 8;
             unsafe {
                 if r8 > 0 && packed {
@@ -837,14 +858,14 @@ unsafe fn dot_multi_rows(
     }
     // the IQ types and Q3_K with VNNI from IQ8_MIN vectors: 8 rows in the lanes (kernels::x86mm::iq_gemm8), so each
     // group is made once for every vector and its signs never go onto the activations, with the same bits as x86mm
-    // (parity test). TORC_X86_IQ8=0 keeps x86mm; TORC_X86_IQ8_MIN=n sets where it starts
+    // (parity test). With AVX512-VNNI 16 rows go in the lanes, from fewer vectors (rows16, iq_from)
     #[cfg(target_arch = "x86_64")]
     {
-        static IQ8: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_X86_IQ8", "0"));
-        static IQ8_MIN: std::sync::LazyLock<usize> =
-            std::sync::LazyLock::new(|| crate::switches::num("TORC_X86_IQ8_MIN").unwrap_or(16));
         let iq = matches!(ty, 11 | 21 | 23) || kernels::iqg_on(ty);
-        if iq && *IQ8 && nv >= *IQ8_MIN && kernels::x86mm::vnni() > 0 {
+        if iq && nv >= iq_from(ty, true) && unsafe { rows16(ty, w, row_bytes, rows, x, nv, y, y_stride) } {
+            return;
+        }
+        if iq && nv >= iq_from(ty, false) && kernels::x86mm::vnni() > 0 {
             let r8 = rows / 8 * 8;
             unsafe {
                 if r8 > 0 {
@@ -880,11 +901,11 @@ unsafe fn dot_multi_rows(
         });
         let wr = &w[..rows * row_bytes];
         // a laid-out copy of these K-quant rows (TORC_KLAY=1) goes through q45k_lay_matmul / q6_lay_matmul /
-        // q3k_lay_matmul for 1-3 vectors, and of IQ3_S / IQ3_XXS rows (repack::iq3_nibbles) iq3s_lay_matmul /
-        // iq3xxs_lay_matmul, with the same bits
+        // q3k_lay_matmul for 1-3 vectors, of IQ3_S / IQ3_XXS rows (repack::iq3_nibbles) iq3s_lay_matmul /
+        // iq3xxs_lay_matmul, and of IQ4_NL rows x4_matmul, with the same bits
         // SAFETY: within dot_multi_rows's contract (its # Safety section), which klay_matmul shares; wr is the
         // rows' bytes
-        if matches!(ty, 11..=14 | 18 | 21) && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) } {
+        if matches!(ty, 11..=14 | 18 | 20 | 21) && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) } {
             return;
         }
         if *MODE == 1 && (matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 21 | 23) || kernels::iqg_on(ty)) {
@@ -921,23 +942,28 @@ unsafe fn dot_multi_rows(
     unsafe { rest_multi(ty, w, row_bytes, rows, x, nv, y, y_stride) }
 }
 
-/// K-quant rows (Q3_K / Q4_K / Q5_K / Q6_K; w their bytes, rows a multiple of 4) against 1-3 vectors, using their
-/// laid-out copy (TORC_KLAY=1, repack.rs): q3k_lay_matmul / q45k_lay_matmul / q6_lay_matmul, with the same bits as
-/// q3k_matmul / q45k_matmul / q6k_matmul.
+/// Rows of a laid-out type (repack::klay_kind; w their bytes, rows a multiple of 4) against 1-3 vectors, using their
+/// laid-out copy (TORC_KLAY=1, repack.rs): q3k_lay_matmul / q45k_lay_matmul / q6_lay_matmul / x4_matmul (IQ4_NL), with
+/// the same bits as q3k_matmul / q45k_matmul / q6k_matmul / iq4nl_matmul.
 /// Returns false, having done nothing, when there is no copy or the vector count is not 1-3.
 ///
 /// # Safety
 /// As for dot_multi_rows.
 #[cfg(target_arch = "aarch64")]
 unsafe fn klay_matmul(ty: u32, w: &[u8], rows: usize, x: Q8s, nv: usize, y: *mut f32, y_stride: usize) -> bool {
-    if !(matches!(ty, 11..=14 | 18 | 21) && (1..=3).contains(&nv) && rows.is_multiple_of(4) && crate::repack::klay_on())
+    if !(matches!(ty, 11..=14 | 18 | 20 | 21)
+        && (1..=3).contains(&nv)
+        && rows.is_multiple_of(4)
+        && crate::repack::klay_on())
     {
         return false;
     }
     match crate::repack::find(w, rows) {
         // SAFETY: klay_on implies FEAT_I8MM, which implies DotProd on these cores; y is as dot_multi_rows says
         Some(lay) => unsafe {
-            if ty == 21 {
+            if ty == 20 {
+                kernels::neon::x4_matmul::<IQ4NLx4>(lay, rows, x.g, nv, y, y_stride)
+            } else if ty == 21 {
                 kernels::neon::iq3s_lay_matmul(lay, rows, x.k, nv, y, y_stride)
             } else if ty == 18 {
                 kernels::neon::iq3xxs_lay_matmul(lay, rows, x.k, nv, y, y_stride)
@@ -1065,6 +1091,61 @@ unsafe fn native_multi(
         return true;
     }
     false
+}
+
+/// From how many vectors an IQ type or Q3_K goes by the kernels with 16 rows in the lanes (rows16), or by the one with
+/// 8 (x86mm::iq_gemm8), instead of a row at a time: TORC_X86_IQ8_MIN, else from where each is faster. Making a group is
+/// most of the work for few vectors, and rows16 makes the grid types' groups fastest.
+#[cfg(target_arch = "x86_64")]
+fn iq_from(ty: u32, lanes16: bool) -> usize {
+    static MIN: std::sync::LazyLock<Option<usize>> =
+        std::sync::LazyLock::new(|| crate::switches::num("TORC_X86_IQ8_MIN"));
+    MIN.unwrap_or(match ty {
+        _ if !lanes16 => 16,
+        11 => 5,
+        23 => 2,
+        29 => 8,
+        _ => 1,
+    })
+}
+
+/// x86-64 with AVX512-VNNI (kernels::x86_512::on): every whole 16 of the rows with one row in each lane of a 512-bit
+/// register, and the rows left over by dot_multi_rows as before. False, with nothing done, on other CPUs and for fewer
+/// than 16 rows. The bits are the 8-row kernels' (parity test).
+///
+/// # Safety
+/// As for dot_multi_rows, and ty is a type x86_512 takes.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows16(
+    ty: u32,
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: Q8s,
+    nv: usize,
+    y: *mut f32,
+    y_stride: usize,
+) -> bool {
+    use kernels::x86_512::{ROWS, k_gemm16, on, pos_block_bytes, pos_gemm16};
+    let r16 = rows / ROWS * ROWS;
+    if r16 == 0 || !on() {
+        return false;
+    }
+    let ww = &w[..r16 * row_bytes];
+    // SAFETY: on() above; y is as this function's contract says
+    unsafe {
+        if pos_block_bytes(ty) > 0 {
+            pos_gemm16(ty, ww, row_bytes, r16, x.g, nv, y, y_stride);
+        } else {
+            k_gemm16(ty, ww, row_bytes, r16, x.k, nv, y, y_stride);
+        }
+        if r16 < rows {
+            let rest = &w[r16 * row_bytes..];
+            dot_multi_rows(ty, rest, row_bytes, rows - r16, x, &[], &[], &[], nv, y.add(r16), y_stride);
+        }
+    }
+    true
 }
 
 /// x86-64: rows of a type kernels::x86mm covers go against nv vectors through it, and everything else through
@@ -1209,10 +1290,9 @@ fn router_f32() -> bool {
 }
 
 /// Whether the NPU tier holds the routers too and gives a prompt block's router logits (moe_tokens_inner). For
-/// qwen4exp (hc) it does unless TORC_NPU_ROUTER=0: 5.7% more reading on a 13K prompt (Qwen4 GSQ, Snapdragon X), with
-/// the routing no longer the CPU path's at near ties (the top token moved on 11% of a hard text's rows, perplexity 9.16
-/// against 9.22). The other models were not measured: for them only with TORC_NPU_ROUTER=1. (The routers are in the
-/// list abliter8's Qwen4Snap35B sends to the NPU; MIT.)
+/// qwen4exp (hc) it does unless TORC_NPU_ROUTER=0: a prompt reads faster, and at near ties the routing can differ from
+/// the CPU path's. For the other models only with TORC_NPU_ROUTER=1. (The routers are in the list abliter8's
+/// Qwen4Snap35B sends to the NPU; MIT.)
 pub fn npu_router(hc: bool) -> bool {
     static SET: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| crate::switches::get("TORC_NPU_ROUTER").map(|v| v != "0"));
@@ -1732,6 +1812,58 @@ pub struct NpuSide<'a> {
     pub done: std::cell::Cell<bool>,
 }
 
+/// A block's router logits (n x experts) and shared expert output (n x d_model, before its gate), computed elsewhere
+/// (TORC_NPU_LAYER=moe: in the layer's NPU graph): moe_tokens_pre takes them instead of computing them.
+pub struct MoePre<'a> {
+    pub logits: Option<&'a [f32]>,
+    pub shared: Option<&'a [f32]>,
+    /// the routes themselves (TORC_NPU_LAYER=hot: the block's routes less the pairs the NPU's hot experts take): no
+    /// router, no routing, and no hot experts of moe's own
+    pub routes: Option<&'a [Vec<(usize, f32)>]>,
+}
+
+/// A block's routes from its router logits (n rows of the layer's experts), as moe_tokens routes them (and recorded
+/// for the hot experts' usage the same way).
+pub fn routes_from_logits(w: &Weights, ly: &MoeLayer, logits: &[f32], n: usize) -> Vec<Vec<(usize, f32)>> {
+    let g = w.layer_experts(ly.group);
+    let (ne, k) = (g.n_expert as usize, g.n_used as usize);
+    let mut lg = logits[..n * ne].to_vec();
+    let mut routes: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
+    {
+        let (lp, rp) = (SyncPtr::new(&mut lg), SyncPtr::new(&mut routes));
+        // SAFETY: item t owns token t's logits and route
+        pool::par_for(n, &|t| unsafe { rp.slice(t, 1)[0] = route(lp.slice(t * ne, ne), k, ly) });
+    }
+    if let Some(es) = &ly.expert_scale {
+        for r in routes.iter_mut() {
+            for p in r.iter_mut() {
+                p.1 *= es[p.0];
+            }
+        }
+    }
+    tail_skip(w, ly.layer, &mut routes);
+    crate::npu::record(ly.layer, &routes);
+    routes
+}
+
+/// (the fewest tokens a hot expert's group needs, the smallest padded group) for the NPU's hot experts.
+pub fn hot_limits() -> (usize, usize) {
+    npu_hot_limits()
+}
+
+/// moe_tokens with the router logits and / or the shared expert's output given ([`MoePre`]).
+pub fn moe_tokens_pre(
+    w: &Weights,
+    ly: &MoeLayer,
+    xn: &[f32],
+    xq: Q8s,
+    x: &mut [f32],
+    n: usize,
+    pre: &MoePre,
+) -> Result<()> {
+    moe_tokens_inner(w, ly, xn, xq, x, n, None, None, Some(pre))
+}
+
 /// moe_tokens with a side for the NPU tier ([`NpuSide`]); without the tier, or for a small block, plain moe_tokens.
 pub fn moe_tokens_side(
     w: &Weights,
@@ -1742,7 +1874,7 @@ pub fn moe_tokens_side(
     n: usize,
     side: &NpuSide,
 ) -> Result<()> {
-    moe_tokens_inner(w, ly, xn, xq, x, n, None, Some(side))
+    moe_tokens_inner(w, ly, xn, xq, x, n, None, Some(side), None)
 }
 
 /// moe_tokens with some experts (and the shared one) computed by `gpu`.
@@ -1755,7 +1887,7 @@ pub fn moe_tokens_with(
     n: usize,
     gpu: Option<&mut dyn GpuMoeBlock>,
 ) -> Result<()> {
-    moe_tokens_inner(w, ly, xn, xq, x, n, gpu, None)
+    moe_tokens_inner(w, ly, xn, xq, x, n, gpu, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1768,12 +1900,18 @@ fn moe_tokens_inner(
     n: usize,
     gpu: Option<&mut dyn GpuMoeBlock>,
     side: Option<&NpuSide>,
+    pre: Option<&MoePre>,
 ) -> Result<()> {
     let g = w.layer_experts(ly.group);
     let ne = g.n_expert as usize;
     let dm = xn.len() / n;
     let k = g.n_used as usize;
     let mut prof = crate::Laps::start(&MOE_NS);
+    // routes given (MoePre): straight to the jobs
+    if let Some(r) = pre.and_then(|p| p.routes).filter(|r| r.len() >= n && gpu.is_none() && w.cache.is_none()) {
+        prof.lap(0);
+        return moe_tokens_jobs(w, ly, xn, xq, x, n, None, &r[..n], 0, ne, true, &mut prof, side, pre);
+    }
     // 1. the router logits for every token (each row of the router is read once and used for all n), then each token's
     //    route
     let mut logits = crate::scratch::buf::<f32>("moe.logits", n * ne);
@@ -1783,14 +1921,19 @@ fn moe_tokens_inner(
     // with TORC_NPU (qwen4exp, or TORC_NPU_ROUTER=1; see npu_router): a prompt block's router logits from the NPU,
     // which holds the router with the dense set (tiers/npu.rs). The routing is then no longer the CPU path's at near
     // ties. False when the NPU does not take the block: the CPU paths below run as before
-    let npu_router = n >= 32
-        && gpu.is_none()
-        && ly.router32.is_empty()
-        && npu_router(ly.hc)
-        && w.tensor(&format!("blk.{}.ffn_gate_inp.weight", ly.layer)).is_some_and(|t| {
-            let mut jobs = [(Mat::of(&t), &mut logits[..n * ne])];
-            crate::npu::apply(&mut jobs, xn, n)
-        });
+    let pre_logits = pre.and_then(|p| p.logits).filter(|l| l.len() >= n * ne && gpu.is_none());
+    if let Some(l) = pre_logits {
+        logits[..n * ne].copy_from_slice(&l[..n * ne]);
+    }
+    let npu_router = pre_logits.is_some()
+        || n >= 32
+            && gpu.is_none()
+            && ly.router32.is_empty()
+            && npu_router(ly.hc)
+            && w.tensor(&format!("blk.{}.ffn_gate_inp.weight", ly.layer)).is_some_and(|t| {
+                let mut jobs = [(Mat::of(&t), &mut logits[..n * ne])];
+                crate::npu::apply(&mut jobs, xn, n)
+            });
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     if !npu_router && !ly.hc && n >= 32 && ly.router32.is_empty() {
         let threads = pool::get().threads.max(1);
@@ -1820,6 +1963,14 @@ fn moe_tokens_inner(
     let by_rows = ly.hc || n < 32;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let by_rows = true;
+    // qwen4exp on a CPU of kernels::x86_512: 16 tokens to a pass over the router, the same sums
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    let by_rows = if !npu_router && ly.hc && ly.router32.is_empty() && kernels::x86_512::on() {
+        crate::hc::x86::router_block(&ly.router, dm, ne, xn, &mut logits, n);
+        false
+    } else {
+        by_rows
+    };
     // TORC_ROUTER_F32=1: the logits come from the f32 router alone (logits_f32), so the fp16 / f64 sums are skipped
     if !npu_router && by_rows && ly.router32.is_empty() {
         let lp = SyncPtr::new(&mut logits);
@@ -1911,34 +2062,12 @@ fn moe_tokens_inner(
     // valid until the next fetch), and the shared expert goes with the last chunk. Each token's outputs are still added
     // in increasing expert id, then the shared one, so the bits are the same as all at once
     if w.cache.is_some() && gpu.is_none() {
-        // a block longer than 512 tokens goes through in pieces of 256 (TORC_MOE_CACHE_SUB tokens; 0: whole): the
-        // cache path keeps a row per (expert, token) pair, 150 MB a layer at 2048 tokens, and Qwen4 Q4_K_M's experts
-        // cost 3.85 ms a token in 2048-token blocks against 2.97 in 256s. A token's sum is its own, so the bits are the
-        // same. Not on two machines (the worker is sent a block's experts once)
-        static SUB: std::sync::LazyLock<usize> =
-            std::sync::LazyLock::new(|| crate::switches::num("TORC_MOE_CACHE_SUB").unwrap_or(256));
-        if *SUB > 0 && n > 512.max(*SUB) && crate::ep::client().is_none() {
-            let nb = dm / QK;
-            let mut t0 = 0;
-            while t0 < n {
-                let k = (*SUB).min(n - t0);
-                moe_tokens_cached(
-                    w,
-                    ly,
-                    &xn[t0 * dm..(t0 + k) * dm],
-                    xq.sub(t0 * nb..(t0 + k) * nb),
-                    &mut x[t0 * dm..(t0 + k) * dm],
-                    k,
-                    &routes[t0..t0 + k],
-                    &mut prof,
-                )?;
-                t0 += k;
-            }
-            return Ok(());
-        }
-        return moe_tokens_cached(w, ly, xn, xq, x, n, &routes, &mut prof);
+        // the whole block at once, however long: the cache keeps what the block has still to ask for (ecache_own.rs
+        // plan), so an expert is read once for all of the block's tokens
+        let shared = pre.and_then(|p| p.shared).filter(|y| y.len() >= n * dm);
+        return moe_tokens_cached(w, ly, xn, xq, x, n, &routes, shared, &mut prof);
     }
-    moe_tokens_jobs(w, ly, xn, xq, x, n, gpu, &routes, 0, ne, true, &mut prof, side)
+    moe_tokens_jobs(w, ly, xn, xq, x, n, gpu, &routes, 0, ne, true, &mut prof, side, pre)
 }
 
 /// moe_tokens through the expert cache (ecache.rs), with its reads overlapped with its products. The experts go a chunk
@@ -1946,6 +2075,12 @@ fn moe_tokens_inner(
 /// shared expert, with the first chunk) are computed while the others are read, and then those. Every pair's output has
 /// its own row, and each token then adds its experts' rows in increasing expert id with the shared one last, as
 /// moe_tokens_jobs does, so the bits are the same however the waves fall.
+///
+/// The call's own experts are its plan (Weights::experts_plan), so that one chunk's misses do not evict the next
+/// chunk's residents.
+///
+/// `shared`: the shared expert's output for the n tokens where the layer's NPU graph has made it (MoePre); it is then
+/// not computed here.
 #[allow(clippy::too_many_arguments)]
 fn moe_tokens_cached(
     w: &Weights,
@@ -1955,6 +2090,7 @@ fn moe_tokens_cached(
     x: &mut [f32],
     n: usize,
     routes: &[Vec<(usize, f32)>],
+    shared: Option<&[f32]>,
     prof: &mut crate::Laps,
 ) -> Result<()> {
     let c = w.cache.as_ref().unwrap();
@@ -1981,9 +2117,10 @@ fn moe_tokens_cached(
         }
         np += users[e].len();
     }
+    let shared = shared.filter(|_| ly.shared.is_some());
     let shared_t = match &ly.shared {
-        Some(names) => Some([w.need(&names[0])?, w.need(&names[1])?, w.need(&names[2])?]),
-        None => None,
+        Some(names) if shared.is_none() => Some([w.need(&names[0])?, w.need(&names[1])?, w.need(&names[2])?]),
+        _ => None,
     };
     let sp0 = np;
     if shared_t.is_some() {
@@ -2003,11 +2140,14 @@ fn moe_tokens_cached(
         local = used.iter().copied().filter(|e| e % 2 == 0).collect();
         let mut s = cl.lock().unwrap();
         let jl: Vec<(usize, &[usize])> = remote.iter().map(|&e| (e, users[e].as_slice())).collect();
-        crate::ep::send(&mut s, ly.layer, ly.group, ly.hc, ly.gelu, n, nb, dm, xq, &jl)
-            .map_err(|e| format::Error(format!("two boxes: {e}")))?;
-        link = Some(s);
+        let sent = crate::ep::send(&mut s, ly.layer, ly.group, ly.hc, ly.gelu, n, nb, dm, xq, &jl);
+        // owed from the first byte on: a request that went out by half shuts the connection as well
+        let owed = crate::ep::Owed::new(s);
+        sent.map_err(|e| format::Error(format!("two boxes: {e}")))?;
+        link = Some(owed);
     }
     let per = c.layer_slots(ly.layer).clamp(1, 128);
+    w.experts_plan(ly.layer, &local.iter().map(|&e| e as u32).collect::<Vec<u32>>());
     let chunks: Vec<&[usize]> = local.chunks(per).collect();
     for (ci, chunk) in chunks.iter().enumerate() {
         let ids: Vec<u32> = chunk.iter().map(|&e| e as u32).collect();
@@ -2036,11 +2176,11 @@ fn moe_tokens_cached(
             &mut dall,
         );
     }
-    if let Some(mut s) = link {
+    if let Some(s) = link {
         // the worker's rows go into their pairs' places
         let pairs: usize = remote.iter().map(|&e| users[e].len()).sum();
         let mut rows = vec![0.0f32; pairs * dm];
-        crate::ep::recv(&mut s, pairs, dm, &mut rows)?;
+        s.recv(pairs, dm, &mut rows)?;
         let mut off = 0;
         for &e in &remote {
             let k = users[e].len();
@@ -2057,13 +2197,14 @@ fn moe_tokens_cached(
         for (&p, &(_, wt)) in pair_of[t].iter().zip(routes[t].iter()) {
             kops::axpy_f32(xt, wt, &dall[p * dm..(p + 1) * dm]);
         }
-        if shared_t.is_some() {
+        let own = shared_t.as_ref().map(|_| &dall[sp0 * dm..]);
+        if let Some(y) = shared.or(own) {
             let wt = match &ly.shexp_gate {
                 Some(gv) if ly.hc => crate::ops::sigmoid(crate::hc::dot_dbl(gv, &xn[t * dm..(t + 1) * dm])),
                 Some(gv) => crate::ops::sigmoid(kops::dot_f32(gv, &xn[t * dm..(t + 1) * dm])),
                 None => 1.0,
             };
-            kops::axpy_f32(xt, wt, &dall[(sp0 + t) * dm..(sp0 + t + 1) * dm]);
+            kops::axpy_f32(xt, wt, &y[t * dm..(t + 1) * dm]);
         }
     });
     prof.lap(10);
@@ -2092,12 +2233,16 @@ pub(crate) fn mats_of<'a>(pack: &'a [u8], shape: &format::Pack) -> [Mat<'a>; 3] 
 /// activations (quantised as ggml does when `hc` is set), then down, with each pair's output going into its row (g0 +
 /// i) of dall (dm wide).
 pub(crate) fn run_ejobs(hc: bool, gelu: bool, jobs: &[EJob], xq: Q8s, nb: usize, dm: usize, dall: &mut [f32]) {
-    run_ejobs_with(hc, |g, u| crate::act::glu(gelu, g, u), jobs, xq, nb, dm, dall)
+    run_ejobs_with(hc, |g: &[f32], u: &[f32], h: &mut [f32]| crate::act::glu_row(gelu, g, u, h), jobs, xq, nb, dm, dall)
 }
 
-/// run_ejobs with the hidden activation act(gate, up) of the caller's (Inkling's SITU); run_ejobs passes the GLU, so
-/// its callers make the same calls as before.
-pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
+/// The time spent in each phase of run_ejobs (TORC_PROF=1; torc-run prints them as "moe run").
+pub static RUN_NS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub const RUN_PHASES: [&str; 6] = ["gather", "pack x", "gate/up", "hidden", "pack h", "down"];
+
+/// run_ejobs with the hidden activation of the caller's (Inkling's SITU): act(gate, up, h) fills a run of h from the
+/// same runs of the two products.
+pub(crate) fn run_ejobs_with<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
     hc: bool,
     act: A,
     jobs: &[EJob],
@@ -2118,6 +2263,13 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
     if np == 0 {
         return;
     }
+    // TORC_PROF: run_ejobs's own phases (RUN_NS)
+    let mut lap = crate::Laps::start(&RUN_NS);
+    if fused_on(xq.len() / nb, || jobs.iter().map(|j| parts_of(j.toks.len())).sum()) {
+        assert!(jobs.iter().all(|j| (j.g0 + j.toks.len()) * dm <= dall.len()));
+        let work: Vec<Work> = jobs.iter().map(|j| Work { mats: j.mats, toks: &j.toks, wts: &[], row: j.g0 }).collect();
+        return experts_fused(hc, act, &work, xq, nb, dm, Out::Rows(SyncPtr::new(dall)), &mut lap, [2, 5]);
+    }
     let ffmax = jobs.iter().map(|j| j.mats[0].rows.div_ceil(QK) * QK).max().unwrap_or(QK);
     let mut rowsq = crate::scratch::q8("moe.rowsq", np * nb);
     for (ji, j) in jobs.iter().enumerate() {
@@ -2125,6 +2277,7 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
             rowsq.sub_mut((p0[ji] + i) * nb..(p0[ji] + i + 1) * nb).copy_from(xq.sub(t * nb..(t + 1) * nb));
         }
     }
+    lap.lap(0);
     const RC: usize = 16;
     let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
     for (ji, j) in jobs.iter().enumerate() {
@@ -2168,6 +2321,7 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
         nb,
         "moe.pk6x",
     );
+    lap.lap(1);
     let mut gu = crate::scratch::buf::<f32>("moe.gu", np * 2 * ffmax);
     {
         let gp = SyncPtr::new(&mut gu);
@@ -2199,6 +2353,7 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
             }
         });
     }
+    lap.lap(2);
     let pj: Vec<usize> = jobs.iter().enumerate().flat_map(|(ji, j)| std::iter::repeat_n(ji, j.toks.len())).collect();
     let fqb_of = |ji: usize| jobs[ji].mats[0].rows.div_ceil(QK);
     let mut hoff = vec![0usize; np + 1];
@@ -2214,14 +2369,13 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
             let (gt, up) =
                 (&gu[p * 2 * ffmax..p * 2 * ffmax + ff], &gu[p * 2 * ffmax + ffmax..p * 2 * ffmax + ffmax + ff]);
             let mut h = vec![0.0f32; fq];
-            for r in 0..ff {
-                h[r] = act(gt[r], up[r]);
-            }
+            act(gt, up, &mut h[..ff]);
             // SAFETY: pair p owns blocks hoff[p]..hoff[p + 1]
             let q = unsafe { hp.slice(hoff[p], fq / QK) };
             if hc { kops::q8k_quantize_gg(&h, q) } else { kops::q8k_quantize(&h, q) }
         });
     }
+    lap.lap(3);
     let mut dtasks: Vec<(usize, usize)> = Vec::new();
     for (ji, j) in jobs.iter().enumerate() {
         for r0 in (0..j.mats[2].rows).step_by(RC) {
@@ -2257,6 +2411,7 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
         0,
         "moe.pk6h",
     );
+    lap.lap(4);
     let dp = SyncPtr::new(dall);
     pool::par_for_guided(dtasks.len(), &|ti| {
         let (ji, r0) = dtasks[ti];
@@ -2288,6 +2443,305 @@ pub(crate) fn run_ejobs_with<A: Fn(f32, f32) -> f32 + Sync>(
             );
         }
     });
+    lap.lap(5);
+}
+
+/// A routed (or shared) expert in a prompt block, for experts_fused: its matrices, its tokens in order, the weight of
+/// its output for each of them (Out::Sum), and the first of its output rows (Out::Rows).
+struct Work<'a> {
+    mats: [Mat<'a>; 3],
+    toks: &'a [usize],
+    wts: &'a [f32],
+    row: usize,
+}
+
+/// Where experts_fused puts the outputs (rows of the model's width).
+enum Out {
+    /// a row for every (expert, token) pair
+    Rows(SyncPtr<f32>),
+    /// token t's row += the pair's weight x its output, the experts in the order they are given; and how many tokens
+    /// there are rows for
+    Sum(SyncPtr<f32>, usize),
+}
+
+/// Blocks of fewer tokens than this keep the step that shares every matrix out by rows: their experts have few tokens
+/// each, too few pieces to keep all the threads busy.
+const FUSE_MIN: usize = 64;
+
+/// Whether a block of n tokens goes through experts_fused: ARM with FEAT_I8MM, whose many-vector kernels take the
+/// vectors packed, and x86-64 with AVX2, whose kernels take them as they are, when the block's experts make parts
+/// enough for the threads (parts_of). A dense model's feed-forward is one expert with every token, too few parts for
+/// many threads in a short block, so its matrices are shared out by rows there.
+fn fused_on(n: usize, parts: impl Fn() -> usize) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::arch::is_aarch64_feature_detected!("i8mm") && !crate::switches::is("TORC_MOE_FUSED", "0")
+        });
+        return *ON && n >= FUSE_MIN && parts() >= PARTS_MIN * pool::get().threads;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+    {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_MOE_FUSED", "0"));
+        return *ON && n >= FUSE_MIN && parts() >= PARTS_MIN * pool::get().threads;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (n, parts);
+        false
+    }
+}
+
+/// The most tokens of one expert a task (and a kernel call) takes. A call decodes the weights once for all its tokens,
+/// so more of them are better until their hidden states and outputs no longer sit in the core's caches.
+const PART: usize = 64;
+
+/// The parts experts_fused cuts an expert with nv tokens into: whole pairs, at most PART tokens each.
+fn parts_of(nv: usize) -> usize {
+    nv.div_ceil(2).div_ceil(PART / 2)
+}
+
+/// The parts a thread there must be for that step (fused_on): with fewer, the threads do not end together.
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+const PARTS_MIN: usize = 4;
+
+/// Rows a kernel call takes: enough for the activation to run over whole registers, few enough that a part's outputs
+/// (PART x ROWS floats) stay in the first cache.
+const ROWS: usize = 64;
+
+/// Whether a task of the second sweep sums its range of the tokens' rows in a buffer of its own, where the tokens'
+/// parts of it lie side by side, and copies it back at the end, instead of in the rows, which are a model's width
+/// apart. A token is visited once an expert, with other experts' weights read in between. On ARM only; x86-64 sums in
+/// the rows.
+const OWN_SUMS: bool = cfg!(target_arch = "aarch64");
+
+/// Some of an expert's tokens: toks[i0..i0 + n] of job j, whose hidden states are blocks h0.. of the block's, and whose
+/// packed hidden states start at pk, pkk and pk6 of the three packed buffers.
+struct Part {
+    j: usize,
+    i0: usize,
+    n: usize,
+    h0: usize,
+    pk: usize,
+    pkk: usize,
+    pk6: usize,
+}
+
+/// The experts of a prompt block (the jobs, whose output rows or token sums are dm wide): each expert's tokens are cut
+/// into parts of at most PART, and
+/// 1. a task takes one part through gate, up, the activation and its rounding to 8 bits, so that everything in between
+///    stays in one core's caches;
+/// 2. a task takes a range of the output rows through every part's down, in the jobs' order, and with Out::Sum adds
+///    each output to its token's row at once (on ARM to the task's own copy of its range of the tokens' rows, see
+///    OWN_SUMS). A row's elements are thus summed by one task, in the order of the jobs, so the bits are those of
+///    adding whole rows one expert after another, whatever the threads do.
+///
+/// Every (row, token) product has the same bits however many tokens and rows a call takes (parity tests), so the
+/// outputs are those of run_ejobs and moe_tokens_jobs's row-sharing steps. lap gets the time of the two sweeps under
+/// laps[0] and laps[1].
+#[allow(clippy::too_many_arguments)]
+fn experts_fused<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
+    hc: bool,
+    act: A,
+    jobs: &[Work],
+    xq: Q8s,
+    nb: usize,
+    dm: usize,
+    out: Out,
+    lap: &mut crate::Laps,
+    laps: [usize; 2],
+) {
+    let fqb_of = |j: &Work| j.mats[0].rows.div_ceil(QK);
+    let mut parts: Vec<Part> = Vec::new();
+    let (mut h0, mut pk, mut pkk, mut pk6) = (0, 0, 0, 0);
+    for (ji, j) in jobs.iter().enumerate() {
+        let (nv, fqb, ty) = (j.toks.len(), fqb_of(j), j.mats[2].ty);
+        assert!(j.mats[2].rows == dm && j.mats[2].cols == fqb * QK && j.mats[1].rows == j.mats[0].rows);
+        // even parts of whole pairs, so that no part is left with a token or two
+        let (pairs, k) = (nv.div_ceil(2), parts_of(nv));
+        for i in 0..k {
+            let (i0, i1) = (2 * (pairs * i / k), (2 * (pairs * (i + 1) / k)).min(nv));
+            let n = i1 - i0;
+            parts.push(Part { j: ji, i0, n, h0, pk, pkk, pk6 });
+            h0 += n * fqb;
+            pk += if use_mmla_fused(ty, n) { pack_len(n, fqb) } else { 0 };
+            pkk += if use_kmm(ty, n) { packk_len(n, fqb) } else { 0 };
+            pk6 += if use_q6e(ty, n) { pack6_len(n, fqb) } else { 0 };
+        }
+    }
+    let mut h_q8 = crate::scratch::q8("moe.h_q8", h0);
+    let mut hpk = crate::scratch::buf::<Pk>("moe.pkh", pk);
+    let mut hpkk = crate::scratch::buf::<Pkk>("moe.pkkh", pkk);
+    let mut hpk6 = crate::scratch::buf::<Pk6>("moe.pk6h", pk6);
+    {
+        // the largest parts first, so that the threads come to an end together
+        let mut order: Vec<usize> = (0..parts.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(parts[i].n));
+        let hp = pool::Q8Ptr::new(h_q8.view_mut());
+        let (pp, ppk, pp6) = (SyncPtr::new(&mut hpk), SyncPtr::new(&mut hpkk), SyncPtr::new(&mut hpk6));
+        pool::par_for_dynamic(order.len(), &|oi| {
+            let p = &parts[order[oi]];
+            let (j, nv) = (&jobs[p.j], p.n);
+            let [gate, up, down] = &j.mats;
+            let mut x = crate::scratch::q8("moe.part_x", nv * nb);
+            gather_rows(xq, nb, &j.toks[p.i0..p.i0 + nv], [gate.ty, up.ty], x.view_mut());
+            let any = |used: fn(u32, usize) -> bool| used(gate.ty, nv) || used(up.ty, nv);
+            let len = |on: bool, len_of: fn(usize, usize) -> usize| if on { len_of(nv, nb) } else { 0 };
+            let mut xpk = crate::scratch::buf::<Pk>("moe.part_pk", len(any(use_mmla_fused), pack_len));
+            let mut xpkk = crate::scratch::buf::<Pkk>("moe.part_pkk", len(any(use_kmm), packk_len));
+            let mut xpk6 = crate::scratch::buf::<Pk6>("moe.part_pk6", len(any(use_q6e), pack6_len));
+            if !xpk.is_empty() {
+                pack(x.view(), nv, &mut xpk);
+            }
+            if !xpkk.is_empty() {
+                packk(x.view(), nv, &mut xpkk);
+            }
+            if !xpk6.is_empty() {
+                pack6(x.view(), nv, &mut xpk6);
+            }
+            let (ff, fqb) = (gate.rows, fqb_of(j));
+            let fq = fqb * QK;
+            let mut gu = crate::scratch::buf::<f32>("moe.part_gu", 2 * PART * ROWS);
+            let mut h = crate::scratch::buf::<f32>("moe.part_h", nv * fq);
+            for r0 in (0..ff).step_by(ROWS) {
+                let rn = ROWS.min(ff - r0);
+                let (g, u) = gu.split_at_mut(PART * ROWS);
+                for (m, y) in [(gate, &mut *g), (up, &mut *u)] {
+                    let rb = m.data.len() / m.rows;
+                    // SAFETY: rows r0..r0 + rn of m against the part's nv <= PART vectors, packed for m's type where it
+                    // takes them so; y has PART x ROWS elements, this task's own
+                    unsafe {
+                        dot_multi_rows(
+                            m.ty,
+                            &m.data[r0 * rb..(r0 + rn) * rb],
+                            rb,
+                            rn,
+                            x.view(),
+                            if use_mmla_fused(m.ty, nv) { &xpk } else { &[] },
+                            if use_q6e(m.ty, nv) { &xpk6 } else { &[] },
+                            if use_kmm(m.ty, nv) { &xpkk } else { &[] },
+                            nv,
+                            y.as_mut_ptr(),
+                            ROWS,
+                        );
+                    }
+                }
+                for v in 0..nv {
+                    let at = v * ROWS..v * ROWS + rn;
+                    act(&g[at.clone()], &u[at], &mut h[v * fq + r0..v * fq + r0 + rn]);
+                }
+            }
+            // SAFETY: the part's hidden blocks and its packed entries are this task's alone
+            let mut q = unsafe { hp.slice(p.h0, nv * fqb) };
+            for v in 0..nv {
+                let hv = &mut h[v * fq..(v + 1) * fq];
+                hv[ff..].fill(0.0);
+                kops::q8k_quantize_one(hc, reads_groups(down.ty), hv, q.sub(v * fqb..(v + 1) * fqb));
+            }
+            let q = Q8s { k: q.k, g: q.g };
+            // SAFETY: as above
+            unsafe {
+                if use_mmla_fused(down.ty, nv) {
+                    pack(q, nv, pp.slice(p.pk, pack_len(nv, fqb)));
+                }
+                if use_kmm(down.ty, nv) {
+                    packk(q, nv, ppk.slice(p.pkk, packk_len(nv, fqb)));
+                }
+                if use_q6e(down.ty, nv) {
+                    pack6(q, nv, pp6.slice(p.pk6, pack6_len(nv, fqb)));
+                }
+            }
+        });
+    }
+    lap.lap(laps[0]);
+    // the output rows in runs that get shorter towards the end (guided claims, made once: a run goes through every
+    // part, so its hidden states are read again for each)
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let (mut a, nt) = (0, pool::get().threads.max(1));
+    while a < dm {
+        let k = ((dm - a) / (2 * nt)).next_multiple_of(16).max(16).min(dm - a);
+        runs.push((a, a + k));
+        a += k;
+    }
+    pool::par_for_dynamic(runs.len(), &|ri| {
+        let (a, b) = runs[ri];
+        let mut y = crate::scratch::buf::<f32>("moe.part_gu", PART * ROWS);
+        // Out::Sum: the tokens' rows, and token t's elements a..b of them, which are summed there or in `sums`
+        let (rows, n) = match &out {
+            Out::Sum(o, n) => (Some(o), *n),
+            Out::Rows(_) => (None, 0),
+        };
+        let w = b - a;
+        // SAFETY: of a token's row, this task alone touches a..b, through one such slice at a time
+        let row = |t: usize| unsafe { rows.expect("Out::Sum").slice(t * dm + a, w) };
+        let own = OWN_SUMS && rows.is_some();
+        let mut sums = crate::scratch::buf::<f32>("moe.part_sums", if own { n * w } else { 0 });
+        for (t, s) in sums.chunks_exact_mut(w).enumerate() {
+            s.copy_from_slice(row(t));
+        }
+        for p in &parts {
+            let (j, nv) = (&jobs[p.j], p.n);
+            let (m, fqb) = (&j.mats[2], fqb_of(j));
+            let rb = m.data.len() / m.rows;
+            let x = h_q8.sub(p.h0..p.h0 + nv * fqb);
+            for r0 in (a..b).step_by(ROWS) {
+                let rn = ROWS.min(b - r0);
+                // SAFETY: rows r0..r0 + rn of down against the part's nv vectors; of a stored pair's row, and of a
+                // token's row, this task alone touches a..b
+                unsafe {
+                    let (yp, ys) = match &out {
+                        Out::Rows(o) => (o.at((j.row + p.i0) * dm + r0), dm),
+                        Out::Sum(..) => (y.as_mut_ptr(), ROWS),
+                    };
+                    dot_multi_rows(
+                        m.ty,
+                        &m.data[r0 * rb..(r0 + rn) * rb],
+                        rb,
+                        rn,
+                        x,
+                        if use_mmla_fused(m.ty, nv) { &hpk[p.pk..p.pk + pack_len(nv, fqb)] } else { &[] },
+                        if use_q6e(m.ty, nv) { &hpk6[p.pk6..p.pk6 + pack6_len(nv, fqb)] } else { &[] },
+                        if use_kmm(m.ty, nv) { &hpkk[p.pkk..p.pkk + packk_len(nv, fqb)] } else { &[] },
+                        nv,
+                        yp,
+                        ys,
+                    );
+                    if rows.is_some() {
+                        for v in 0..nv {
+                            let (t, wt) = (j.toks[p.i0 + v], j.wts[p.i0 + v]);
+                            let s = if own { &mut sums[t * w..(t + 1) * w] } else { row(t) };
+                            kops::axpy_f32(&mut s[r0 - a..r0 - a + rn], wt, &y[v * ROWS..v * ROWS + rn]);
+                        }
+                    }
+                }
+            }
+        }
+        for (t, s) in sums.chunks_exact(w).enumerate() {
+            row(t).copy_from_slice(s);
+        }
+    });
+    lap.lap(laps[1]);
+}
+
+/// Whether the kernels for weights of type ty read the activations as groups of 32 (Q8s.g: the formats with 32 weights
+/// a scale, and Q2_0); the others read the Q8_K blocks (Q8s.k). No kernel reads both.
+fn reads_groups(ty: u32) -> bool {
+    matches!(ty, 2 | 3 | 6 | 7 | 8 | 20 | 39 | 42)
+}
+
+/// The rows of xq (nb blocks each) of the given tokens, one after another, in the format the two types read. The other
+/// array keeps whatever was there: no kernel for those types looks at it.
+fn gather_rows(xq: Q8s, nb: usize, toks: &[usize], tys: [u32; 2], out: Q8m) {
+    if tys.iter().any(|&t| !reads_groups(t)) {
+        for (o, &t) in out.k.chunks_exact_mut(nb).zip(toks) {
+            o.copy_from_slice(&xq.k[t * nb..(t + 1) * nb]);
+        }
+    }
+    if tys.iter().any(|&t| reads_groups(t)) {
+        for (o, &t) in out.g.chunks_exact_mut(nb).zip(toks) {
+            o.copy_from_slice(&xq.g[t * nb..(t + 1) * nb]);
+        }
+    }
 }
 
 /// Each job's vectors packed for its Q4_K / Q5_K SMMLA tasks (use_kmm), side by side, with job ji's at
@@ -2382,6 +2836,18 @@ pub fn set_guided(on: bool) {
     GUIDED.store(on as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// One expert of a block for moe_tokens_jobs: its matrices and its tokens.
+struct Job<'a> {
+    mats: [Mat<'a>; 3],
+    toks: Vec<usize>,
+    /// each token's weight for this expert (none for the shared expert: its weights are its gates)
+    wts: Vec<f32>,
+    /// the first pair index (a pair is one token of this job)
+    p0: usize,
+    /// the routed expert's id (usize::MAX for the shared expert)
+    e: usize,
+}
+
 /// moe_tokens from the routes onwards, for the routed experts lo..hi (and the shared expert when `with_shared` is set):
 /// the jobs, their products, and each token's sum of their outputs into x, in increasing expert id.
 #[allow(clippy::too_many_arguments)]
@@ -2399,19 +2865,19 @@ fn moe_tokens_jobs(
     with_shared: bool,
     prof: &mut crate::Laps,
     side: Option<&NpuSide>,
+    pre: Option<&MoePre>,
 ) -> Result<()> {
     let g = w.layer_experts(ly.group);
     let ne = g.n_expert as usize;
     let dm = xn.len() / n;
     let nb = dm / QK;
-    let split: fn(usize, &(dyn Fn(usize) + Sync)) =
-        if n <= RUNS_MAX || guided() { pool::par_for_guided } else { pool::par_for };
     // 2. the jobs: each chosen expert with its tokens (in token order), then the shared expert with all n
-    let mut users: Vec<Vec<usize>> = vec![Vec::new(); ne];
+    let mut users: Vec<(Vec<usize>, Vec<f32>)> = vec![(Vec::new(), Vec::new()); ne];
     for (t, r) in routes.iter().enumerate() {
-        for &(e, _) in r {
+        for &(e, wt) in r {
             if (lo..hi).contains(&e) {
-                users[e].push(t);
+                users[e].0.push(t);
+                users[e].1.push(wt);
             }
         }
     }
@@ -2419,25 +2885,17 @@ fn moe_tokens_jobs(
         (Some(names), true) => Some([w.need(&names[0])?, w.need(&names[1])?, w.need(&names[2])?]),
         _ => None,
     };
-    let used_ids: Vec<u32> = users.iter().enumerate().filter(|(_, u)| !u.is_empty()).map(|(e, _)| e as u32).collect();
+    let used_ids: Vec<u32> = users.iter().enumerate().filter(|(_, u)| !u.0.is_empty()).map(|(e, _)| e as u32).collect();
     let mut slots = w.experts_of(ly.layer, ly.group, &used_ids)?.into_iter();
-    struct Job<'a> {
-        mats: [Mat<'a>; 3],
-        toks: Vec<usize>,
-        /// the first pair index (a pair is one token of this job)
-        p0: usize,
-        /// the routed expert's id (usize::MAX for the shared expert)
-        e: usize,
-    }
     let mut jobs: Vec<Job> = Vec::new();
     let mut np = 0;
-    for (e, toks) in users.into_iter().enumerate() {
+    for (e, (toks, wts)) in users.into_iter().enumerate() {
         if toks.is_empty() {
             continue;
         }
         let (slot, lay) = slots.next().expect("a pack per used expert");
         let len = toks.len();
-        jobs.push(Job { mats: mats_of(slot, lay), toks, p0: np, e });
+        jobs.push(Job { mats: mats_of(slot, lay), toks, wts, p0: np, e });
         np += len;
     }
     if prof.on() && n <= 16 {
@@ -2449,12 +2907,12 @@ fn moe_tokens_jobs(
         jobs.push(Job {
             mats: [Mat::of(&t[0]), Mat::of(&t[1]), Mat::of(&t[2])],
             toks: (0..n).collect(),
+            wts: Vec::new(),
             p0: np,
             e: usize::MAX,
         });
         np += n;
     }
-    let ffmax = jobs.iter().map(|j| j.mats[0].rows.div_ceil(QK) * QK).max().unwrap_or(QK);
     // the jobs the device takes (the routed jobs come first in increasing expert id, then the shared one)
     let mut gpu_job = vec![false; jobs.len()];
     if let Some(g) = gpu.as_mut() {
@@ -2468,14 +2926,17 @@ fn moe_tokens_jobs(
     // NPU tier (npu.rs): in a big block, the shared expert and the hot experts (at most 64, the graph's limit) run on
     // the NPU as one graph while the CPU does the other routed ones. Their outputs land in their own down_out rows at
     // the join below, so the CPU jobs' products and the combine order are unchanged
-    let mut down_out = crate::scratch::buf::<f32>("moe.down_out", np * dm);
     let mut npu_job = vec![false; jobs.len()];
     // (job, NPU ids, first staging row, rows): the shared expert reads xn and writes sh_npu; a hot expert reads its
     // tokens' rows gathered into hot_x, padded to a multiple of 32 and at least 64, with the padding zeroed
     let mut ffns: Vec<(usize, [i32; 3], usize, usize)> = Vec::new();
     // (a GELU model's experts only go there once the NPU has GEGLU: npu::set_geglu)
     let gelu_ok = !ly.gelu || crate::npu::geglu();
-    let hot = if gpu.is_some() || !gelu_ok { Vec::new() } else { crate::npu::hot(ly.layer, n) };
+    // TORC_NPU_LAYER=hot: the hot experts only ever go with a layer graph (forward.rs hc_layers_pipe), never as a graph
+    // of their own here, which would hold the NPU when the next layer graph wants it
+    static HOT_IN_GRAPH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::npu::layer_on("hot"));
+    let given = pre.is_some_and(|p| p.routes.is_some()) || *HOT_IN_GRAPH;
+    let hot = if gpu.is_some() || !gelu_ok || given { Vec::new() } else { crate::npu::hot(ly.layer, n) };
     let mut hot_rows = 0;
     let (hot_min, pad_min) = npu_hot_limits();
     prof.lap(1);
@@ -2492,11 +2953,9 @@ fn moe_tokens_jobs(
     }
     let mut hot_x = crate::scratch::buf::<f32>("moe.hot_x", hot_rows * dm);
     let mut hot_y = crate::scratch::buf::<f32>("moe.hot_y", hot_rows * dm);
-    // TORC_NPU_SHARED=0: the shared expert stays on the CPU (an A/B of the NPU's effect on the CPU's routed experts)
-    static NPU_SHARED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| crate::switches::get("TORC_NPU_SHARED").is_none_or(|v| v != "0"));
+    let pre_shared = pre.and_then(|p| p.shared).filter(|y| y.len() >= n * dm && gpu.is_none() && shared_job.is_some());
     let sh_ids = shared_job
-        .filter(|_| gpu.is_none() && gelu_ok && *NPU_SHARED)
+        .filter(|_| gpu.is_none() && gelu_ok && pre_shared.is_none())
         .and_then(|sj| crate::npu::ffn_ids(&jobs[sj].mats, n));
     // the experts' f32 rows: xn, unless the side gives its own (the router read xn)
     let xe = side.map_or(xn, |s| s.xe);
@@ -2566,7 +3025,162 @@ fn moe_tokens_jobs(
             MOE_HOT[1].fetch_add(hp as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    // the shared expert's weight for token t: its sigmoid gate
+    let gate_of = |t: usize| match &ly.shexp_gate {
+        Some(gv) if ly.hc => crate::ops::sigmoid(crate::hc::dot_dbl(gv, &xn[t * dm..(t + 1) * dm])),
+        Some(gv) => crate::ops::sigmoid(kops::dot_f32(gv, &xn[t * dm..(t + 1) * dm])),
+        None => 1.0,
+    };
+    let act = |g: &[f32], u: &[f32], h: &mut [f32]| crate::act::glu_row(ly.gelu, g, u, h);
+    // a big block (fused_on) with all its routed experts here: experts_fused, straight into the tokens' rows of x (in
+    // increasing expert id, which is the job order)
+    let fused = fused_on(n, || {
+        (0..jobs.len()).filter(|&ji| !npu_job[ji] && !gpu_job[ji]).map(|ji| parts_of(jobs[ji].toks.len())).sum()
+    });
+    if fused && gpu.is_none() && ffns.is_empty() {
+        assert!(x.len() >= n * dm);
+        let mut gates = vec![0.0f32; if shared_job.is_some() { n } else { 0 }];
+        let gp = SyncPtr::new(&mut gates);
+        // SAFETY: item t owns gate t
+        pool::par_for(if shared_job.is_some() { n } else { 0 }, &|t| unsafe { *gp.at(t) = gate_of(t) });
+        // a shared expert made elsewhere (the layer's graph, or the NPU in the graph just begun) is added last, below
+        let elsewhere = shared_job.filter(|&sj| pre_shared.is_some() || npu_job[sj]);
+        let work: Vec<Work> = jobs
+            .iter()
+            .enumerate()
+            .filter(|(ji, _)| Some(*ji) != elsewhere)
+            .map(|(ji, j)| {
+                let wts = if Some(ji) == shared_job { &gates[..] } else { &j.wts[..] };
+                Work { mats: j.mats, toks: &j.toks, wts, row: 0 }
+            })
+            .collect();
+        prof.lap(4);
+        experts_fused(ly.hc, act, &work, xq, nb, dm, Out::Sum(SyncPtr::new(x), n), prof, [5, 8]);
+        if on_npu {
+            if !crate::npu::finish() {
+                return err(format!("npu: the shared expert failed; this pass fails{}", crate::npu::after_fail()));
+            }
+            if let (Some(s), Some(_)) = (side, side_ffn) {
+                s.done.set(true);
+            }
+        }
+        prof.lap(9);
+        if elsewhere.is_some() {
+            let y: &[f32] = pre_shared.unwrap_or(&sh_npu);
+            let xp = SyncPtr::new(x);
+            pool::par_for(n, &|t| {
+                // SAFETY: item t owns token t's row of x
+                kops::axpy_f32(unsafe { xp.slice(t * dm, dm) }, gates[t], &y[t * dm..(t + 1) * dm]);
+            });
+        }
+        prof.lap(10);
+        return Ok(());
+    }
+    // every pair's output has a row of its own, added up at the end
+    let mut down_out = crate::scratch::buf::<f32>("moe.down_out", np * dm);
+    // a shared expert given (MoePre): its rows are in place, and no one computes it
+    if let (Some(sj), Some(y)) = (shared_job, pre_shared) {
+        let p0 = jobs[sj].p0;
+        down_out[p0 * dm..(p0 + n) * dm].copy_from_slice(&y[..n * dm]);
+        npu_job[sj] = true;
+    }
     let cpu_job = |ji: usize| !npu_job[ji] && !gpu_job[ji];
+    if fused {
+        let work: Vec<Work> = jobs
+            .iter()
+            .enumerate()
+            .filter(|(ji, _)| cpu_job(*ji))
+            .map(|(_, j)| Work { mats: j.mats, toks: &j.toks, wts: &[], row: j.p0 })
+            .collect();
+        prof.lap(4);
+        experts_fused(ly.hc, act, &work, xq, nb, dm, Out::Rows(SyncPtr::new(&mut down_out)), prof, [5, 8]);
+    } else {
+        jobs_by_rows(ly, &jobs, &cpu_job, shared_job, xq, n, nb, dm, np, &mut down_out, prof);
+    }
+    if let Some(g) = gpu.as_mut() {
+        // the device's outputs go into their pairs' rows
+        for (ji, j) in jobs.iter().enumerate().filter(|&(ji, _)| gpu_job[ji] && Some(ji) != shared_job) {
+            for i in 0..j.toks.len() {
+                g.take(ji, i, &mut down_out[(j.p0 + i) * dm..(j.p0 + i + 1) * dm]);
+            }
+        }
+        let p0 = jobs[shared_job.unwrap()].p0;
+        g.shared(&mut down_out[p0 * dm..(p0 + n) * dm]);
+    }
+    if on_npu {
+        if let Some(h) = helper.0.take()
+            && !h.join().unwrap_or(false)
+        {
+            return err(format!(
+                "npu: the hot experts could not be started; this pass fails{}",
+                crate::npu::after_fail()
+            ));
+        }
+        if !crate::npu::finish() {
+            return err(format!("npu: the shared and hot experts failed; this pass fails{}", crate::npu::after_fail()));
+        }
+        if let (Some(s), Some(_)) = (side, side_ffn) {
+            s.done.set(true);
+        }
+        if let (Some(sj), Some(_)) = (shared_job, sh_ids) {
+            let p0 = jobs[sj].p0;
+            down_out[p0 * dm..(p0 + n) * dm].copy_from_slice(&sh_npu[..n * dm]);
+        }
+        // each hot job's output rows (its tokens in order, then the padding) are copied to its pairs' down_out rows
+        let dp = SyncPtr::new(&mut down_out);
+        pool::par_for(ffns.len(), &|i| {
+            let (ji, _, r0, _) = ffns[i];
+            let (p0, len) = (jobs[ji].p0, jobs[ji].toks.len());
+            // SAFETY: job ji owns its pairs' down_out rows p0..p0 + len
+            unsafe { dp.slice(p0 * dm, len * dm) }.copy_from_slice(&hot_y[r0 * dm..(r0 + len) * dm]);
+        });
+    }
+    prof.lap(9);
+    // 6. each token: its experts in increasing id (the job order), then the shared one with its sigmoid gate
+    let mut pair_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (ji, j) in jobs.iter().enumerate() {
+        if Some(ji) == shared_job {
+            continue;
+        }
+        for (i, &t) in j.toks.iter().enumerate() {
+            pair_of[t].push(j.p0 + i);
+        }
+    }
+    let xp = SyncPtr::new(x);
+    pool::par_for(n, &|t| {
+        // SAFETY: item t owns token t's row of x
+        let xt = unsafe { xp.slice(t * dm, dm) };
+        for (&p, &(_, wt)) in pair_of[t].iter().zip(routes[t].iter().filter(|(e, _)| (lo..hi).contains(e))) {
+            kops::axpy_f32(xt, wt, &down_out[p * dm..(p + 1) * dm]);
+        }
+        if let Some(sj) = shared_job {
+            let p = jobs[sj].p0 + t;
+            kops::axpy_f32(xt, gate_of(t), &down_out[p * dm..(p + 1) * dm]);
+        }
+    });
+    prof.lap(10);
+    Ok(())
+}
+
+/// moe_tokens_jobs's products with every matrix shared out by rows over the threads (small blocks, and every block
+/// where fused_on says no): the CPU's jobs, each pair's output going to its row of down_out.
+#[allow(clippy::too_many_arguments)]
+fn jobs_by_rows(
+    ly: &MoeLayer,
+    jobs: &[Job],
+    cpu_job: &(dyn Fn(usize) -> bool + Sync),
+    shared_job: Option<usize>,
+    xq: Q8s,
+    n: usize,
+    nb: usize,
+    dm: usize,
+    np: usize,
+    down_out: &mut [f32],
+    prof: &mut crate::Laps,
+) {
+    let split: fn(usize, &(dyn Fn(usize) + Sync)) =
+        if n <= RUNS_MAX || guided() { pool::par_for_guided } else { pool::par_for };
+    let ffmax = jobs.iter().map(|j| j.mats[0].rows.div_ceil(QK) * QK).max().unwrap_or(QK);
     // each CPU job's input vectors, gathered side by side
     let mut rowsq = crate::scratch::q8("moe.rowsq", np * nb);
     for (_, j) in jobs.iter().enumerate().filter(|(ji, _)| cpu_job(*ji)) {
@@ -2727,7 +3341,7 @@ fn moe_tokens_jobs(
     );
     prof.lap(7);
     {
-        let dp = SyncPtr::new(&mut down_out);
+        let dp = SyncPtr::new(down_out);
         split(dtasks.len(), &|ti| {
             let (ji, r0) = dtasks[ti];
             let j = &jobs[ji];
@@ -2760,74 +3374,6 @@ fn moe_tokens_jobs(
         });
     }
     prof.lap(8);
-    if let Some(g) = gpu.as_mut() {
-        // the device's outputs go into their pairs' rows
-        for (ji, j) in jobs.iter().enumerate().filter(|&(ji, _)| gpu_job[ji] && Some(ji) != shared_job) {
-            for i in 0..j.toks.len() {
-                g.take(ji, i, &mut down_out[(j.p0 + i) * dm..(j.p0 + i + 1) * dm]);
-            }
-        }
-        let p0 = jobs[shared_job.unwrap()].p0;
-        g.shared(&mut down_out[p0 * dm..(p0 + n) * dm]);
-    }
-    if on_npu {
-        if let Some(h) = helper.0.take()
-            && !h.join().unwrap_or(false)
-        {
-            return err(format!(
-                "npu: the hot experts could not be started; this pass fails{}",
-                crate::npu::after_fail()
-            ));
-        }
-        if !crate::npu::finish() {
-            return err(format!("npu: the shared and hot experts failed; this pass fails{}", crate::npu::after_fail()));
-        }
-        if let (Some(s), Some(_)) = (side, side_ffn) {
-            s.done.set(true);
-        }
-        if let (Some(sj), Some(_)) = (shared_job, sh_ids) {
-            let p0 = jobs[sj].p0;
-            down_out[p0 * dm..(p0 + n) * dm].copy_from_slice(&sh_npu[..n * dm]);
-        }
-        // each hot job's output rows (its tokens in order, then the padding) are copied to its pairs' down_out rows
-        let dp = SyncPtr::new(&mut down_out);
-        pool::par_for(ffns.len(), &|i| {
-            let (ji, _, r0, _) = ffns[i];
-            let (p0, len) = (jobs[ji].p0, jobs[ji].toks.len());
-            // SAFETY: job ji owns its pairs' down_out rows p0..p0 + len
-            unsafe { dp.slice(p0 * dm, len * dm) }.copy_from_slice(&hot_y[r0 * dm..(r0 + len) * dm]);
-        });
-    }
-    prof.lap(9);
-    // 6. each token: its experts in increasing id (the job order), then the shared one with its sigmoid gate
-    let mut pair_of: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (ji, j) in jobs.iter().enumerate() {
-        if Some(ji) == shared_job {
-            continue;
-        }
-        for (i, &t) in j.toks.iter().enumerate() {
-            pair_of[t].push(j.p0 + i);
-        }
-    }
-    let xp = SyncPtr::new(x);
-    pool::par_for(n, &|t| {
-        // SAFETY: item t owns token t's row of x
-        let xt = unsafe { xp.slice(t * dm, dm) };
-        for (&p, &(_, wt)) in pair_of[t].iter().zip(routes[t].iter().filter(|(e, _)| (lo..hi).contains(e))) {
-            kops::axpy_f32(xt, wt, &down_out[p * dm..(p + 1) * dm]);
-        }
-        if let Some(sj) = shared_job {
-            let wt = match &ly.shexp_gate {
-                Some(gv) if ly.hc => crate::ops::sigmoid(crate::hc::dot_dbl(gv, &xn[t * dm..(t + 1) * dm])),
-                Some(gv) => crate::ops::sigmoid(kops::dot_f32(gv, &xn[t * dm..(t + 1) * dm])),
-                None => 1.0,
-            };
-            let p = jobs[sj].p0 + t;
-            kops::axpy_f32(xt, wt, &down_out[p * dm..(p + 1) * dm]);
-        }
-    });
-    prof.lap(10);
-    Ok(())
 }
 
 /// x += the block's output for one token, where xn is the token normalised (the router's input) and xq is xn as Q8.
@@ -2843,21 +3389,6 @@ pub const MOE1_PHASES: [&str; 8] = [
     "wave in RAM, reads in flight",
 ];
 pub static MOE1_NS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
-
-/// TORC_FUSE=0 runs moe_token with five pool sweeps. The default is three - the exps run on this thread, and each
-/// expert's activations are done by whichever thread finishes its last gate/up chunk - and two where waiting is safe
-/// (pool::waits_ok), with the down chunks inside the gate/up sweep, so their time then counts as gate/up.
-fn fuse() -> bool {
-    static F: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_FUSE", "0"));
-    *F
-}
-
-/// A raw output pointer shared by a group's claims (each claim writes rows no other claim does).
-#[derive(Clone, Copy)]
-struct SendPtr(*mut f32);
-// SAFETY: the claims write disjoint rows through it
-unsafe impl Send for SendPtr {}
-unsafe impl Sync for SendPtr {}
 
 /// The k experts a layer's router ranks highest for the f32 row xn (normalised with that layer's FFN norm) - the guess
 /// the expert cache reads ahead with. The logits come from dot_router spread over the threads, then a top-k.
@@ -2876,6 +3407,9 @@ pub fn predict_experts(ly: &MoeLayer, xn: &[f32], k: usize) -> Vec<u32> {
         // x86-64 with AVX2: eight rows to a register, each lane dot_dbl_f16's own sum
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
         if ly.hc && e1 - e0 == 16 {
+            if kernels::x86_512::on() {
+                return crate::hc::x86::router_rows(&ly.router[e0 * dm..], dm, xn, out);
+            }
             for h in 0..2 {
                 out[h * 8..h * 8 + 8].copy_from_slice(&crate::hc::x86::dot_dbl_f16_rows8(
                     &ly.router,
@@ -2992,7 +3526,7 @@ pub fn moe_token_with(
     let mut sh_wt = [1.0f32];
     // the router's softmax exps, where waiting is safe: the sweep's second stage, one item per 32 experts, each finding
     // the maximum itself (the same scan, so the same maximum) and writing its exps to ex, leaving the logits readable
-    let staged = fuse() && pool::waits_ok();
+    let staged = pool::waits_ok();
     let mut ex = crate::scratch::buf::<f32>("moe.ex", ne);
     {
         let rp = SyncPtr::new(&mut s.router[..ne]);
@@ -3013,6 +3547,10 @@ pub fn moe_token_with(
             // x86-64 with AVX2: eight rows to a register, each lane dot_dbl_f16's own sum
             #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
             if ly.hc && r.len() == 16 {
+                if kernels::x86_512::on() {
+                    // 16 rows, the same sums
+                    return crate::hc::x86::router_rows(&ly.router[e0 * dm..], dm, xn, r);
+                }
                 for h in 0..2 {
                     r[h * 8..h * 8 + 8].copy_from_slice(&crate::hc::x86::dot_dbl_f16_rows8(
                         &ly.router,
@@ -3064,19 +3602,10 @@ pub fn moe_token_with(
     // the exps (each is the same call on any thread, and 256 of them cost less than a pool sweep), then summed in order
     if staged && !r32 {
         r[..ne].copy_from_slice(&ex);
-    } else if fuse() {
+    } else {
         for v in r[..ne].iter_mut() {
             *v = (*v - mx).exp();
         }
-    } else {
-        let rp = SyncPtr::new(&mut r[..ne]);
-        pool::par_for(ne.div_ceil(32), &|i| {
-            let e0 = i * 32;
-            // SAFETY: item i owns entries e0..e0 + 32
-            for v in unsafe { rp.slice(e0, 32.min(ne - e0)) } {
-                *v = (*v - mx).exp();
-            }
-        });
     }
     let mut pairs = match sigmoid_pairs {
         Some(p) => p,
@@ -3199,7 +3728,6 @@ pub fn moe_token_with(
     let per_job = 2 * ffmax / grc;
     let done: Vec<std::sync::atomic::AtomicUsize> =
         (0..job_count).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
-    let fused = fuse();
     let dp = SyncPtr::new(dflat);
     // a down chunk: rows r0..r0 + drc of the job's down matrix over its quantised activations
     let down = |job: usize, r0: usize| {
@@ -3215,28 +3743,19 @@ pub fn moe_token_with(
     // where waiting is safe, the down chunks ride along in the gate/up sweep after its own chunks. Each one spins until
     // its own job's activations are made (every gate/up chunk of the job done, then hidden), not until the whole sweep
     // is done
-    let flow = fused && pool::waits_ok();
+    let flow = pool::waits_ok();
     let ready: Vec<std::sync::atomic::AtomicUsize> =
         (0..job_count).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
     // the jobs of a wave: their gate/up chunks (and, when flowing, their down chunks) in one sweep of the pool
     let dpj = dm / drc;
-    // TORC_MOE_DYN: how the wave's chunks are dealt out. 0 (the default) uses par_for, thread t taking
-    // every T-th chunk; 1 is dynamic (each thread claims the next chunk); 2 uses guided runs. Any order is safe for the
-    // flowing down chunks, because every gate/up chunk has a lower index than every down chunk, so it is claimed (and
-    // running) first. Each chunk writes its own rows, so the bits are the same.
-    static DYN: std::sync::LazyLock<u8> =
-        std::sync::LazyLock::new(|| crate::switches::num("TORC_MOE_DYN").unwrap_or(0));
-    let deal: fn(usize, &(dyn Fn(usize) + Sync)) = match *DYN {
-        1 => pool::par_for_dynamic,
-        2 => pool::par_for_guided,
-        _ => pool::par_for,
-    };
     let sweep = |jl: &[usize]| {
         let n_gu = jl.len() * per_job;
-        deal(n_gu + if flow { jl.len() * dpj } else { 0 }, &|ci| {
+        pool::par_for_token_flow(n_gu + if flow { jl.len() * dpj } else { 0 }, &|ci| {
             if ci >= n_gu {
                 let (job, d) = (jl[(ci - n_gu) / dpj], (ci - n_gu) % dpj);
-                pool::wait_for(&ready[job], 1);
+                if ready[job].load(std::sync::atomic::Ordering::Acquire) < 1 {
+                    pool::wait_reading(&ready[job], 1, mats[job][2].reads(d * drc, drc));
+                }
                 return down(job, d * drc);
             }
             let job = jl[ci / per_job];
@@ -3253,100 +3772,27 @@ pub fn moe_token_with(
             }
             // the last of a job's chunks to finish makes its activations (AcqRel makes every other chunk's rows
             // visible)
-            if fused && done[job].fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1 == per_job {
+            if done[job].fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1 == per_job {
                 hidden(job);
                 // Release: the activations become visible to the down chunks that see this
                 ready[job].store(1, std::sync::atomic::Ordering::Release);
             }
         });
-        if !fused {
-            pool::par_for(jl.len(), &|i| hidden(jl[i]));
-        }
         if !flow {
             pool::par_for(jl.len() * dpj, &|i| down(jl[i / dpj], i % dpj * drc));
         }
     };
-    // TORC_MOE_JG=1 uses a guided group schedule: the wave's gate and up matrices as one group of their real rows (not
-    // the padded width), claimed in guided chunks of 1/(2T) of what is left, 16..256 rows; then the activations; then
-    // the down matrices as a second such group. Each row is the same dot product, so the bits are the same.
-    static JG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_MOE_JG"));
-    let group = |tasks: &[(usize, usize, usize, SendPtr)]| {
-        // (job, matrix, rows, out): the rows of matrix `which` of the job, with out its first output row
-        let mut first = Vec::with_capacity(tasks.len() + 1);
-        first.push(0usize);
-        for t in tasks {
-            first.push(first.last().unwrap() + t.2);
-        }
-        let total = *first.last().unwrap();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let nt = pool::get().threads.max(1);
-        pool::par_for(nt, &|_| {
-            let mut t = 0usize;
-            loop {
-                let seen = next.load(std::sync::atomic::Ordering::Relaxed);
-                if seen >= total {
-                    break;
-                }
-                let c = ((total - seen) / (2 * nt)).clamp(16, 256);
-                let g0 = next.fetch_add(c, std::sync::atomic::Ordering::Relaxed);
-                if g0 >= total {
-                    break;
-                }
-                let g1 = (g0 + c).min(total);
-                let mut g = g0;
-                while g < g1 {
-                    while first[t + 1] <= g {
-                        t += 1;
-                    }
-                    let (job, which, _, _) = tasks[t];
-                    let r0 = g - first[t];
-                    let end = first[t + 1].min(g1);
-                    let nr = end - g;
-                    let m = &mats[job][which];
-                    let rb = m.data.len() / m.rows;
-                    let x: Q8s = if which == 2 {
-                        // SAFETY: the job's activations are made (after the gate/up group)
-                        unsafe { hp.part(job * ffmax / QK, m.cols / QK) }
-                    } else {
-                        xq
-                    };
-                    // SAFETY: rows r0..r0 + nr of this task's output belong to this claim alone
-                    let ys = unsafe { std::slice::from_raw_parts_mut(tasks[t].3.0.add(r0), nr) };
-                    dot_rows(m.ty, &m.data[r0 * rb..(r0 + nr) * rb], rb, x, ys);
-                    g = end;
-                }
-            }
-        });
-    };
-    let sweep_jg = |jl: &[usize]| {
-        let mut t1 = Vec::with_capacity(2 * jl.len());
-        for &j in jl {
-            for which in 0..2 {
-                // SAFETY: job j's gate (or up) rows start at gu[j * 2 * ffmax (+ ffmax)]
-                t1.push((j, which, mats[j][which].rows, SendPtr(unsafe { gp.at(j * 2 * ffmax + which * ffmax) })));
-            }
-        }
-        group(&t1);
-        pool::par_for(jl.len(), &|i| hidden(jl[i]));
-        // SAFETY: job j's down rows start at dflat[j * dm]
-        let t2: Vec<_> = jl.iter().map(|&j| (j, 2, mats[j][2].rows, SendPtr(unsafe { dp.at(j * dm) }))).collect();
-        group(&t2);
-    };
     // wave 1 is the experts already in RAM plus the shared one; then the reads are finished; wave 2 is the rest. Each
     // job's output has its own row, summed below in the fixed order, so the waves cannot change the bits
     let (w1, w2): (Vec<usize>, Vec<usize>) = (0..job_count).partition(|&j| j >= slots.len() || inram[j]);
-    if *JG {
-        sweep_jg(&w1)
-    } else {
-        sweep(&w1)
-    }
+    sweep(&w1);
     // the wave's time is split by whether this layer has reads in flight (TORC_PROF), separating the I/O's cost to the
     // compute from the slots' own
     prof.lap(if w2.is_empty() { 2 } else { 7 });
     w.experts_settle()?;
     prof.lap(4);
     if !w2.is_empty() {
-        if *JG { sweep_jg(&w2) } else { sweep(&w2) }
+        sweep(&w2);
     }
     prof.lap(6);
     let outs: Vec<&[f32]> = dflat.chunks_exact(dm).collect();
@@ -3372,13 +3818,14 @@ pub fn moe_token_with(
     Ok(())
 }
 
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// TORC_KLAY_HEAD's path: a Q6_K matrix with a laid-out copy (repack::register_many_klay) must give
     /// apply_group_multi the same bits as an unregistered copy of it (q6_lay_matmul for 1-3 vectors and gemm_q6_lay
     /// from 4, against q6k_dot_rows / q6k_matmul), from 1 to 9 vectors.
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn laid_out_q6_same_bits() {
         laid_out_same_bits(14, 210, 208);
@@ -3386,13 +3833,243 @@ mod tests {
 
     /// The layers' own Q3_K matrices with TORC_KLAY (weights::klay_dense_mats): q3k_lay_matmul for 1-3 vectors and
     /// gemm_q3_lay from 4 give the bits of q3k_matmul over an unregistered copy, from 1 to 9 vectors.
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn laid_out_q3_same_bits() {
         laid_out_same_bits(11, 110, 108);
     }
 
+    /// IQ4_NL with a laid-out copy: x4_matmul for 1-3 vectors and gemm_x4 from 4 give the bits of iq4nl_dot_rows /
+    /// iq4nl_matmul / gemm_mmla_packed over an unregistered copy.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn laid_out_iq4nl_same_bits() {
+        laid_out_same_bits(20, 18, 0);
+    }
+
+    /// gather_rows leaves the array a type does not read as it was: with that array full of garbage, every type's
+    /// products keep their bits, at every vector count that picks a different kernel.
+    #[test]
+    fn products_read_one_format() {
+        let _one = crate::pool::one_caller();
+        let (rows, nb) = (32usize, 2usize);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for ty in [2u32, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23, 29, 39, 42] {
+            let (bs, qk) = kernels::dequant::block_geometry(ty).expect("a known type");
+            let rb = nb * QK / qk * bs;
+            // small bytes throughout: whatever field they land in, no scale is infinite or NaN
+            let w: Vec<u8> = (0..rows * rb).map(|_| next() as u8 & 0x3f).collect();
+            for nv in [1usize, 2, 3, 4, 5, 9, 16, 17, 40] {
+                let xf: Vec<f32> =
+                    (0..nv * nb * QK).map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect();
+                let mut all = Q8::new(nv * nb);
+                for v in 0..nv {
+                    let r = v * nb * QK..(v + 1) * nb * QK;
+                    kernels::q8k_quantize(&xf[r], all.sub_mut(v * nb..(v + 1) * nb));
+                }
+                let toks: Vec<usize> = (0..nv).collect();
+                let mut one = Q8::new(nv * nb);
+                for b in one.k.iter_mut() {
+                    (b.d, b.qs, b.bsums) = (7.0, [99; QK], [-321; 16]);
+                }
+                for b in one.g.iter_mut() {
+                    (b.d, b.qs, b.sums) = ([7.0; 8], [99; QK], [-321; 8]);
+                }
+                gather_rows(all.view(), nb, &toks, [ty, ty], one.view_mut());
+                let (mut a, mut b) = (vec![0f32; nv * rows], vec![0f32; nv * rows]);
+                let m = || Mat { ty, rows, cols: nb * QK, data: &w };
+                apply_group_multi(&mut [(m(), &mut a[..])], all.view(), nv);
+                apply_group_multi(&mut [(m(), &mut b[..])], one.view(), nv);
+                assert!(a.iter().any(|v| *v != 0.0), "type {ty}: all products zero");
+                assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "type {ty} nv {nv}");
+            }
+        }
+    }
+
+    /// x86-64: dot_multi_rows and dot_rows give the row kernels' bits for row counts that leave some rows over from the
+    /// kernels with 16 (rows16) and 8 rows in the lanes, on both sides of every type's thresholds.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+    #[test]
+    fn x86_left_over_rows_same_bits() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let nb = 2;
+        for ty in [2u32, 3, 6, 7, 8, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23, 29, 39] {
+            let (bs, qk) = kernels::dequant::block_geometry(ty).expect("a known type");
+            let rb = nb * QK / qk * bs;
+            for rows in [5usize, 21, 47] {
+                // random bytes, with a small scale in each block (IQ1_M's and MXFP4's in their own form)
+                let mut w: Vec<u8> = (0..rows * rb).map(|_| next() as u8).collect();
+                for blk in w.chunks_exact_mut(bs) {
+                    let o = match ty {
+                        11 => 108,
+                        14 => 208,
+                        _ => 0,
+                    };
+                    match ty {
+                        29 => (0..4).for_each(|i| blk[49 + 2 * i] = blk[49 + 2 * i] & 15 | [0, 0, 0xc0, 0x10][i]),
+                        39 => blk[0] = 118,
+                        _ => blk[o..o + 2].copy_from_slice(&0x1c00u16.to_le_bytes()),
+                    }
+                    if matches!(ty, 3 | 7 | 12 | 13) {
+                        blk[2..4].copy_from_slice(&0x9800u16.to_le_bytes());
+                    }
+                }
+                for nv in [1usize, 2, 4, 5, 9, 17] {
+                    let mut xq = Q8::new(nv * nb);
+                    for v in 0..nv {
+                        let x: Vec<f32> = (0..nb * QK).map(|_| (next() >> 40) as f32 / 8e6 - 1.0).collect();
+                        kernels::q8k_quantize(&x, xq.sub_mut(v * nb..(v + 1) * nb));
+                    }
+                    let (x, ys) = (xq.view(), rows + 1);
+                    let (mut want, mut got) = (vec![0f32; nv * ys], vec![0f32; nv * ys]);
+                    // SAFETY: the build's target features; w holds the rows, x nv vectors, want and got nv x ys
+                    unsafe {
+                        if ty == 2 {
+                            kernels::x86::q4_0_dot_multi(&w, rb, rows, x.g, nv, want.as_mut_ptr(), ys);
+                        } else {
+                            kernels::x86mm::matmul(ty, &w, rb, rows, x, nv, want.as_mut_ptr(), ys);
+                        }
+                        dot_multi_rows(ty, &w, rb, rows, x, &[], &[], &[], nv, got.as_mut_ptr(), ys);
+                    }
+                    let bits = |y: &[f32]| y.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
+                    assert!(want.iter().all(|f| f.is_finite()) && want[..rows].iter().any(|&f| f != 0.0));
+                    assert_eq!(bits(&got), bits(&want), "type {ty}, {rows} rows, {nv} vectors");
+                    if nv == 1 {
+                        dot_rows(ty, &w, rb, x, &mut got[..rows]);
+                        assert_eq!(bits(&got), bits(&want), "type {ty}, {rows} rows, dot_rows");
+                    }
+                }
+            }
+        }
+    }
+
+    /// experts_fused gives the bits of one token at a time through dot_rows: each pair's stored output, and each
+    /// token's sum in the order of the experts. The token counts fall on both sides of the kernels' thresholds and of
+    /// PART, and one of the shapes has a hidden width that is not a multiple of 256.
+    #[test]
+    fn fused_same_bits() {
+        let _one = crate::pool::one_caller();
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let (n, dm) = (201usize, 512usize);
+        let nb = dm / QK;
+        let xf: Vec<f32> = (0..n * dm).map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect();
+        let mut xq = Q8::new(n * nb);
+        for t in 0..n {
+            kernels::q8k_quantize(&xf[t * dm..(t + 1) * dm], xq.sub_mut(t * nb..(t + 1) * nb));
+        }
+        let types = [(16u32, 21u32), (21, 21), (22, 18), (17, 17), (29, 16), (18, 23), (12, 12), (13, 14), (11, 11)];
+        let types = types.into_iter().chain([(2, 3), (8, 8), (20, 7), (39, 39), (6, 2), (12, 8), (2, 12)]);
+        for (i, (gty, dty)) in types.enumerate() {
+            let (ff, hc, gelu) = ([256usize, 320][i % 2], i % 3 != 0, i % 5 == 4);
+            let fq = ff.div_ceil(QK) * QK;
+            let mut mat = |ty: u32, rows: usize, cols: usize| -> Vec<u8> {
+                let (bs, qk) = kernels::dequant::block_geometry(ty).expect("a known type");
+                // random bytes, with a small scale of either sign in each block's fp16 fields (2^-14..2^-9): the hidden
+                // states of a K-quant must stay under what an fp16 group scale holds (q8k_quantize_gg)
+                let mut w: Vec<u8> = (0..rows * (cols / qk) * bs).map(|_| next() as u8).collect();
+                let at: &[usize] = match ty {
+                    3 | 7 | 12 | 13 => &[0, 2],
+                    11 => &[108],
+                    14 => &[208],
+                    29 | 39 => &[],
+                    _ => &[0],
+                };
+                for blk in w.chunks_exact_mut(bs) {
+                    let mut scale = || (next() as u16 & 0x83ff) | ((next() % 5 + 1) as u16) << 10;
+                    for &o in at {
+                        blk[o..o + 2].copy_from_slice(&scale().to_le_bytes());
+                    }
+                    if ty == 29 {
+                        // IQ1_M: the scale's four nibbles are the top nibbles of the four scale words
+                        let h = scale();
+                        (0..4).for_each(|i| blk[49 + 2 * i] = blk[49 + 2 * i] & 15 | ((h >> (4 * i)) as u8 & 15) << 4);
+                    }
+                    if ty == 39 {
+                        // MXFP4: the scale is an exponent, 2^(e - 127)
+                        blk[0] = 118 + (blk[0] & 7);
+                    }
+                }
+                w
+            };
+            // the tokens of each expert: all, a run past PART, a few, one, none at all
+            let toks: Vec<Vec<usize>> = vec![
+                (0..n).collect(),
+                (3..3 + PART + 2).collect(),
+                vec![5, 9, 40],
+                vec![7],
+                Vec::new(),
+                (0..n).step_by(9).collect(),
+            ];
+            let data: Vec<[Vec<u8>; 3]> =
+                toks.iter().map(|_| [mat(gty, ff, dm), mat(gty, ff, dm), mat(dty, dm, fq)]).collect();
+            let wts: Vec<Vec<f32>> = toks
+                .iter()
+                .enumerate()
+                .map(|(e, t)| t.iter().map(|&t| 0.1 + (t * 7 + e) as f32 * 0.01).collect())
+                .collect();
+            let act = |g: &[f32], u: &[f32], h: &mut [f32]| crate::act::glu_row(gelu, g, u, h);
+            let (mut rows, mut sums) = (Vec::new(), xf.clone());
+            let mut work = Vec::new();
+            for (e, d) in data.iter().enumerate() {
+                let mats = [
+                    Mat { ty: gty, rows: ff, cols: dm, data: &d[0] },
+                    Mat { ty: gty, rows: ff, cols: dm, data: &d[1] },
+                    Mat { ty: dty, rows: dm, cols: fq, data: &d[2] },
+                ];
+                work.push(Work { mats, toks: &toks[e], wts: &wts[e], row: rows.len() / dm });
+                for (&t, &wt) in toks[e].iter().zip(&wts[e]) {
+                    let one = |m: &Mat, x: Q8s| {
+                        let mut y = vec![0.0f32; m.rows];
+                        dot_rows(m.ty, m.data, m.data.len() / m.rows, x, &mut y);
+                        y
+                    };
+                    let x = xq.sub(t * nb..(t + 1) * nb);
+                    let (g, u) = (one(&mats[0], x), one(&mats[1], x));
+                    let mut h: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| crate::act::glu(gelu, g, u)).collect();
+                    h.resize(fq, 0.0);
+                    let mut hq = Q8::new(fq / QK);
+                    if hc {
+                        kops::q8k_quantize_gg(&h, hq.view_mut())
+                    } else {
+                        kops::q8k_quantize(&h, hq.view_mut())
+                    }
+                    let y = one(&mats[2], hq.view());
+                    kops::axpy_f32(&mut sums[t * dm..(t + 1) * dm], wt, &y);
+                    rows.extend(y);
+                }
+            }
+            assert!(rows.iter().all(|v| v.is_finite()) && rows.iter().any(|v| *v != 0.0), "types {gty} {dty}");
+            let (mut r, mut x) = (vec![f32::NAN; rows.len()], xf.clone());
+            let mut lap = crate::Laps::start(&RUN_NS);
+            experts_fused(hc, act, &work, xq.view(), nb, dm, Out::Rows(SyncPtr::new(&mut r)), &mut lap, [2, 5]);
+            experts_fused(hc, act, &work, xq.view(), nb, dm, Out::Sum(SyncPtr::new(&mut x), n), &mut lap, [2, 5]);
+            let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(same(&r, &rows), "types {gty} {dty}: stored outputs");
+            assert!(same(&x, &sums), "types {gty} {dty}: sums");
+        }
+    }
+
     /// A matrix of type ty (blocks of bs bytes, the fp16 scale at byte d_at) registered laid out against an
     /// unregistered copy, through apply_group_multi.
+    #[cfg(target_arch = "aarch64")]
     fn laid_out_same_bits(ty: u32, bs: usize, d_at: usize) {
         if !crate::repack::klay_on() {
             return;
@@ -3407,7 +4084,8 @@ mod tests {
             s ^= s << 17;
             s
         };
-        let mut w = vec![0u8; rows * nb * bs];
+        let (_, qk) = kernels::dequant::block_geometry(ty).expect("a known type");
+        let mut w = vec![0u8; rows * cols / qk * bs];
         for b in w.iter_mut() {
             *b = next() as u8;
         }
@@ -3419,7 +4097,7 @@ mod tests {
         let plain = w.clone();
         let w: &'static [u8] = Vec::leak(w);
         crate::repack::register_many_klay(&[(w, rows, cols, ty)]);
-        for nv in 1..=9 {
+        for nv in (1..=9).chain([16, 17, 40]) {
             let xf: Vec<f32> = (0..nv * cols).map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect();
             let mut xq = Q8::new(nv * nb);
             for v in 0..nv {

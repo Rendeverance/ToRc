@@ -56,6 +56,7 @@ function primerEditor(primer) {
   const text = el('textarea', 'primer-text');
   text.value = primer.text;
   text.placeholder = 'Write the primer here, or load one from a file.';
+  text.setAttribute('aria-label', 'The primer');
 
   const load = el('button', 'btn', 'Load from a file');
   load.onclick = async () => {
@@ -69,7 +70,8 @@ function primerEditor(primer) {
   const save = el('button', 'btn primary', primer.id ? 'Save' : 'Add');
   save.onclick = async () => {
     if (!name.value.trim() || !text.value.trim()) return toast('A primer needs a name and some text');
-    await window.torc.primerPut({ id: primer.id, name: name.value.trim(), text: text.value });
+    const r = await window.torc.primerPut({ id: primer.id, name: name.value.trim(), text: text.value });
+    if (!r.ok) return toast(`The primer was not saved: ${r.error}`);
     S.primers = await window.torc.primers();
     openPrimers();
     renderPane();

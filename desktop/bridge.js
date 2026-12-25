@@ -6,9 +6,10 @@
     'chats', 'chatGet', 'chatPut', 'chatDel', 'primers', 'primerPut', 'primerDel', 'tools', 'mcp', 'tfHave',
     'tfLatest', 'tfInstall', 'tfUninstall', 'tfManage', 'addresses', 'mcpDiscover', 'tfPlace', 'ggufCheck',
     'modelArch', 'saveText', 'engineSettings', 'engineSettingsSet', 'openStatus', 'readImage', 'openFile',
-    'visionFile',
+    'visionFile', 'updateCheck', 'updateInstall', 'updateRestart', 'updateTidy', 'closing', 'npuLibrary',
+    'openGeniex',
   ];
-  const EVENTS = ['delta', 'tooluse', 'log', 'state', 'joblog', 'ask'];
+  const EVENTS = ['delta', 'tooluse', 'log', 'state', 'joblog', 'ask', 'close'];
   const tauri = () => window.__TAURI__;
   const api = {
     stop: () => tauri().core.invoke('stop'),

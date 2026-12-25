@@ -71,6 +71,18 @@ pub fn glu(gelu: bool, gate: f32, up: f32) -> f32 {
     (if gelu { gelu_tanh(gate) } else { silu(gate) }) * up
 }
 
+/// glu over a run of elements: h[i] = glu(gelu, gate[i], up[i]). The choice is made outside the loops, so that each is
+/// vectorised.
+pub fn glu_row(gelu: bool, gate: &[f32], up: &[f32], h: &mut [f32]) {
+    assert!(gate.len() == h.len() && up.len() == h.len());
+    let gu = gate.iter().zip(up);
+    if gelu {
+        h.iter_mut().zip(gu).for_each(|(h, (&g, &u))| *h = gelu_tanh(g) * u);
+    } else {
+        h.iter_mut().zip(gu).for_each(|(h, (&g, &u))| *h = silu(g) * u);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +131,20 @@ mod tests {
         assert!(silu(-1e4).abs() < 1e-30 && gelu_tanh(-1e4).abs() < 1e-30);
         assert_eq!(gelu_tanh(1e4), 1e4);
     }
+
+    #[test]
+    fn glu_row_same_bits() {
+        let g: Vec<f32> = (0..203).map(|i| (i as f32 - 100.0) * 1.37).collect();
+        let u: Vec<f32> = (0..203).map(|i| (i as f32 * 0.7).sin()).collect();
+        for gelu in [false, true] {
+            for n in [0, 1, 3, 16, 64, 203] {
+                let mut h = vec![0.0f32; n];
+                glu_row(gelu, &g[..n], &u[..n], &mut h);
+                assert!((0..n).all(|i| h[i].to_bits() == glu(gelu, g[i], u[i]).to_bits()), "gelu {gelu}, {n}");
+            }
+        }
+    }
+
     /// cargo test --release -p torc-model --lib act::tests::bench_glu -- --ignored --nocapture
     /// ns an element of the SwiGLU loop the experts run (rows of 640, gate values spread as a model's are), and of
     /// expf alone, on one thread.

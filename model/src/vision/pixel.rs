@@ -33,7 +33,7 @@ pub fn decode(bytes: &[u8]) -> Result<Pixmap, String> {
     if bytes.starts_with(&[0xFF, 0xD8]) {
         return jpeg_decode(bytes);
     }
-    Err("decode: the bytes start with neither the png signature nor a jpeg soi marker".to_string())
+    Err("this picture is neither a JPEG nor a PNG (a WebP or a GIF, say): save it as one of those".to_string())
 }
 
 impl Pixmap {
@@ -568,17 +568,18 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }) as u8
 }
 
-/// Decodes a png. Non-interlaced only; colour types gray, rgb, palette and rgba at bit depth 8 or 16 (a 16-bit
-/// sample keeps only its high byte: the vision towers this feeds consume 8 bits and nothing else needs the low
-/// one). tRNS and gray+alpha are an Err: the pipeline carries no alpha. RGBA drops its alpha outright rather than
-/// compositing over white, because the upload is treated as opaque and compositing would change the pixels the
-/// model sees.
+/// The seven passes of an interlaced png (adam7): each one's first column and row, and its steps.
+const ADAM7: [(usize, usize, usize, usize); 7] =
+    [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+
+/// Decodes a png of any colour type, bit depth and interlacing (a 16-bit sample keeps only its high byte: the vision
+/// towers this feeds consume 8 bits and nothing else needs the low one). Transparency (an alpha channel or a tRNS
+/// chunk) is dropped rather than composited, as llama.cpp's stb_image and the models' own preprocessing do.
 fn png_decode(b: &[u8]) -> Result<Pixmap, String> {
     let mut pos = 8usize;
     let mut ihdr: Option<(u32, u32, u8, u8, u8, u8, u8)> = None;
     let mut plte: Vec<u8> = Vec::new();
     let mut idat: Vec<u8> = Vec::new();
-    let mut saw_trns = false;
     let mut saw_iend = false;
     while pos + 12 <= b.len() {
         let len = u32::from_be_bytes([b[pos], b[pos + 1], b[pos + 2], b[pos + 3]]) as usize;
@@ -620,12 +621,11 @@ fn png_decode(b: &[u8]) -> Result<Pixmap, String> {
                 }
                 idat.extend_from_slice(data); // the spec allows idat split over any number of chunks
             }
-            b"tRNS" => saw_trns = true,
             b"IEND" => {
                 saw_iend = true;
                 break;
             }
-            _ => {} // ancillary chunks (tEXt, gAMA, ...) carry nothing this decoder needs
+            _ => {} // ancillary chunks (tRNS, tEXt, gAMA, ...) carry nothing this decoder needs
         }
     }
     let Some((w, h, depth, ctype, comp_method, filter_method, interlace)) = ihdr else {
@@ -640,8 +640,8 @@ fn png_decode(b: &[u8]) -> Result<Pixmap, String> {
     if (w as u64) * (h as u64) > MAX_PIXELS {
         return Err(format!("png: {} pixels is above the {MAX_PIXELS} pixel cap", w as u64 * h as u64));
     }
-    if interlace != 0 {
-        return Err("png: interlaced (adam7) images are not supported".to_string());
+    if interlace > 1 {
+        return Err(format!("png: interlace method {interlace} is not one the spec defines"));
     }
     if comp_method != 0 {
         return Err(format!("png: compression method {comp_method} is not the deflate method the spec defines"));
@@ -649,22 +649,17 @@ fn png_decode(b: &[u8]) -> Result<Pixmap, String> {
     if filter_method != 0 {
         return Err(format!("png: filter method {filter_method} is not the adaptive-filter method"));
     }
-    if depth != 8 && depth != 16 {
-        return Err(format!("png: bit depth {depth} is not supported (only 8 and 16)"));
-    }
-    let channels = match ctype {
-        0 => 1,
-        2 => 3,
-        3 => 1,
-        6 => 4,
-        4 => return Err("png: gray with alpha (colour type 4) is not read: the pipeline carries no alpha".to_string()),
-        _ => return Err(format!("png: colour type {ctype} is not a type this decoder reads")),
+    // the channels, and the bit depths the spec allows with them
+    let (channels, depths): (usize, &[u8]) = match ctype {
+        0 => (1, &[1, 2, 4, 8, 16]),
+        2 => (3, &[8, 16]),
+        3 => (1, &[1, 2, 4, 8]),
+        4 => (2, &[8, 16]),
+        6 => (4, &[8, 16]),
+        _ => return Err(format!("png: colour type {ctype} is not one the spec defines")),
     };
-    if ctype == 3 && depth == 16 {
-        return Err("png: a palette image cannot have bit depth 16".to_string());
-    }
-    if saw_trns {
-        return Err("png: a tRNS chunk carries transparency the pipeline does not keep".to_string());
+    if !depths.contains(&depth) {
+        return Err(format!("png: colour type {ctype} cannot have bit depth {depth}"));
     }
     if ctype == 3 {
         if plte.is_empty() {
@@ -678,65 +673,75 @@ fn png_decode(b: &[u8]) -> Result<Pixmap, String> {
         return Err("png: the image has no IDAT data".to_string());
     }
 
-    let bps = (depth / 8) as usize;
-    let bpp = channels * bps;
-    let (w, h) = (w as usize, h as usize);
-    let rowlen = w * bpp;
-    let want = h * (rowlen + 1);
-    let raw = inflate(&idat, want)?;
-
-    // unfilter the scanlines: filter byte then row bytes, every row against the one above it
-    let mut px = vec![0u8; h * rowlen];
-    for y in 0..h {
-        let ftype = raw[y * (rowlen + 1)];
-        if ftype > 4 {
-            return Err(format!("png: unknown scanline filter type {ftype}"));
-        }
-        let (prev_area, cur) = px.split_at_mut(y * rowlen);
-        let up: Option<&[u8]> = if y > 0 { Some(&prev_area[(y - 1) * rowlen..y * rowlen]) } else { None };
-        let src = &raw[y * (rowlen + 1) + 1..(y + 1) * (rowlen + 1)];
-        for i in 0..rowlen {
-            let left = if i >= bpp { cur[i - bpp] } else { 0 };
-            let upb = up.map_or(0, |u| u[i]);
-            let upleft = up.map_or(0, |u| if i >= bpp { u[i - bpp] } else { 0 });
-            cur[i] = match ftype {
-                0 => src[i],
-                1 => src[i].wrapping_add(left),
-                2 => src[i].wrapping_add(upb),
-                3 => src[i].wrapping_add(((left as u16 + upb as u16) / 2) as u8),
-                _ => src[i].wrapping_add(paeth(left, upb, upleft)),
-            };
-        }
-    }
-
-    // to rgb (16-bit samples are big endian; the high byte sits at the sample start and is the one kept)
+    let (w, h, bits) = (w as usize, h as usize, depth as usize);
+    // the filters look back one whole pixel, or one byte where a pixel is smaller
+    let bpp = (channels * bits / 8).max(1);
+    // each pass is an image of its own, its rows filtered against each other: (first column, first row, column step,
+    // row step, its width, its height, its bytes a row)
+    let whole = [(0, 0, 1, 1)];
+    let passes: Vec<_> = (if interlace == 1 { &ADAM7[..] } else { &whole[..] })
+        .iter()
+        .map(|&(x0, y0, dx, dy)| {
+            let (pw, ph) = (w.saturating_sub(x0).div_ceil(dx), h.saturating_sub(y0).div_ceil(dy));
+            (x0, y0, dx, dy, pw, ph, (pw * channels * bits).div_ceil(8))
+        })
+        .filter(|p| p.4 > 0 && p.5 > 0)
+        .collect();
+    let mut raw = inflate(&idat, passes.iter().map(|p| p.5 * (p.6 + 1)).sum())?;
     let mut rgb = vec![0u8; w * h * 3];
-    for (i, out) in rgb.chunks_exact_mut(3).enumerate() {
-        match ctype {
-            0 => {
-                let g = px[i * bps];
-                out[0] = g;
-                out[1] = g;
-                out[2] = g;
+    let mut at = 0;
+    for (x0, y0, dx, dy, pw, ph, rowlen) in passes {
+        for y in 0..ph {
+            // unfilter the scanline in place: a filter byte, then the row's bytes, against the row above in the pass
+            let (above, rest) = raw.split_at_mut(at);
+            let (ftype, cur) = (rest[0], &mut rest[1..rowlen + 1]);
+            if ftype > 4 {
+                return Err(format!("png: unknown scanline filter type {ftype}"));
             }
-            2 => {
-                out[0] = px[i * 3 * bps];
-                out[1] = px[i * 3 * bps + bps];
-                out[2] = px[i * 3 * bps + 2 * bps];
+            let up: Option<&[u8]> = if y > 0 { Some(&above[at - rowlen..]) } else { None };
+            for i in 0..rowlen {
+                let left = if i >= bpp { cur[i - bpp] } else { 0 };
+                let upb = up.map_or(0, |u| u[i]);
+                let upleft = up.map_or(0, |u| if i >= bpp { u[i - bpp] } else { 0 });
+                cur[i] = cur[i].wrapping_add(match ftype {
+                    0 => 0,
+                    1 => left,
+                    2 => upb,
+                    3 => ((left as u16 + upb as u16) / 2) as u8,
+                    _ => paeth(left, upb, upleft),
+                });
             }
-            3 => {
-                let idx = px[i] as usize;
-                if idx * 3 + 2 >= plte.len() {
-                    return Err(format!("png: palette index {idx} is outside the {} entry palette", plte.len() / 3));
+            // sample k of the row: a 16-bit one's high byte (they are big endian), a smaller one's own value
+            let sample = |k: usize| match bits {
+                8 => cur[k],
+                16 => cur[2 * k],
+                _ => (cur[k * bits / 8] >> (8 - bits - k * bits % 8)) & ((1 << bits) - 1),
+            };
+            for x in 0..pw {
+                let o = 3 * ((y0 + y * dy) * w + x0 + x * dx);
+                let out = &mut rgb[o..o + 3];
+                match ctype {
+                    0 | 4 => {
+                        let g = sample(x * channels);
+                        // 1, 2 and 4 bits spread over the whole range
+                        out.fill(if bits < 8 { (g as u16 * 255 / ((1 << bits) - 1)) as u8 } else { g });
+                    }
+                    3 => {
+                        let idx = sample(x) as usize;
+                        if idx * 3 + 2 >= plte.len() {
+                            let n = plte.len() / 3;
+                            return Err(format!("png: palette index {idx} is outside the {n} entry palette"));
+                        }
+                        out.copy_from_slice(&plte[idx * 3..idx * 3 + 3]);
+                    }
+                    _ => {
+                        for (c, v) in out.iter_mut().enumerate() {
+                            *v = sample(x * channels + c);
+                        }
+                    }
                 }
-                out.copy_from_slice(&plte[idx * 3..idx * 3 + 3]);
             }
-            _ => {
-                // rgba: the alpha is dropped outright, never composited
-                out[0] = px[i * 4 * bps];
-                out[1] = px[i * 4 * bps + bps];
-                out[2] = px[i * 4 * bps + 2 * bps];
-            }
+            at += rowlen + 1;
         }
     }
     Ok(Pixmap { w, h, rgb })
@@ -840,6 +845,22 @@ impl<'a> JRead<'a> {
             Err(e) => Err(e),
         }
     }
+
+    /// Steps past the restart marker that is next in the stream, dropping the padding bits before it. False, with
+    /// nothing changed, when something else is next.
+    fn restart(&mut self) -> bool {
+        let mut p = self.pos;
+        while self.b.get(p) == Some(&0xFF) && self.b.get(p + 1) == Some(&0xFF) {
+            p += 1; // a fill byte
+        }
+        if self.b.get(p) != Some(&0xFF) || !matches!(self.b.get(p + 1), Some(0xD0..=0xD7)) {
+            return false;
+        }
+        self.pos = p + 2;
+        self.bitbuf = 0;
+        self.bitcnt = 0;
+        true
+    }
 }
 
 /// figure F.12 of the jpeg spec: sign-extend a received bit string of the given size.
@@ -881,6 +902,8 @@ struct Jpeg {
     qt: [Option<[u16; 64]>; 4],
     dc: [Option<Huff>; 4],
     ac: [Option<Huff>; 4],
+    /// the MCUs between two restart markers (DRI), 0 for none
+    restart: usize,
     frame: Option<JFrame>,
 }
 
@@ -929,6 +952,10 @@ fn decode_block(
         if ah == 0 {
             // figure F.2.2.1: the dc difference, the running prediction, then the successive-approximation shift
             let s = rd.decode_huff(dc_h).map_err(block_stop)? as u32;
+            // 11 bits hold any 8-bit picture's difference; a table can name more
+            if s > 15 {
+                return Err(bad("jpeg: a dc difference of more than 15 bits"));
+            }
             let diff = if s != 0 { huff_extend(rd.get_bits(s).map_err(block_stop)?, s) } else { 0 };
             // a real dc value fits in 12 bits; clamping the running predictor keeps a hostile stream from
             // overflowing the shift below
@@ -1282,6 +1309,9 @@ impl Jpeg {
             if hs == 0 || hs > 4 || vs == 0 || vs > 4 {
                 return Err(format!("jpeg: sampling factors {hs}x{vs} are outside 1..4"));
             }
+            if tq > 3 {
+                return Err(format!("jpeg: component {id} names quant table {tq}, above 3"));
+            }
             hmax = hmax.max(hs);
             vmax = vmax.max(vs);
             specs.push((id, hs, vs, tq));
@@ -1309,9 +1339,10 @@ impl Jpeg {
     }
 
     /// Decodes one entropy-coded scan. rd sits inside the entropy data; the marker that ended the scan comes
-    /// back (rd.pos past it) or None when the stream just stopped. Mirrors libjpeg's scan drivers: every block
-    /// of every mcu in raster order, and a restart marker resets the predictors and the eob run so the current
-    /// block re-reads.
+    /// back (rd.pos past it) or None when the stream just stopped. Mirrors libjpeg's scan drivers: a scan of several
+    /// components is interleaved, every block of every mcu in raster order; a scan of one component is not, and
+    /// holds that component's own blocks in raster order, one to an mcu, without the ones that only pad the last
+    /// mcus. A restart marker resets the predictors and the eob run.
     fn scan(&mut self, rd: &mut JRead, sos: &[u8]) -> Result<Option<u8>, String> {
         // a new scan starts on a byte boundary: any bits left in the buffer are the previous scan's
         // end-of-segment padding (libjpeg's start_pass does the same)
@@ -1352,13 +1383,14 @@ impl Jpeg {
         // the scan's plain parameters, gathered before the hot loop borrows the frame mutably
         struct ScanComp {
             ci: usize,
+            // the blocks an mcu of this scan holds of it: its sampling factors, or 1 x 1 in a scan of its own
             hs: usize,
             vs: usize,
             td: usize,
             ta: usize,
             tq: usize,
         }
-        let (progressive, comps_meta, hmax, vmax, fw, fh) = match &self.frame {
+        let (progressive, comps_meta, hmax, vmax, fw, fh, (cols, rows)) = match &self.frame {
             None => return Err("jpeg: a scan before any frame marker".to_string()),
             Some(f) => {
                 if !f.progressive && !(ss == 0 && se == 63 && ah == 0) {
@@ -1376,9 +1408,15 @@ impl Jpeg {
                         f.comps.iter().position(|c| c.id == id).ok_or_else(|| {
                             format!("jpeg: a scan names component {id}, which the frame never declared")
                         })?;
-                    metas.push(ScanComp { ci, hs: f.comps[ci].hs, vs: f.comps[ci].vs, td, ta, tq: f.comps[ci].tq });
+                    let c = &f.comps[ci];
+                    let (hs, vs) = if ns == 1 { (1, 1) } else { (c.hs, c.vs) };
+                    metas.push(ScanComp { ci, hs, vs, td, ta, tq: c.tq });
                 }
-                (f.progressive, metas, f.hmax, f.vmax, f.w, f.h)
+                // the scan's mcus, across and down: a component on its own is cut into its own blocks, over the samples
+                // the picture has of it (T.81 A.2.2), not into the frame's mcus
+                let (h, v) = if ns == 1 { (f.comps[metas[0].ci].hs, f.comps[metas[0].ci].vs) } else { (1, 1) };
+                let grid = ((f.w * h).div_ceil(f.hmax * 8), (f.h * v).div_ceil(f.vmax * 8));
+                (f.progressive, metas, f.hmax, f.vmax, f.w, f.h, grid)
             }
         };
         for m in &comps_meta {
@@ -1393,9 +1431,10 @@ impl Jpeg {
             }
         }
 
+        // the padded planes and coefficient arrays are whole mcus of the frame, whatever the scan holds
         let mcu_cols = fw.div_ceil(hmax * 8);
         let mcu_rows = fh.div_ceil(vmax * 8);
-        let n_mcu = mcu_cols * mcu_rows;
+        let n_mcu = cols * rows;
 
         // progressive frames need their coefficient arrays before any scan writes them
         if progressive && let Some(frame) = self.frame.as_mut() {
@@ -1413,15 +1452,22 @@ impl Jpeg {
             remaining += n_mcu * m.hs * m.vs;
         }
         // split the tables and the frame so the loop can read the tables while writing the frame
-        let Jpeg { qt, dc, ac, frame } = self;
+        let Jpeg { qt, dc, ac, restart, frame } = self;
         let frame = match frame.as_mut() {
             Some(f) => f,
             None => return Err("jpeg: a scan before any frame marker".to_string()),
         };
-        // blocks of one component live on a grid of mcu_cols * hs columns (the padded plane is pw = that * 8)
+        // blocks of one component live on the grid of its padded plane, pw / 8 = mcu_cols * hs columns
         let mut mcu_done = 0usize;
         while mcu_done < n_mcu {
-            let (mx, my) = (mcu_done % mcu_cols, mcu_done / mcu_cols);
+            let (mx, my) = (mcu_done % cols, mcu_done / cols);
+            // the padding before a restart marker is dropped where the interval ends: a scan that refines dc reads one
+            // bit a block, any bit, so it would take the padding for blocks. (A marker that stands anywhere else is
+            // still met below, when a block runs into it)
+            if *restart > 0 && mcu_done > 0 && mcu_done.is_multiple_of(*restart) && rd.restart() {
+                pred.fill(0);
+                eobrun = 0;
+            }
             for (k, m) in comps_meta.iter().enumerate() {
                 let dc_h = match &dc[m.td] {
                     Some(h) => h,
@@ -1429,13 +1475,14 @@ impl Jpeg {
                 };
                 let ac_h = ac[m.ta].as_ref();
                 let comp = &mut frame.comps[m.ci];
-                let (chs, cvs, cpw, cph) = (comp.hs, comp.vs, comp.pw, comp.ph);
+                let (cpw, cph) = (comp.pw, comp.ph);
                 let (coefs, plane) = (&mut comp.coefs, &mut comp.plane);
-                for blk in 0..chs * cvs {
-                    let (bx, by) = (blk % chs, blk / chs);
-                    let nbi = (my * cvs + by) * (mcu_cols * chs) + mx * chs + bx;
+                for blk in 0..m.hs * m.vs {
+                    // the block's column and row in the component's plane
+                    let (bx, by) = (mx * m.hs + blk % m.hs, my * m.vs + blk / m.hs);
+                    let nbi = by * (cpw / 8) + bx;
                     let src64: &[i32] = if progressive { &coefs[nbi * 64..nbi * 64 + 64] } else { &[0i32; 64] };
-                    let (row, col) = ((my * cvs + by) * 8, (mx * chs + bx) * 8);
+                    let (row, col) = (by * 8, bx * 8);
                     let decoded = loop {
                         match decode_block(
                             rd,
@@ -1497,7 +1544,7 @@ impl Jpeg {
                                 if pxx < cpw {
                                     // the level shift back: baseline samples are stored centered on zero,
                                     // +128 brings them to the 0..255 the conversion expects
-                                    plane[py * cpw + pxx] = px[y * 8 + x] + 128;
+                                    plane[py * cpw + pxx] = px[y * 8 + x].saturating_add(128);
                                 }
                             }
                         }
@@ -1521,11 +1568,13 @@ fn jpeg_decode(b: &[u8]) -> Result<Pixmap, String> {
     if b.len() < 2 {
         return Err("jpeg: the file is shorter than a soi marker".to_string());
     }
-    let mut j = Jpeg { qt: [const { None }; 4], dc: [const { None }; 4], ac: [const { None }; 4], frame: None };
+    let mut j =
+        Jpeg { qt: [const { None }; 4], dc: [const { None }; 4], ac: [const { None }; 4], restart: 0, frame: None };
     let mut rd = JRead { b, pos: 2, bitbuf: 0, bitcnt: 0 };
     let mut pos = 2usize;
     let mut saw_eoi = false;
     let mut pending: Option<u8> = None;
+    let mut scans = 0;
     loop {
         let marker = match pending.take() {
             Some(m) => m,
@@ -1560,7 +1609,7 @@ fn jpeg_decode(b: &[u8]) -> Result<Pixmap, String> {
                 if seg.len() != 2 {
                     return Err("jpeg: a dri segment must hold its 16-bit interval".to_string());
                 }
-                // the restart interval itself needs no state: restart markers are handled where they are read
+                j.restart = u16::from_be_bytes([seg[0], seg[1]]) as usize;
             }
             0xC0..=0xCF => {
                 let seg = segment(b, &mut pos)?;
@@ -1573,6 +1622,12 @@ fn jpeg_decode(b: &[u8]) -> Result<Pixmap, String> {
             0xD8 => return Err("jpeg: an soi marker in the middle of the file".to_string()),
             0xD0..=0xD7 => return Err("jpeg: a restart marker outside any scan".to_string()),
             0xDA => {
+                // a progressive picture has about ten scans; each walks the whole picture, however short its data, so
+                // a small file with thousands of them would hold the server for minutes
+                scans += 1;
+                if scans > 500 {
+                    return Err("jpeg: more than 500 scans".to_string());
+                }
                 let seg = segment(b, &mut pos)?.to_vec();
                 // a new scan starts on a byte boundary: libjpeg's start_pass resets the bit buffer,
                 // and the padding bits left over from the previous scan's last block must not leak in
@@ -1640,11 +1695,7 @@ mod tests {
     const RGB16: &[u8] = include_bytes!("fixtures/png-rgb16.png");
     const RGBA16: &[u8] = include_bytes!("fixtures/png-rgba16.png");
 
-    const BAD_INTERLACED: &[u8] = include_bytes!("fixtures/png-bad-interlaced.png");
-    const BAD_GRAYA: &[u8] = include_bytes!("fixtures/png-bad-graya.png");
-    const BAD_PAL_TRNS: &[u8] = include_bytes!("fixtures/png-bad-pal-trns.png");
     const BAD_PAL16: &[u8] = include_bytes!("fixtures/png-bad-pal16.png");
-    const BAD_DEPTH4: &[u8] = include_bytes!("fixtures/png-bad-depth4.png");
     const BAD_ZLIB: &[u8] = include_bytes!("fixtures/png-bad-zlib.png");
 
     /// 32 x 32 white, written by Pillow: the filtered rows repeat every 97 bytes, so the compressor covers them with
@@ -1721,10 +1772,39 @@ mod tests {
         check(RGBA16, 2, 2, RGBA16_EXPECT);
     }
 
+    /// Every colour type at every bit depth, interlaced files, and transparency (dropped). The files come from an
+    /// encoder with random filters, and their pixels were read back by PIL.
+    #[test]
+    fn every_kind_of_png() {
+        let all: &[(&[u8], &[u8], usize, usize)] = &[
+            (include_bytes!("fixtures/png-gray1.png"), include_bytes!("fixtures/png-gray1.rgb"), 11, 5),
+            (include_bytes!("fixtures/png-gray2-adam7.png"), include_bytes!("fixtures/png-gray2-adam7.rgb"), 11, 9),
+            (include_bytes!("fixtures/png-gray4.png"), include_bytes!("fixtures/png-gray4.rgb"), 7, 5),
+            (include_bytes!("fixtures/png-gray16-adam7.png"), include_bytes!("fixtures/png-gray16-adam7.rgb"), 3, 2),
+            (include_bytes!("fixtures/png-graya8.png"), include_bytes!("fixtures/png-graya8.rgb"), 6, 5),
+            (include_bytes!("fixtures/png-graya16-adam7.png"), include_bytes!("fixtures/png-graya16-adam7.rgb"), 9, 9),
+            (include_bytes!("fixtures/png-rgb8-adam7.png"), include_bytes!("fixtures/png-rgb8-adam7.rgb"), 13, 11),
+            (include_bytes!("fixtures/png-rgba8-adam7.png"), include_bytes!("fixtures/png-rgba8-adam7.rgb"), 5, 1),
+            (include_bytes!("fixtures/png-rgb8-trns.png"), include_bytes!("fixtures/png-rgb8-trns.rgb"), 4, 3),
+            (include_bytes!("fixtures/png-pal1.png"), include_bytes!("fixtures/png-pal1.rgb"), 9, 4),
+            (include_bytes!("fixtures/png-pal2-trns.png"), include_bytes!("fixtures/png-pal2-trns.rgb"), 9, 4),
+            (include_bytes!("fixtures/png-pal4-adam7.png"), include_bytes!("fixtures/png-pal4-adam7.rgb"), 10, 10),
+            (
+                include_bytes!("fixtures/png-pal8-trns-adam7.png"),
+                include_bytes!("fixtures/png-pal8-trns-adam7.rgb"),
+                8,
+                8,
+            ),
+        ];
+        for &(png, want, w, h) in all {
+            check(png, w, h, want);
+        }
+    }
+
     /// Rows that repeat are covered by deflate's longest match: code 285, a whole 258 bytes, no extra bits. The length
     /// table read that code as 115, which puts every symbol after it out of step, so a PNG of any real size failed with
-    /// "the deflate match reaches before the start of the output" while the 5 x 5 fixtures above — whose streams are
-    /// literals only — passed.
+    /// "the deflate match reaches before the start of the output" while the 5 x 5 fixtures above - whose streams are
+    /// literals only - passed.
     #[test]
     fn a_png_of_repeating_rows_uses_the_whole_258_match() {
         check(LONG_RUN, 32, 32, &vec![255u8; 32 * 32 * 3]);
@@ -1767,12 +1847,8 @@ mod tests {
         assert!(decode(&RGB8[..60]).is_err());
         // a signature with no IHDR
         assert!(decode(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).is_err());
-        // the fixture files that declare something this decoder does not read
-        assert!(decode(BAD_INTERLACED).is_err());
-        assert!(decode(BAD_GRAYA).is_err());
-        assert!(decode(BAD_PAL_TRNS).is_err());
+        // a 16-bit palette, which the spec has not
         assert!(decode(BAD_PAL16).is_err());
-        assert!(decode(BAD_DEPTH4).is_err());
         assert!(decode(BAD_ZLIB).is_err());
     }
 
@@ -1816,7 +1892,7 @@ mod tests {
     }
 
     /// the pil-generated fixtures: gray 127.7852 x3, 4:2:0 127.3919 157.0160 136.7197, 4:4:4 127.5166 156.9492
-    /// 137.7422, progressive 4:2:0 with restarts 127.2298 156.9398 138.6823.
+    /// 137.7422, progressive 4:2:0 127.2298 156.9398 138.6823.
     #[test]
     fn jpeg_generated_variants() {
         let pm = decode(JPEG_GRAY).expect("gray decodes");
@@ -1831,6 +1907,225 @@ mod tests {
         let pm = decode(JPEG_PROG).expect("progressive decodes");
         assert_eq!((pm.w, pm.h), (64, 48));
         near_means(&pm, (127.2298, 156.9398, 138.6823), 2.0);
+        prog_blocks(&pm);
+    }
+
+    /// Where the luma detail of jpeg-prog.jpg stands: the means above come from the DC terms alone, and pass with every
+    /// AC coefficient in the wrong block. The numbers are read out of the file's own bytes: its scan of luma bands 1 to
+    /// 5 (at byte 0x15D, 48 blocks in raster order, 8 across) gives, times 4, first coefficients of -8 or -16 and
+    /// nothing else above 4 in every block of the left half, and 116 and 48 in bands 1 and 5 of block 6. With the quant
+    /// steps of 3 those are a smooth ramp of some 40 levels a block at the most, and an edge of about 104 levels down
+    /// at x = 51. Taken in mcu order, block 6 of the stream lands at x 16, y 8, in the smooth half, and the ramp of
+    /// block 12 stands where the edge belongs.
+    fn prog_blocks(pm: &Pixmap) {
+        let luma = |x: usize, y: usize| {
+            let p = &pm.rgb[(y * pm.w + x) * 3..];
+            0.299 * p[0] as f64 + 0.587 * p[1] as f64 + 0.114 * p[2] as f64
+        };
+        for by in 0..6 {
+            for bx in 0..4 {
+                let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+                for i in 0..64 {
+                    let v = luma(bx * 8 + i % 8, by * 8 + i / 8);
+                    (lo, hi) = (lo.min(v), hi.max(v));
+                }
+                assert!(hi - lo < 60.0, "block {bx},{by} of the smooth half spans {lo} to {hi}");
+            }
+        }
+        let column = |x: usize| (0..8).map(|y| luma(x, y)).sum::<f64>() / 8.0;
+        let (left, right) = (column(48), column(55));
+        assert!(left - right > 60.0, "the edge in block 6,0 goes from {left} to {right}");
+    }
+
+    /// Entropy bits as a jpeg holds them: msb first, a zero after every FF byte.
+    #[derive(Default)]
+    struct Bits {
+        out: Vec<u8>,
+        acc: u8,
+        n: u32,
+    }
+
+    impl Bits {
+        fn put(&mut self, v: u32, len: u32) {
+            for i in (0..len).rev() {
+                self.acc = (self.acc << 1) | ((v >> i) & 1) as u8;
+                self.n += 1;
+                if self.n == 8 {
+                    self.out.push(self.acc);
+                    if self.acc == 0xFF {
+                        self.out.push(0);
+                    }
+                    (self.acc, self.n) = (0, 0);
+                }
+            }
+        }
+
+        /// A number as its size, four bits (the tables below give symbol s the code s), and its magnitude bits.
+        fn number(&mut self, v: i32) {
+            let s = 32 - v.unsigned_abs().leading_zeros();
+            self.put(s, 4);
+            let bits = if v < 0 { v + (1 << s) - 1 } else { v };
+            self.put(bits as u32, s);
+        }
+
+        /// The end of a scan or a restart interval: ones up to the byte's edge.
+        fn pad(&mut self) {
+            while self.n != 0 {
+                self.put(1, 1);
+            }
+        }
+    }
+
+    /// One picture's coefficients, written out as a jpeg in several ways.
+    struct Coded {
+        w: usize,
+        h: usize,
+        /// each component's sampling factors
+        samp: Vec<(usize, usize)>,
+        /// the DRI interval, 0 for none
+        restart: usize,
+    }
+
+    impl Coded {
+        fn max(&self) -> (usize, usize) {
+            (self.samp.iter().map(|s| s.0).max().unwrap(), self.samp.iter().map(|s| s.1).max().unwrap())
+        }
+
+        /// The blocks across and down that hold samples of component `c`.
+        fn own(&self, c: usize) -> (usize, usize) {
+            let (hm, vm) = self.max();
+            ((self.w * self.samp[c].0).div_ceil(hm * 8), (self.h * self.samp[c].1).div_ceil(vm * 8))
+        }
+
+        /// The block at (x, y) of component `c`: its dc and its first three ac coefficients, no two blocks alike. The
+        /// blocks that only fill up the last mcus have no ac.
+        fn block(&self, c: usize, x: usize, y: usize) -> (i32, [i32; 3]) {
+            let (xi, yi, ci) = (x as i32, y as i32, c as i32);
+            let (ow, oh) = self.own(c);
+            let ac = if x < ow && y < oh { [5 + 4 * xi + 9 * yi + ci, -3 - 2 * xi - yi, 2 + yi] } else { [0; 3] };
+            (5 * xi - 3 * yi + 7 * ci, ac)
+        }
+
+        /// One scan of components `cs` over bands ss..=se, at successive approximation ah / al.
+        fn scan(&self, out: &mut Vec<u8>, cs: &[usize], ss: u8, se: u8, ah: u8, al: u8) {
+            out.extend([0xFF, 0xDA, 0, 6 + 2 * cs.len() as u8, cs.len() as u8]);
+            for &c in cs {
+                out.extend([c as u8 + 1, 0]);
+            }
+            out.extend([ss, se, (ah << 4) | al]);
+            let (hm, vm) = self.max();
+            // a component on its own: its own blocks in raster order, one to an mcu; several: the frame's mcus
+            let (cols, rows) =
+                if cs.len() == 1 { self.own(cs[0]) } else { (self.w.div_ceil(hm * 8), self.h.div_ceil(vm * 8)) };
+            let mut b = Bits::default();
+            let mut pred = vec![0i32; cs.len()];
+            for u in 0..cols * rows {
+                if self.restart > 0 && u > 0 && u.is_multiple_of(self.restart) {
+                    b.pad();
+                    b.out.extend([0xFF, 0xD0 + ((u / self.restart - 1) % 8) as u8]);
+                    pred.fill(0);
+                }
+                for (k, &c) in cs.iter().enumerate() {
+                    let (hs, vs) = if cs.len() == 1 { (1, 1) } else { self.samp[c] };
+                    for i in 0..hs * vs {
+                        let (dc, ac) = self.block(c, (u % cols) * hs + i % hs, (u / cols) * vs + i / hs);
+                        if ss == 0 && ah == 0 {
+                            b.number((dc >> al) - pred[k]);
+                            pred[k] = dc >> al;
+                        } else if ss == 0 {
+                            b.put(((dc >> al) & 1) as u32, 1);
+                        }
+                        if se > 0 {
+                            for v in ac.into_iter().filter(|&v| v != 0) {
+                                b.number(v);
+                            }
+                            b.put(0, 4); // the end of the block
+                        }
+                    }
+                }
+            }
+            b.pad();
+            out.extend(b.out);
+        }
+
+        /// The file: `sof` (0xC0 baseline, 0xC2 progressive) and the scans `scans` writes.
+        fn file(&self, sof: u8, scans: impl Fn(&Coded, &mut Vec<u8>)) -> Vec<u8> {
+            let nc = self.samp.len() as u8;
+            let mut out = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+            out.extend([8u8; 64]);
+            out.extend([0xFF, sof, 0, 8 + 3 * nc, 8, 0, self.h as u8, 0, self.w as u8, nc]);
+            for (c, &(hs, vs)) in self.samp.iter().enumerate() {
+                out.extend([c as u8 + 1, ((hs << 4) | vs) as u8, 0]);
+            }
+            // the dc and the ac table: the symbols 0 to 10, each with the four bits of its own number as its code
+            for class in [0x00, 0x10] {
+                let mut counts = [0u8; 16];
+                counts[3] = 11;
+                out.extend([0xFF, 0xC4, 0, 30, class]);
+                out.extend(counts);
+                out.extend(0..11u8);
+            }
+            if self.restart > 0 {
+                out.extend([0xFF, 0xDD, 0, 4, 0, self.restart as u8]);
+            }
+            scans(self, &mut out);
+            out.extend([0xFF, 0xD9]);
+            out
+        }
+
+        /// Baseline, every component in one interleaved scan.
+        fn baseline(&self) -> Vec<u8> {
+            let all: Vec<usize> = (0..self.samp.len()).collect();
+            self.file(0xC0, |s, out| s.scan(out, &all, 0, 63, 0, 0))
+        }
+    }
+
+    /// A scan of one component holds that component's own blocks in raster order, whatever its sampling factors. The
+    /// same coefficients written as one interleaved baseline scan, as a baseline scan a component, and as a
+    /// progressive file (dc interleaved, then the ac of one component a scan, as every encoder writes it) are the same
+    /// picture, to the last bit: with luma blocks that fill the mcus (32 x 32), and with an odd number of them, where
+    /// the last mcus hold blocks the single scans leave out.
+    #[test]
+    fn a_jpeg_scan_of_one_component_is_its_own_blocks_in_raster_order() {
+        let (s420, s422) = (vec![(2, 2), (1, 1), (1, 1)], vec![(2, 1), (1, 1), (1, 1)]);
+        for (w, h, samp) in [(32, 32, &s420), (24, 24, &s420), (17, 9, &s420), (40, 24, &s422), (33, 40, &s422)] {
+            let c = Coded { w, h, samp: samp.clone(), restart: 0 };
+            let want = decode(&c.baseline()).expect("the interleaved baseline file decodes");
+            assert_eq!((want.w, want.h), (w, h));
+            let single = c.file(0xC0, |s, out| (0..3).for_each(|k| s.scan(out, &[k], 0, 63, 0, 0)));
+            let got = decode(&single).expect("a baseline scan a component decodes");
+            assert!(got.rgb == want.rgb, "{w}x{h} {samp:?}: a baseline scan a component");
+            let prog = c.file(0xC2, |s, out| {
+                s.scan(out, &[0, 1, 2], 0, 0, 0, 0);
+                (0..3).for_each(|k| s.scan(out, &[k], 1, 63, 0, 0));
+            });
+            let got = decode(&prog).expect("the progressive file decodes");
+            assert!(got.rgb == want.rgb, "{w}x{h} {samp:?}: progressive");
+        }
+        // a grey picture has one component, so its sampling factors change nothing
+        let grey = |s: (usize, usize)| {
+            decode(&Coded { w: 24, h: 40, samp: vec![s], restart: 0 }.baseline()).expect("the grey file decodes")
+        };
+        assert!(grey((2, 2)).rgb == grey((1, 1)).rgb, "a grey picture that declares 2x2 sampling");
+    }
+
+    /// Restart intervals in every kind of scan. The one that refines dc has a bit a block and nothing else, so the
+    /// padding before a marker would read as the next blocks' bits.
+    #[test]
+    fn a_jpeg_with_restart_intervals_reads_the_same_in_every_scan() {
+        let samp = vec![(2, 2), (1, 1), (1, 1)];
+        let want = decode(&Coded { w: 48, h: 32, samp: samp.clone(), restart: 0 }.baseline()).expect("no restarts");
+        for restart in [1, 2, 3] {
+            let c = Coded { w: 48, h: 32, samp: samp.clone(), restart };
+            assert!(decode(&c.baseline()).expect("baseline").rgb == want.rgb, "baseline, a marker every {restart}");
+            let prog = c.file(0xC2, |s, out| {
+                s.scan(out, &[0, 1, 2], 0, 0, 0, 1);
+                (0..3).for_each(|k| s.scan(out, &[k], 1, 63, 0, 0));
+                s.scan(out, &[0, 1, 2], 0, 0, 1, 0);
+            });
+            let got = decode(&prog).expect("progressive");
+            assert!(got.rgb == want.rgb, "progressive, a marker every {restart}");
+        }
     }
 
     #[test]
@@ -1855,6 +2150,22 @@ mod tests {
         assert!(decode(&cmyk).is_err());
         // neither magic
         assert!(decode(b"hello world, not an image").is_err());
+    }
+
+    /// Only quant tables 0 to 3 exist, and a frame header can name any byte: every id above 3 is an Err, for each of
+    /// the three components, on a file that is otherwise the good 4:2:0 fixture.
+    #[test]
+    fn a_jpeg_frame_naming_a_quant_table_above_3_is_an_err() {
+        // FF C0, the length (2), the precision, the height (2), the width (2), the count, then id / sampling / table
+        let sof = JPEG_420.windows(2).position(|m| m == [0xFF, 0xC0]).expect("the fixture is baseline");
+        for c in 0..3 {
+            for tq in [4u8, 255] {
+                let mut bad = JPEG_420.to_vec();
+                bad[sof + 10 + 3 * c + 2] = tq;
+                let e = decode(&bad).expect_err("a quant table above 3 is refused");
+                assert!(e.contains("quant table"), "component {c}, table {tq}: {e}");
+            }
+        }
     }
 
     /// resize numbers from python PIL. the 2x2 (10,200,40 / 200,40,190 / 40,90,250 / 250,10,5) to 1x1: pil gives

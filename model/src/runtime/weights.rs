@@ -38,6 +38,9 @@ pub struct Weights {
     /// a mapless load: the tables read a row at a time that are not copied (Flash Next's n-gram table), by tensor
     /// index, read from the file (rows.rs)
     tables: std::collections::HashMap<usize, crate::runtime::rows::RowReader>,
+    /// the mapped n-gram table when it is not held in memory: its rows are asked for ahead (table_ahead)
+    #[cfg_attr(not(windows), allow(dead_code))]
+    cold_table: Option<(usize, usize)>,
     /// a mapless load: the model file's path, and the experts asked for by name (`expert`: the NPU's hot experts),
     /// each read from the file once and kept for the life of the weights
     path: String,
@@ -261,9 +264,10 @@ fn meminfo(key: &str) -> Option<u64> {
     Some(kb << 10)
 }
 
-/// Room kept for the NPU tier's weights when TORC_NPU=1 (they are uploaded after the expert cache is sized): 2 GB.
+/// Room kept for the NPU tier's weights when TORC_NPU is above 0 (they are uploaded after the expert cache is sized):
+/// 2 GB.
 fn npu_room() -> u64 {
-    if crate::switches::is("TORC_NPU", "1") { 2u64 << 30 } else { 0 }
+    if crate::switches::num::<i32>("TORC_NPU").is_some_and(|v| v > 0) { 2u64 << 30 } else { 0 }
 }
 
 /// The physical memory free now, in bytes (None where it is not known).
@@ -363,6 +367,80 @@ struct Warm {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// The n-gram table's place in the file, as (first byte, one past its last): `per_layer_token_embd.weight`, Qwen4's
+/// 11.5 GB and Flash Next's 28.8 GB. A token reads a few rows of it, so nothing that asks whether a model fits in
+/// memory counts it, and no warm-up touches it unless the whole file fits anyway.
+fn ngram_table(file: &File) -> Option<(usize, usize)> {
+    let t = file.tensors.iter().find(|t| t.name == "per_layer_token_embd.weight")?;
+    let a = (file.resident.offset + t.offset) as usize;
+    Some((a, a + t.bytes as usize))
+}
+
+/// fit_room's answer at the process's first load.
+static ROOM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// What the fit test leaves of the free memory (and the NPU tier's room, npu_room, on top) for the chat's own state,
+/// the buffers and the system.
+const SPARE: u64 = 2 << 30;
+
+/// What the expert cache leaves of it (and the NPU tier's room on top): enough that a load does not page by itself, and
+/// that another program opened beside the model leaves both usable.
+const CACHE_SPARE: u64 = 4 << 30;
+
+/// The expert cache's budget where nothing sets one: the `free` memory less the weights that stay in memory beside it
+/// (`own`), CACHE_SPARE and the NPU tier's room `npu`; at least 2 GB, and never more than the experts take (a small
+/// model can need less than that).
+fn cache_budget(free: u64, own: u64, npu: u64, experts: u64) -> u64 {
+    free.saturating_sub(own + CACHE_SPARE + npu).max(2 << 30).min(experts)
+}
+
+/// The most of a model this machine holds in memory: 8 tenths of what is installed, and never more than what is free
+/// now less SPARE and the NPU tier's room (npu_room); 0 where the installed memory is not known. "Free" is what the
+/// system can hand out without paging a program out: the file cache counts as free (Windows' available memory is its
+/// free and standby lists; Linux's MemAvailable), so a model read a moment ago by a process that has ended still fits,
+/// while memory another program holds does not count. Without the second limit a 96 GB machine with 80 GB in use would
+/// map a 78 GB model and page. The flag: the free limit is the smaller one.
+///
+/// The first load's answer is kept in ROOM: what is laid out later (iq3_room) goes by it too.
+fn fit_room() -> (u64, bool) {
+    room_of(total_phys(), avail_phys(), npu_room())
+}
+
+/// fit_room for a machine with `total` installed and `free` of it free.
+fn room_of(total: Option<u64>, free: Option<u64>, npu: u64) -> (u64, bool) {
+    let by_total = total.map_or(0, |a| a / 10 * 8);
+    match free.map(|a| a.saturating_sub(SPARE + npu)) {
+        Some(f) if f < by_total => (f, true),
+        _ => (by_total, false),
+    }
+}
+
+/// What the load says about a model that only the memory other programs hold keeps out of memory (the app reads the
+/// line's start, notices.js). `experts`: it is a mixture of experts.
+fn short_line(need: u64, room: u64, npu: u64, experts: bool) -> String {
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let then = if experts {
+        "so its experts are read from the disk as they are needed, which is slower"
+    } else {
+        "so parts of it may be read from the disk again and again, which is slower"
+    };
+    format!(
+        "memory: this model needs {:.1} GB held in memory and {:.1} GB is free now (other programs hold the rest), \
+         {} GB of it kept spare, {then}",
+        gb(need),
+        gb(room + SPARE + npu),
+        (SPARE + npu) >> 30
+    )
+}
+
+/// What one machine's fit test asks of memory for the whole model, and what it allows now: the file less its n-gram
+/// table, against fit_room (None where the installed memory is not known). The load's own rule (load_with: `fits`),
+/// here for what speaks about a file without loading it (torc plan).
+pub(crate) fn fit_need(file: &File) -> (u64, Option<u64>) {
+    let table = ngram_table(file).map_or(0, |(a, b)| (b - a) as u64);
+    (file.header.file_bytes.saturating_sub(table), total_phys().map(|_| fit_room().0))
+}
+
 /// The IQ3_S and IQ3_XXS nibble copies (repack::iq3_nibbles), when TORC_KLAY_IQ3 is unset: made only if what this
 /// machine touches, with the copies in place of those matrices, still fits the way the mapping is judged to (80% of
 /// the installed memory). A pipeline machine (pipe::own_layers) counts its own layers: their IQ3 matrices, and their
@@ -386,11 +464,13 @@ fn iq3_room(file: &File) -> Iq3Room {
     let nl = file.blocks.iter().map(|b| b.layer + 1).max().unwrap_or(1).max(1) as usize;
     let own = crate::pipe::own_layers(nl).filter(|&(a, b)| b > a && b - a < nl);
     let mine = |layer: u32| own.is_none_or(|(a, b)| (a..b).contains(&(layer as usize)));
+    // less the n-gram table, as the load's own fit test counts (ngram_table)
+    let table = ngram_table(file).map_or(0, |(a, b)| (b - a) as u64);
     let touched = match own {
-        None => file.header.file_bytes,
+        None => file.header.file_bytes - table,
         Some((a, b)) => {
             let k = (b - a) as u64;
-            (file.resident.bytes + file.expert_region.bytes) * k / nl as u64 + (1 << 30)
+            (file.resident.bytes - table + file.expert_region.bytes) * k / nl as u64 + (1 << 30)
         }
     };
     // the bytes of this machine's expert matrices of type ty (bb bytes a block)
@@ -428,7 +508,9 @@ fn iq3_room(file: &File) -> Iq3Room {
     let lb = kernels::neon::IQ3S_LAY_BLOCK as u64;
     let grow = |bytes: u64, sb: usize| bytes * (lb - sb as u64) / sb as u64;
     let extra = grow(s3, kernels::IQ3_S_BLOCK) + grow(x3, kernels::IQ3_XXS_BLOCK);
-    let room = total_phys().is_some_and(|t| touched + extra <= t / 10 * 8);
+    // against the room the model itself was judged by at its load (ROOM), so the answer is one for the whole process
+    let most = ROOM.get().copied().or_else(|| total_phys().map(|t| t / 10 * 8));
+    let room = most.is_some_and(|m| touched + extra <= m);
     Iq3Room { s3, x3, x3_off, extra, room, own }
 }
 
@@ -458,13 +540,68 @@ impl Weights {
             return err("file size changed since it was opened");
         }
         // TORC_WARM=0 turns the warm-up off, 1 forces it on, and wait does it before returning (a benchmark's steady
-        // state: a server stays loaded, so its warm-up is long done) "fits" means within 80% of the installed memory,
-        // not of the free memory: the standby list counts as used but is given back as the mapping is touched, so free
-        // memory would turn a model that fits into a streamed one
+        // state: a server stays loaded, so its warm-up is long done) "fits" means within 80% of the installed memory
+        // and within what is free now (fit_room: the file cache counts as free there, so a model that was in memory a
+        // moment ago is not turned into a streamed one)
         // A TORC_CACHE_MB above 0 asks for the expert cache, so the experts are streamed through it even when the file
         // would fit: mapping the whole file as well would hold the model twice.
         let streamed = cache && crate::switches::num_or_say::<u64>("TORC_CACHE_MB").is_some_and(|mb| mb > 0);
-        let fits = !streamed && total_phys().is_some_and(|a| map.len() as u64 <= a / 10 * 8);
+        // The n-gram table is left out of the count (ngram_table): a token reads a few of its rows, so its pages come
+        // and go with use and it never has to be in memory whole. `whole`: the table fits as well, and is then
+        // warmed with the rest.
+        let table = ngram_table(&file);
+        // The process's first file only: a later one is a draft block's, its own small file or the main model's a
+        // second time, and by then the model has taken the free memory
+        static FIRST: AtomicBool = AtomicBool::new(true);
+        static MAIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        // the main model's file once more, for its own draft block
+        let again = !cache && MAIN.get().is_some_and(|m| m == path);
+        let (room, by_free) = if FIRST.swap(false, Ordering::Relaxed) {
+            let _ = MAIN.set(path.to_string());
+            fit_room()
+        } else {
+            (total_phys().map_or(0, |a| a / 10 * 8), false)
+        };
+        let _ = ROOM.set(room);
+        // Where laid-out copies are made, a table is only held with 4 GB to spare: the copies, the attention cache and
+        // the draft block come on top
+        let spare = if table.is_some() && crate::repack::klay_on() { 4 << 30 } else { 0 };
+        let whole = !streamed && map.len() as u64 + spare <= room;
+        // A pipeline machine (pipe::own_layers) reads its own layers' part of the file and no more, so that part is
+        // what has to fit: the ranges a shard of those layers would hold (format::shard::ranges), without the table.
+        let nl = file.blocks.iter().map(|b| b.layer + 1).max().unwrap_or(1).max(1) as usize;
+        let own = crate::pipe::own_layers(nl).filter(|&(a, b)| b > a && b - a < nl);
+        let part: Option<Vec<(usize, usize)>> = own.map(|(a, b)| {
+            let rs = format::shard::ranges(&file, a as u32, b as u32, None);
+            rs.into_iter().map(|(o, n)| (o as usize, (o + n) as usize)).collect()
+        });
+        let need = match &part {
+            Some(rs) => rs.iter().map(|&(a, b)| (b - a) as u64).sum(),
+            None => map.len() as u64 - table.map_or(0, |(a, b)| (b - a) as u64),
+        };
+        // Where no laid-out copies are made (all but ARM), a file that fits only without its table is held in the
+        // expert cache instead of the mapping: the same experts in memory, but as the process's own pages, which load
+        // and read faster
+        let in_cache = cfg!(not(target_arch = "aarch64"))
+            && cache
+            && !crate::switches::given("TORC_CACHE_MB")
+            && file.expert_region.bytes > 0
+            && part.is_none()
+            && !whole
+            && avail_phys().is_some()
+            && need <= room;
+        let fits = !streamed && need <= room && !in_cache;
+        // held only because the other machine takes the rest: the split must not move past what was counted here
+        if let Some((a, b)) = own
+            && fits
+            && map.len() as u64 - table.map_or(0, |(a, b)| (b - a) as u64) > room
+        {
+            crate::pipe::set_held(a, b);
+        }
+        if cache && !streamed && !fits && !in_cache && by_free && total_phys().is_some_and(|a| need <= a / 10 * 8) {
+            // (a dense model's feed-forwards are kept as one expert a layer)
+            eprintln!("{}", short_line(need, room, npu_room(), file.experts.iter().any(|x| x.n_expert > 1)));
+        }
         // TORC_KLAY_LARGE=1: the laid-out copies' large pages are reserved now, before the warm-up breaks up free
         // memory (repack::klay_reserve)
         #[cfg(target_arch = "aarch64")]
@@ -480,10 +617,11 @@ impl Weights {
             if r.s3 + r.x3 > 0 {
                 crate::repack::set_iq3_room(r.room);
             }
-            // each layer's bytes, as klay_group will ask for them
+            // each layer's bytes, as klay_group will ask for them; a pipeline machine lays out its own layers only
             let needs: Vec<usize> = file
                 .experts
                 .iter()
+                .filter(|x| own.is_none_or(|(a, b)| (a..b).contains(&(x.layer as usize))))
                 .map(|x| {
                     let one: usize = x
                         .pack
@@ -530,18 +668,24 @@ impl Weights {
             _ if mapless => false,
             Some("0") => false,
             Some("1") | Some("wait") => true,
-            _ => fits,
+            // a second mapping of the main model's file is not warmed: either the first one shares its pages, or the
+            // experts are in the cache already and the whole file would be read into memory beside them
+            _ => fits && !again,
         };
         // a file bigger than RAM (with the warm-up forced on): only the resident section, less the n-gram table (Flash
         // Next's 28.8 GB, looked up one row per token); its experts stream (ecache.rs)
-        let ranges: Vec<(usize, usize)> = if fits {
+        // A file that fits only with its n-gram table left out: everything but the table. A pipeline machine's part
+        // that fits where the whole file does not: that part.
+        let ranges: Vec<(usize, usize)> = if whole {
             vec![(0, map.len())]
+        } else if let (true, Some(rs)) = (fits, &part) {
+            rs.clone()
         } else {
             let r = &file.resident;
-            let (r0, r1) = (r.offset as usize, (r.offset + r.bytes) as usize);
-            match file.tensors.iter().find(|t| t.name == "per_layer_token_embd.weight") {
-                Some(t) => vec![(r0, r0 + t.offset as usize), (r0 + (t.offset + t.bytes) as usize, r1)],
-                None => vec![(r0, r1)],
+            let (a, b) = if fits { (0, map.len()) } else { (r.offset as usize, (r.offset + r.bytes) as usize) };
+            match table {
+                Some((t0, t1)) => vec![(a, t0), (t1, b)],
+                None => vec![(a, b)],
             }
         };
         if warm && mode.as_deref() == Some("wait") {
@@ -577,6 +721,7 @@ impl Weights {
             klay_all: std::sync::OnceLock::new(),
             exl: Vec::new(),
             tables: std::collections::HashMap::new(),
+            cold_table: table.filter(|_| !whole && !mapless),
             path: path.to_string(),
             direct: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
@@ -588,11 +733,26 @@ impl Weights {
             eprintln!("shard: resident section hash not checked (torc check --layers verified this box's tensors)");
         }
         let check = |w: &Weights| -> Result<()> {
-            if !shard
-                && w.file.resident.hash != [0; 32]
-                && *blake3::hash(w.resident()).as_bytes() != w.file.resident.hash
-            {
-                return err("resident section hash mismatch");
+            // `again`: the main model's load has hashed the same file
+            if !shard && !again && w.file.resident.hash != [0; 32] {
+                // An n-gram table that is not to be held (`whole` is false) leaves the working set as it is hashed:
+                // Qwen4's 11.5 GB of it would stay there, and memory for the experts' copies and the first reply would
+                // then have to be taken back from it page by page
+                let mut h = blake3::Hasher::new();
+                for part in w.resident().chunks(16 << 20) {
+                    h.update_rayon(part);
+                    #[cfg(target_arch = "aarch64")]
+                    if let Some((t0, t1)) = table.filter(|_| !whole) {
+                        let at = part.as_ptr() as usize - w.mapped().as_ptr() as usize;
+                        let (a, b) = (t0.max(at), t1.min(at + part.len()));
+                        if a < b {
+                            drop_pages(&w.mapped()[a..b]);
+                        }
+                    }
+                }
+                if *h.finalize().as_bytes() != w.file.resident.hash {
+                    return err("resident section hash mismatch");
+                }
             }
             Ok(())
         };
@@ -629,16 +789,12 @@ impl Weights {
                     w.file.tensors.iter().find(|t| t.name == "per_layer_token_embd.weight").map_or(0, |t| t.bytes);
                 let res = w.file.resident.bytes - ple;
                 // a pipeline machine (pipe::own_layers) only touches its own layers' resident weights: their share
-                // (+ 1 GB for the embeddings and the head) plus a 3 GB margin; a single machine touches all of them,
-                // plus 6 GB
+                // (+ 1 GB for the embeddings and the head); a single machine touches all of them
                 let nl = w.file.blocks.iter().map(|b| b.layer + 1).max().unwrap_or(1).max(1) as u64;
                 let span = crate::pipe::own_layers(nl as usize)
                     .map(|(a, b)| (b as u64).min(nl).saturating_sub(a as u64))
                     .filter(|&k| k > 0 && k < nl);
-                let (mut own, margin) = match span {
-                    Some(k) => (res * k / nl + (1 << 30), 3u64 << 30),
-                    None => (res, 6u64 << 30),
-                };
+                let mut own = span.map_or(res, |k| res * k / nl + (1 << 30));
                 // a mapless load has already copied the resident tensors, all of them, pipeline or not: the free
                 // memory read now is short by that copy, which is what `own` stands for, so it is counted once
                 let mut avail = avail_phys().unwrap_or(0);
@@ -647,9 +803,8 @@ impl Weights {
                     avail += copied;
                     own = own.max(copied);
                 }
-                // at least 2 GB, and never more than the experts take (a small model can need less than that); the
-                // NPU's weights come in after this, so their room is kept too
-                avail.saturating_sub(own + margin + npu_room()).max(2 << 30).min(w.file.expert_region.bytes)
+                // (the NPU's weights come in after this, so their room is kept too)
+                cache_budget(avail, own, npu_room(), w.file.expert_region.bytes)
             }
             None => 0,
         };
@@ -678,6 +833,14 @@ impl Weights {
                 eprintln!("load: expert cache opened in {:.1} s", tc.elapsed().as_secs_f64());
             }
             eprintln!("expert cache: {} MB", budget >> 20);
+            if in_cache && budget < w.file.expert_region.bytes {
+                eprintln!(
+                    "expert cache: {:.1} GB of the {:.1} GB of experts fit in the memory that is free now; the rest \
+                     are read from the disk as they are needed",
+                    budget as f64 / (1u64 << 30) as f64,
+                    w.file.expert_region.bytes as f64 / (1u64 << 30) as f64
+                );
+            }
             w.cache = Some(c);
         }
         // TORC_Q4X4=1: the resident Q4_0 matrices are also repacked for SMMLA (repack.rs)
@@ -898,6 +1061,46 @@ impl Weights {
         Ok(out)
     }
 
+    /// Asks the system for the pages of these rows of the mapped n-gram table (rb bytes each) before they are read.
+    /// Left to be read in as each row is touched, 64 KiB at a time, they hold up a new prompt by seconds. A hint: it
+    /// changes no byte. Only on Windows, and only where the table is not in memory (cold_table).
+    pub fn table_ahead(&self, rows: &[u32], rb: usize) {
+        #[cfg(windows)]
+        if let (Some((t0, t1)), Some(map)) = (self.cold_table, &self.map) {
+            #[repr(C)]
+            struct Range {
+                at: *const u8,
+                bytes: usize,
+            }
+            unsafe extern "system" {
+                fn GetCurrentProcess() -> *mut core::ffi::c_void;
+                fn PrefetchVirtualMemory(h: *mut core::ffi::c_void, n: usize, ranges: *const Range, flags: u32) -> i32;
+            }
+            const PAGE: usize = 4096;
+            let mut pages: Vec<usize> = Vec::with_capacity(rows.len());
+            for &r in rows {
+                let a = t0 + r as usize * rb;
+                if a + rb <= t1 {
+                    pages.extend(a / PAGE..=(a + rb - 1) / PAGE);
+                }
+            }
+            pages.sort_unstable();
+            pages.dedup();
+            // 128 pages a call, the calls spread over the pool
+            let parts: Vec<&[usize]> = pages.chunks(128).collect();
+            crate::pool::par_for(parts.len(), &|i| {
+                let ranges: Vec<Range> = parts[i]
+                    .iter()
+                    .map(|&p| Range { at: map[p * PAGE..].as_ptr(), bytes: PAGE.min(map.len() - p * PAGE) })
+                    .collect();
+                // SAFETY: every range lies inside the live mapping, and the call reads pages in without changing them
+                unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) };
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = (rows, rb);
+    }
+
     pub fn need(&self, name: &str) -> Result<TensorRef<'_>> {
         self.tensor(name).ok_or_else(|| format::Error(format!("missing tensor {name}")))
     }
@@ -966,6 +1169,13 @@ impl Weights {
         Ok((packs, ready))
     }
 
+    /// Tells the expert cache every expert a block will ask for on layer l (ExpertCache::plan); nothing without one.
+    pub fn experts_plan(&self, l: u32, ids: &[u32]) {
+        if let Some(c) = &self.cache {
+            c.plan(l, ids);
+        }
+    }
+
     /// Completes the reads of the last experts_ask (nothing to do without a cache).
     pub fn experts_settle(&self) -> Result<()> {
         match &self.cache {
@@ -989,7 +1199,7 @@ impl Weights {
         Ok(mats)
     }
 
-    /// TORC_KLAY=1: the layers' own matrices of the laid-out types (Q3_K, Q4_K, Q5_K, Q6_K; and a Q3_K output head), as
+    /// TORC_KLAY=1: the layers' own matrices of the laid-out types (repack::klay_type_on; and a Q3_K output head), as
     /// (bytes, rows, cols, type), for the same layout as the experts'. TORC_KLAY_DENSE=0 keeps it to Q3_K. Not the
     /// token embeddings, which are looked up a row at a time, nor a Q6_K head (TORC_KLAY_HEAD's).
     #[cfg(target_arch = "aarch64")]
@@ -1151,6 +1361,54 @@ mod mem_tests {
             let avail = super::avail_phys().expect("free memory");
             assert!(avail > 0 && avail <= total, "{avail} of {total}");
         }
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::{CACHE_SPARE, SPARE, cache_budget, room_of, short_line};
+
+    const GB: u64 = 1 << 30;
+
+    /// On machines of 16 to 64 GB, with more or less of it free: a model that just fits is held whole, one that misses
+    /// by half a GB gets a cache short of its experts by that and what the cache leaves more than the fit test, and
+    /// what is left free is the same however big the model is.
+    #[test]
+    fn a_model_that_just_misses_gets_a_cache_that_just_misses() {
+        for total in [16, 24, 32, 64] {
+            for (held, npu) in [(4, 0), (6, 0), (6, 2), (20, 0)] {
+                let free = (total * GB).saturating_sub(held * GB).max(9 * GB);
+                let (room, by_free) = room_of(Some(total * GB), Some(free), npu * GB);
+                assert!(room <= total * GB / 10 * 8 && room + SPARE + npu * GB <= free);
+                // the weights that stay in memory beside the experts
+                let own = 2 * GB;
+                let budget = |need: u64| cache_budget(free, own, npu * GB, need - own);
+                if by_free {
+                    let missed = room + GB / 2;
+                    let short = (missed - own).saturating_sub(GB / 2 + CACHE_SPARE - SPARE).max(2 * GB);
+                    assert_eq!(budget(missed), short, "{total} GB, {free} free");
+                }
+                let left = free - own - npu * GB;
+                assert_eq!(budget(200 * GB), (left - CACHE_SPARE).max(2 * GB), "{total} GB, {free} free");
+            }
+        }
+        // the free memory decides on a small machine, the installed memory on a big one with little else running
+        assert_eq!(room_of(Some(16 * GB), Some(12 * GB), 0), (10 * GB, true));
+        assert_eq!(room_of(Some(64 * GB), Some(60 * GB), 0), (64 * GB / 10 * 8, false));
+        // free memory unknown (a Mac), or almost none: the least a cache gets
+        assert_eq!(cache_budget(0, 3 * GB, 0, 20 * GB), 2 * GB);
+        assert_eq!(cache_budget(4 * GB, 3 * GB, 0, 20 * GB), 2 * GB);
+        assert_eq!(cache_budget(30 * GB, 3 * GB, 0, GB), GB);
+    }
+
+    /// A model without experts gets the message too, and both start as the app looks for (notices.js).
+    #[test]
+    fn a_model_short_of_memory_says_so_with_experts_or_without() {
+        let say = |experts| short_line(12 * GB, 10 * GB, 0, experts);
+        for s in [say(true), say(false)] {
+            assert!(s.starts_with("memory: this model needs 12.0 GB held in memory and 12.0 GB is free now"), "{s}");
+        }
+        assert!(say(true).contains("its experts") && !say(false).contains("expert"));
     }
 }
 

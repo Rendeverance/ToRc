@@ -1330,11 +1330,12 @@ impl Ink {
                 y: hot_y[r0 * dm..].as_mut_ptr(),
             })
             .collect();
-        // SAFETY: hot_x holds every group's rows (begin copies them in) and hot_y their outputs, untouched until
-        // finish below
-        let started = !groups.is_empty() && unsafe { crate::npu::begin_ffns(&groups, dm) };
+        // finished below, or by its drop when an expert cannot be read before that.
+        // SAFETY: hot_x holds every group's rows (they are copied in) and hot_y their outputs, untouched until then;
+        // both were made before it, so they outlive it
+        let started = if groups.is_empty() { None } else { unsafe { crate::npu::start_ffns(&groups, dm) } };
         let mut skip = vec![false; h.n_expert];
-        if started {
+        if started.is_some() {
             for &(e, ..) in &on_npu {
                 skip[e] = true;
             }
@@ -1343,9 +1344,7 @@ impl Ink {
         // every expert's gate and up chunks in one sweep of the pool, then every token's SITU, then every down chunk,
         // instead of an expert at a time with three fork-joins each. The same products and the same SITU, so the same
         // bits.
-        // TORC_INK_WAVE=0 keeps an expert at a time.
-        let wave = n > 1 && !crate::switches::is("TORC_INK_WAVE", "0");
-        if wave {
+        if n > 1 {
             let ids: Vec<u32> =
                 (0..h.n_expert).filter(|&e| !users[e].is_empty() && !skip[e]).map(|e| e as u32).collect();
             if !ids.is_empty() {
@@ -1362,9 +1361,11 @@ impl Ink {
                 }
                 let mut dall = vec![0.0f32; g0 * dm];
                 let (beta, lb) = (h.situ_beta, h.situ_lb);
-                let situ = |gt: f32, ut: f32| {
-                    let act = beta * (gt / beta).tanh() * (1.0 / (1.0 + (-gt).exp()));
-                    act * if lb > 0.0 { lb * (ut / lb).tanh() } else { ut }
+                let situ = |gate: &[f32], up: &[f32], h: &mut [f32]| {
+                    for ((h, &gt), &ut) in h.iter_mut().zip(gate).zip(up) {
+                        let act = beta * (gt / beta).tanh() * (1.0 / (1.0 + (-gt).exp()));
+                        *h = act * if lb > 0.0 { lb * (ut / lb).tanh() } else { ut };
+                    }
                 };
                 crate::moe::run_ejobs_with(false, situ, &jobs, xq.view(), dm / QK, dm, &mut dall);
                 for (j, &e) in jobs.iter().zip(&ids) {
@@ -1376,53 +1377,8 @@ impl Ink {
                 }
             }
         }
-        for (e, toks) in users.iter().enumerate() {
-            if toks.is_empty() || n == 1 || skip[e] || wave {
-                continue;
-            }
-            let m = toks.len();
-            let mut xe = vec![0.0f32; m * dm];
-            for (i, &t) in toks.iter().enumerate() {
-                xe[i * dm..(i + 1) * dm].copy_from_slice(&xn[t * dm..(t + 1) * dm]);
-            }
-            let xeq = quant(&xe, m, dm);
-            let packs = self.w.experts_of(lw, ly.group, &[e as u32])?;
-            let (pk, pack) = packs[0];
-            let piece = |p: &format::Piece| Mat {
-                ty: p.ty,
-                rows: p.rows as usize,
-                cols: p.cols as usize,
-                data: &pk[p.at as usize..(p.at + p.bytes) as usize],
-            };
-            let (mut g, mut u) = (vec![0.0f32; m * ffp], vec![0.0f32; m * ffp]);
-            apply_group_multi(&mut [(piece(&pack.gate), &mut g[..]), (piece(&pack.up), &mut u[..])], xeq.view(), m);
-            // SITU, a token per item, straight into that token's quantised row (zero beyond ff)
-            let nbf = ffp / QK;
-            let mut hq = Q8::new(m * nbf);
-            {
-                let qp = crate::pool::Q8Ptr::new(hq.view_mut());
-                let (g, u) = (&g, &u);
-                let (beta, lb) = (h.situ_beta, h.situ_lb);
-                each(m, &|i| {
-                    let mut row = vec![0.0f32; ffp];
-                    for j in 0..ff {
-                        let (gt, ut) = (g[i * ffp + j], u[i * ffp + j]);
-                        let act = beta * (gt / beta).tanh() * (1.0 / (1.0 + (-gt).exp()));
-                        row[j] = act * if lb > 0.0 { lb * (ut / lb).tanh() } else { ut };
-                    }
-                    // SAFETY: item i owns token i's blocks of hq
-                    kops::q8k_quantize(&row, unsafe { qp.slice(i * nbf, nbf) });
-                });
-            }
-            let mut y = vec![0.0f32; m * dm];
-            apply_group_multi(&mut [(piece(&pack.down), &mut y[..])], hq.view(), m);
-            for (i, &t) in toks.iter().enumerate() {
-                let wgt = choice[t].iter().find(|c| c.0 == e).map_or(0.0, |c| c.1);
-                ys[t].push((e, wgt, y[i * dm..(i + 1) * dm].to_vec()));
-            }
-        }
-        if started {
-            if crate::npu::finish() {
+        if let Some(graph) = started {
+            if graph.finish() {
                 for &(e, _, r0, _) in &on_npu {
                     for (r, &t) in users[e].iter().enumerate() {
                         let wgt = choice[t].iter().find(|c| c.0 == e).map_or(0.0, |c| c.1);

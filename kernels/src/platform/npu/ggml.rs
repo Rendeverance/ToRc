@@ -3,6 +3,7 @@
 //! called through pointers taken from GenieX's ggml.dll / ggml-base.dll, so nothing of ggml is linked, and a machine
 //! without GenieX simply reports the NPU as missing. The signatures are as ggml.h (llama.cpp b11700) declares them.
 
+use super::wait;
 use std::ffi::{CStr, CString, c_char, c_void};
 
 /// Opaque ggml objects.
@@ -45,7 +46,7 @@ macro_rules! fns {
         pub struct Fns { $(pub $name: unsafe extern "C-unwind" fn($($a),*) $(-> $r)?,)* }
         impl Fns {
             /// Every pointer from `get`, or the name of the first one that is missing.
-            unsafe fn load(get: &dyn Fn(&CStr) -> *const c_void) -> Result<Fns, String> {
+            pub(super) unsafe fn load(get: &dyn Fn(&CStr) -> *const c_void) -> Result<Fns, String> {
                 Ok(Fns { $($name: {
                     let n = CString::new(stringify!($name)).unwrap();
                     let p = get(&n);
@@ -120,6 +121,7 @@ fns! {
     ggml_backend_synchronize: (Backend);
     ggml_backend_supports_op: (Backend, T) -> bool;
     ggml_gallocr_new: (BufType) -> Alloc;
+    ggml_gallocr_reserve: (Alloc, Graph) -> bool;
     ggml_gallocr_alloc_graph: (Alloc, Graph) -> bool;
     ggml_gallocr_free: (Alloc);
 }
@@ -223,23 +225,31 @@ fn load_lib(dir: &str) -> Result<impl Fn(&CStr) -> *const c_void, String> {
     })
 }
 
-/// With the NPU tier on, asks the Hexagon backend for its FP16 matrix products (GGML_HEXAGON_MM_SELECT=2) unless the
-/// variable is set already. Measured on GenieX v0.13.0 (Snapdragon X): against its default (8-bit
-/// weights and activations) the FP16 products were closer to the CPU path (KL 4.1e-3 v 4.9e-3) and the fastest at a
-/// 16K prompt. Called with set_dsp_path, first thing in main, for the same reason. (abliter8's Qwen4Snap35B runs the
-/// backend this way, IP-549 step 19; MIT.)
-pub fn set_mm_select() {
-    if !crate::switches::on("TORC_NPU") || std::env::var_os("GGML_HEXAGON_MM_SELECT").is_some() {
+/// With the NPU tier on, sets two of the Hexagon backend's options, each unless its variable is set already. Called
+/// with set_dsp_path, first thing in main, for the same reason.
+///
+/// GGML_HEXAGON_MM_SELECT=2: its FP16 matrix products, which are closer to the CPU path than its default (8-bit weights
+/// and activations) and faster on a long prompt. (abliter8's Qwen4Snap35B runs the backend this way; MIT.)
+///
+/// GGML_HEXAGON_OPPOLL=0: the thread that waits for a graph sleeps until the NPU is done. By default it polls, which
+/// takes CPU time from the experts the CPU computes meanwhile.
+pub fn set_options() {
+    if !crate::switches::on("TORC_NPU") {
         return;
     }
-    // SAFETY: called before the program starts a thread
-    unsafe { std::env::set_var("GGML_HEXAGON_MM_SELECT", "2") };
-    // Windows: the C runtime keeps its own copy of the environment, which the backend's getenv reads
-    #[cfg(windows)]
-    {
-        let (n, v) = (CString::new("GGML_HEXAGON_MM_SELECT").unwrap(), CString::new("2").unwrap());
-        // SAFETY: two valid C strings, which the C runtime copies
-        unsafe { _putenv_s(n.as_ptr(), v.as_ptr()) };
+    for (name, value) in [("GGML_HEXAGON_MM_SELECT", "2"), ("GGML_HEXAGON_OPPOLL", "0")] {
+        if std::env::var_os(name).is_some() {
+            continue;
+        }
+        // SAFETY: called before the program starts a thread
+        unsafe { std::env::set_var(name, value) };
+        // Windows: the C runtime keeps its own copy of the environment, which the backend's getenv reads
+        #[cfg(windows)]
+        {
+            let (n, v) = (CString::new(name).unwrap(), CString::new(value).unwrap());
+            // SAFETY: two valid C strings, which the C runtime copies
+            unsafe { _putenv_s(n.as_ptr(), v.as_ptr()) };
+        }
     }
 }
 
@@ -265,7 +275,7 @@ pub fn set_dsp_path() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(npu_guard)]
 unsafe extern "C-unwind" {
     fn torc_npu_guard(
         f: unsafe extern "C-unwind" fn(*mut c_void),
@@ -273,13 +283,16 @@ unsafe extern "C-unwind" {
         err: *mut c_char,
         len: usize,
     ) -> i32;
+    fn torc_npu_guard_throw(arg: *mut c_void);
 }
 
-/// Runs body, whose calls go into ggml, so that a C++ exception thrown inside ggml comes back as Err(its message)
-/// rather than ending the process (Rust cannot catch one). Linux only, where ggml and the guard (guard.cpp) share the
-/// C++ runtime; elsewhere body runs as it is.
+/// Runs body, whose calls go into ggml, so that a C++ exception thrown inside ggml comes back as Err rather than ending
+/// the process (Rust cannot catch one): with its message on Linux, where ggml and the guard (guard.cpp) share the C++
+/// runtime, and with a general one on Windows on ARM (guard_win.c). On Windows the unwinding passes over Rust's own
+/// frames without running their drops, so what body holds across a call is leaked: it should hold nothing. In a build
+/// without a guard (build.rs) body runs as it is.
 pub fn guarded<R>(body: impl FnOnce() -> R) -> Result<R, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(npu_guard)]
     {
         unsafe extern "C-unwind" fn call<F: FnOnce()>(p: *mut c_void) {
             // SAFETY: p is run's Option<F>, alive for this call
@@ -302,8 +315,82 @@ pub fn guarded<R>(body: impl FnOnce() -> R) -> Result<R, String> {
         run(|| out = Some(body()))?;
         out.ok_or_else(|| "the NPU call did not finish".to_string())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(npu_guard))]
     Ok(body())
+}
+
+/// Throws, as ggml does when a buffer cannot be mapped, for TORC_NPU_TEST_FAIL=throw:N and the tests. Without a guard
+/// it ends the process, as the real one would.
+pub(super) fn test_throw() {
+    #[cfg(npu_guard)]
+    // SAFETY: takes no argument, and is only called inside `guarded`
+    unsafe {
+        torc_npu_guard_throw(std::ptr::null_mut())
+    }
+    #[cfg(not(npu_guard))]
+    {
+        eprintln!("npu: this build has no guard against an exception in ggml");
+        std::process::abort()
+    }
+}
+
+/// guarded, for a call that can reach the driver on the engine's own thread: the process ends when it has not returned
+/// within TORC_NPU_WAIT_S (wait.rs). `what` completes "no answer while ...".
+pub fn call<R>(what: &'static str, body: impl FnOnce() -> R) -> Result<R, String> {
+    wait::watched(what, wait::limit(), || guarded(body))
+}
+
+/// call, for what is done once at load or at the end: it may take wait::LOAD times as long.
+pub fn load_call<R>(what: &'static str, body: impl FnOnce() -> R) -> Result<R, String> {
+    wait::watched(what, wait::limit().map(|s| s.saturating_mul(wait::LOAD)), || guarded(body))
+}
+
+/// The processor's name, as Windows keeps it.
+#[cfg(windows)]
+fn cpu_name() -> Option<String> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            key: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+    // HKEY_LOCAL_MACHINE, and RRF_RT_REG_SZ
+    const HKLM: isize = 0x8000_0002u32 as i32 as isize;
+    const SZ: u32 = 2;
+    let (k, v) = (wide(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"), wide("ProcessorNameString"));
+    let mut buf = [0u16; 256];
+    let mut size = size_of_val(&buf) as u32;
+    // SAFETY: NUL-terminated wide strings, and a buffer of `size` bytes
+    let rc = unsafe {
+        RegGetValueW(HKLM, k.as_ptr(), v.as_ptr(), SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
+    };
+    (rc == 0).then(|| String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]))
+}
+
+#[cfg(not(windows))]
+fn cpu_name() -> Option<String> {
+    None
+}
+
+/// Whether this is a Snapdragon X2 Elite (Hexagon v81: 64-bit weight mappings, 8 vector threads, 8 MB of VTCM), whose
+/// NPU gets settings of its own. TORC_NPU_X2=0 says no, =1 yes, whatever the chip.
+pub fn x2() -> bool {
+    static X2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| match crate::switches::get("TORC_NPU_X2") {
+        Some(v) => v != "0",
+        None => cpu_name().is_some_and(|n| is_x2(&n)),
+    });
+    *X2
+}
+
+/// The X2 Elite's part numbers are X2E and more ("Snapdragon(R) X2 Elite - X2E88100 - Qualcomm Oryon(TM) CPU").
+fn is_x2(name: &str) -> bool {
+    name.contains("Snapdragon") && name.contains("X2E")
 }
 
 static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -316,6 +403,90 @@ unsafe extern "C" fn log_cb(level: i32, text: *const c_char, _: *mut c_void) {
     }
 }
 
+/// Called by ggml with its last message (GGML_ABORT, GGML_ASSERT: a DSP that returned an error, a queue that could not
+/// be written), just before it calls abort(). On the thread that waits for a graph, the failure goes to the engine and
+/// this never returns, so the process lives and the CPU takes over (wait::hand_back). On any other thread the process
+/// ends, and this says so, since ggml prints nothing itself once a callback is set.
+unsafe extern "C" fn abort_cb(text: *const c_char) {
+    let msg = if text.is_null() {
+        std::borrow::Cow::from("ggml gave no message")
+    } else {
+        // SAFETY: ggml passes a NUL-terminated message
+        unsafe { CStr::from_ptr(text) }.to_string_lossy()
+    };
+    let msg = msg.trim();
+    wait::hand_back(msg);
+    eprintln!("npu: ggml ends the process: {msg}\n{}", std::backtrace::Backtrace::force_capture());
+}
+
+/// What ggml does when it gives up on a graph, for TORC_NPU_TEST_FAIL=abort:N.
+pub(super) fn test_abort() -> ! {
+    // SAFETY: a NUL-terminated message, as ggml passes
+    unsafe { abort_cb(c"ggml gave up (the TORC_NPU_TEST_FAIL test)".as_ptr()) };
+    std::process::abort()
+}
+
+/// The ops of a whole recurrent (DeltaNet) layer that a model graph needs beyond Fns (TORC_NPU_LAYER, split.rs
+/// rec_layer): looked up apart from Fns, so a ggml without them still opens and only that layer graph is off.
+#[allow(non_snake_case)]
+pub struct Xf {
+    pub ggml_ssm_conv: unsafe extern "C-unwind" fn(Ctx, T, T) -> T,
+    pub ggml_gated_delta_net_ext: unsafe extern "C-unwind" fn(Ctx, T, T, T, T, T, T, T, T, T, T, bool) -> T,
+    pub ggml_softplus: unsafe extern "C-unwind" fn(Ctx, T) -> T,
+    pub ggml_sigmoid: unsafe extern "C-unwind" fn(Ctx, T) -> T,
+    pub ggml_silu: unsafe extern "C-unwind" fn(Ctx, T) -> T,
+    pub ggml_concat: unsafe extern "C-unwind" fn(Ctx, T, T, i32) -> T,
+    pub ggml_transpose: unsafe extern "C-unwind" fn(Ctx, T) -> T,
+    pub ggml_view_4d: unsafe extern "C-unwind" fn(Ctx, T, i64, i64, i64, i64, usize, usize, usize, usize) -> T,
+    pub ggml_reshape_4d: unsafe extern "C-unwind" fn(Ctx, T, i64, i64, i64, i64) -> T,
+    pub ggml_new_tensor_4d: unsafe extern "C-unwind" fn(Ctx, i32, i64, i64, i64, i64) -> T,
+    pub ggml_graph_node: unsafe extern "C-unwind" fn(Graph, i32) -> T,
+    pub ggml_op_desc: unsafe extern "C-unwind" fn(T) -> *const c_char,
+    /// the hyper-connection ops (GenieX's ggml has them; upstream ggml may not), for the mixes in a layer graph
+    pub hc_pre_gated: Option<unsafe extern "C-unwind" fn(Ctx, T, T, f32) -> T>,
+    pub hc_post: Option<unsafe extern "C-unwind" fn(Ctx, T, T, T, T) -> T>,
+}
+
+/// The function at p as the signature the caller gives it (a field of Xf).
+///
+/// # Safety
+/// F is a function pointer type, and p points at a function of that signature.
+unsafe fn entry<F: Copy>(p: *const c_void) -> F {
+    const { assert!(size_of::<F>() == size_of::<*const c_void>()) };
+    // SAFETY: a function pointer and p have the same size and representation; the signature is the caller's word
+    unsafe { std::mem::transmute_copy(&p) }
+}
+
+impl Xf {
+    /// Every pointer from `get`, or None if one is missing.
+    pub(super) unsafe fn load(get: &dyn Fn(&CStr) -> *const c_void) -> Option<Xf> {
+        let p = |n: &str| {
+            let c = CString::new(n).unwrap();
+            let p = get(&c);
+            (!p.is_null()).then_some(p)
+        };
+        // SAFETY: each export has the signature ggml.h (llama.cpp 56354d, GenieX v0.13.0) declares for it
+        unsafe {
+            Some(Xf {
+                ggml_ssm_conv: entry(p("ggml_ssm_conv")?),
+                ggml_gated_delta_net_ext: entry(p("ggml_gated_delta_net_ext")?),
+                ggml_softplus: entry(p("ggml_softplus")?),
+                ggml_sigmoid: entry(p("ggml_sigmoid")?),
+                ggml_silu: entry(p("ggml_silu")?),
+                ggml_concat: entry(p("ggml_concat")?),
+                ggml_transpose: entry(p("ggml_transpose")?),
+                ggml_view_4d: entry(p("ggml_view_4d")?),
+                ggml_reshape_4d: entry(p("ggml_reshape_4d")?),
+                ggml_new_tensor_4d: entry(p("ggml_new_tensor_4d")?),
+                ggml_graph_node: entry(p("ggml_graph_node")?),
+                ggml_op_desc: entry(p("ggml_op_desc")?),
+                hc_pre_gated: p("ggml_dsv4_hc_pre_gated").map(|q| entry(q)),
+                hc_post: p("ggml_dsv4_hc_post").map(|q| entry(q)),
+            })
+        }
+    }
+}
+
 /// GenieX's ggml, with an HTP0 session open.
 pub struct Ggml {
     pub f: Fns,
@@ -323,6 +494,10 @@ pub struct Ggml {
     pub buft: BufType,
     /// ggml_get_data (a tensor's host address), when the library exports it: split.rs's parallel copies use it
     pub get_data: Option<unsafe extern "C-unwind" fn(T) -> *mut c_void>,
+    /// ggml_backend_tensor_alloc (a tensor given a place in a buffer), when the library exports it: Npu::arena
+    pub tensor_alloc: Option<unsafe extern "C-unwind" fn(Buffer, T, *mut c_void) -> i32>,
+    /// the recurrent layer's extra ops (Xf), when this ggml has them all
+    pub x: Option<Xf>,
 }
 
 // SAFETY: one model owns it and calls it from one thread at a time
@@ -350,7 +525,7 @@ impl Ggml {
         );
         // the programs set this first thing in main (set_dsp_path); this covers code that opens the NPU without them
         set_dsp_path();
-        let get = load_lib(&dir)?;
+        let get = load_call("ggml was loading", || load_lib(&dir))??;
         // SAFETY: the pointers are ggml's exports
         let f = unsafe { Fns::load(&get)? };
         // SAFETY: calls into the ggml just loaded, each through the export of the signature ggml.h declares (Fns);
@@ -358,12 +533,20 @@ impl Ggml {
         // is declared void ggml_backend_load_all_from_path(const char *) and gets a NUL-terminated path
         unsafe {
             (f.ggml_log_set)(Some(log_cb), std::ptr::null_mut());
+            // when the library has it (ggml.h: ggml_abort_callback_t ggml_set_abort_callback(ggml_abort_callback_t),
+            // the callback being void (*)(const char *))
+            type AbortCb = unsafe extern "C" fn(*const c_char);
+            let p = get(c"ggml_set_abort_callback");
+            if !p.is_null() {
+                type Set = unsafe extern "C-unwind" fn(Option<AbortCb>) -> Option<AbortCb>;
+                std::mem::transmute::<*const c_void, Set>(p)(Some(abort_cb));
+            }
             let find = |f: &Fns| {
                 (0..(f.ggml_backend_dev_count)())
                     .map(|i| (f.ggml_backend_dev_get)(i))
                     .find(|&d| CStr::from_ptr((f.ggml_backend_dev_name)(d)).to_bytes() == name.as_bytes())
             };
-            let mut dev = find(&f);
+            let mut dev = load_call("ggml looked for the NPU", || find(&f))?;
             // a ggml built with its backends as separate libraries (GGML_BACKEND_DL) lists them only once they are
             // loaded: load the folder's and look again
             if dev.is_none() {
@@ -372,14 +555,14 @@ impl Ggml {
                 if !p.is_null() {
                     let load = std::mem::transmute::<*const c_void, unsafe extern "C-unwind" fn(*const c_char)>(p);
                     let d = CString::new(dir.as_str()).map_err(|e| e.to_string())?;
-                    load(d.as_ptr());
-                    dev = find(&f);
+                    load_call("ggml loaded its backends", || load(d.as_ptr()))?;
+                    dev = load_call("ggml looked for the NPU", || find(&f))?;
                 }
             }
             let Some(dev) = dev else {
                 return Err(format!("no {name} device in the ggml at {dir}"));
             };
-            let be = guarded(|| (f.ggml_backend_dev_init)(dev, std::ptr::null()))
+            let be = load_call("the NPU was opening", || (f.ggml_backend_dev_init)(dev, std::ptr::null()))
                 .map_err(|e| format!("{name} session failed to open: {e}"))?;
             if be.is_null() {
                 return Err(format!("{name} session failed to open"));
@@ -390,7 +573,15 @@ impl Ggml {
             // SAFETY: ggml.h declares void * ggml_get_data(const struct ggml_tensor *)
             let get_data = (!p.is_null())
                 .then(|| std::mem::transmute::<*const c_void, unsafe extern "C-unwind" fn(T) -> *mut c_void>(p));
-            Ok(Ggml { f, be, buft, get_data })
+            let p = get(c"ggml_backend_tensor_alloc");
+            // SAFETY: ggml-backend.h declares enum ggml_status ggml_backend_tensor_alloc(ggml_backend_buffer_t,
+            // struct ggml_tensor *, void *)
+            let tensor_alloc = (!p.is_null()).then(|| {
+                std::mem::transmute::<*const c_void, unsafe extern "C-unwind" fn(Buffer, T, *mut c_void) -> i32>(p)
+            });
+            // SAFETY: the lookup of this ggml's exports
+            let x = Xf::load(&get);
+            Ok(Ggml { f, be, buft, get_data, tensor_alloc, x })
         }
     }
 
@@ -410,9 +601,9 @@ impl Ggml {
 
 impl Drop for Ggml {
     fn drop(&mut self) {
-        // guarded like every call that can reach the driver (see guarded)
+        // guarded and watched like every call that can reach the driver (see call)
         let (free, be) = (self.f.ggml_backend_free, self.be);
-        let _ = guarded(|| {
+        let _ = load_call("the NPU was closing", || {
             // SAFETY: the session this struct opened, freed once (here); the DLLs stay loaded, since their threads may
             // outlive it
             unsafe { free(be) }
@@ -420,20 +611,66 @@ impl Drop for Ggml {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
+mod names {
+    #[test]
+    fn the_x2_is_known_by_its_name() {
+        assert!(super::is_x2("Snapdragon(R) X2 Elite - X2E88100 - Qualcomm Oryon(TM) CPU"));
+        assert!(!super::is_x2("Snapdragon(R) X Elite - X1E80100 - Qualcomm(R) Oryon(TM) CPU"));
+        assert!(!super::is_x2("AMD Ryzen 9 9950X 16-Core Processor"));
+    }
+}
+
+#[cfg(all(test, npu_guard))]
 mod tests {
     use super::*;
 
-    unsafe extern "C-unwind" {
-        fn torc_npu_guard_throw(arg: *mut c_void);
-    }
-
     #[test]
-    fn an_exception_thrown_in_cpp_comes_back_as_an_error() {
-        // SAFETY: the test thrower takes no argument
-        let r = guarded(|| unsafe { torc_npu_guard_throw(std::ptr::null_mut()) });
-        assert_eq!(r, Err("buffer mapping failed (test)".to_string()));
+    fn an_exception_comes_back_as_an_error() {
+        let r = guarded(test_throw);
+        let want = if cfg!(windows) { "a C++ exception in ggml" } else { "buffer mapping failed (test)" };
+        assert!(r.as_ref().is_err_and(|e| e.starts_with(want)), "{r:?}");
         // and a call that returns gives its value
         assert_eq!(guarded(|| 7), Ok(7));
+    }
+
+    /// The exceptions ggml throws, from the runtime it throws them with: msvcp140.dll's own std::length_error and
+    /// std::runtime_error, on the engine's thread and on one like the helper's.
+    #[cfg(windows)]
+    #[test]
+    fn microsofts_exceptions_are_caught() {
+        // SAFETY: a DLL of Microsoft's by name; the call takes a NUL-terminated string
+        let m = unsafe { LoadLibraryExW(wide("msvcp140.dll").as_ptr(), std::ptr::null_mut(), 0) };
+        if m.is_null() {
+            eprintln!("skipped: no msvcp140.dll here (nor could GenieX's ggml load without it)");
+            return;
+        }
+        // SAFETY: its exports void std::_Xlength_error(const char *) and _Xruntime_error
+        let throwers = unsafe {
+            [c"?_Xlength_error@std@@YAXPEBD@Z", c"?_Xruntime_error@std@@YAXPEBD@Z"].map(|n| {
+                let p = GetProcAddress(m, n.as_ptr());
+                assert!(!p.is_null(), "{n:?}");
+                std::mem::transmute::<*const c_void, unsafe extern "C-unwind" fn(*const c_char)>(p)
+            })
+        };
+        let catch = move || {
+            for _ in 0..100 {
+                for f in throwers {
+                    let mut before = 0;
+                    // SAFETY: a NUL-terminated message
+                    let r = guarded(|| unsafe {
+                        before += 1;
+                        f(c"fastrpc_mmap failed".as_ptr());
+                        before += 1;
+                    });
+                    assert!(r.is_err_and(|e| e.starts_with("a C++ exception in ggml")));
+                    assert_eq!(before, 1, "nothing after the throw ran");
+                }
+            }
+        };
+        catch();
+        std::thread::spawn(catch).join().unwrap();
+        // the process's own unwinding still works afterwards
+        assert!(std::panic::catch_unwind(|| std::panic::resume_unwind(Box::new(1))).is_err());
     }
 }

@@ -9,9 +9,8 @@
 //! out of. The x86 arm is gated on the same three features `platform::cpu::x86mm` is a module behind, so a build
 //! without them - a plain x86-64 target, or any other arch - takes the scalar loop instead of failing to name it.
 //!
-//! On aarch64 dot_w32 is written out too (neon::dot_w32). There the compiler does vectorise these loops, well enough
-//! for the 16-wide ones (IQ2_S and IQ2_XS measured 3 to 7 % slower through NEON's form), but Q2_0 measured +12 to
-//! +68 % at 2-64 vectors through it, and IQ3_XXS level (Snapdragon X, bench_portable_quants, three rounds each).
+//! On aarch64 dot_w32 is written out too (neon::dot_w32). There the compiler vectorises these loops well enough for the
+//! 16-wide ones (IQ2_S and IQ2_XS are faster in the shared loop), but Q2_0 gains a lot from NEON's form.
 
 /// Sixteen weights against sixteen activations.
 #[inline(always)]

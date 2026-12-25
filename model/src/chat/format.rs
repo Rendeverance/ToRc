@@ -10,8 +10,8 @@ pub fn text_of(m: &Value) -> String {
 }
 
 /// The same, with a picture part written as the model's own marker for one. Only the families whose server can read a
-/// picture use this (models/qwen/serve.rs): for the others a picture part stays what it always was, a part with no text
-/// in it, and the prompt does not change.
+/// picture use this (models/qwen/serve.rs): for the others torc-server refuses a request with a picture before its
+/// prompt is written (serve::refuse_unseen).
 pub fn text_of_pics(m: &Value) -> String {
     content_text_pics(&m["content"])
 }
@@ -130,11 +130,12 @@ pub fn split_system(msgs: &[Value]) -> (Option<String>, &[Value]) {
     }
 }
 
-/// The tool answers from msgs[*i] on, as one turn of <tool_response> blocks; *i moves past them.
-pub fn tool_answers(msgs: &[Value], i: &mut usize) -> String {
+/// The tool answers from msgs[*i] on, as one turn of <tool_response> blocks; *i moves past them. `text` writes one
+/// message's content: text_of, or text_of_pics for the families that can see (a tool's screenshot).
+pub fn tool_answers(msgs: &[Value], i: &mut usize, text: fn(&Value) -> String) -> String {
     let mut out = Vec::new();
     while *i < msgs.len() && msgs[*i]["role"].as_str() == Some("tool") {
-        out.push(format!("<tool_response>\n{}\n</tool_response>", text_of(&msgs[*i])));
+        out.push(format!("<tool_response>\n{}\n</tool_response>", text(&msgs[*i])));
         *i += 1;
     }
     out.join("\n")
@@ -230,8 +231,20 @@ pub mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::{VISION_MARK, b64, images_of, text_of, text_of_pics};
+    use super::{VISION_MARK, b64, images_of, text_of, text_of_pics, tool_answers};
     use serde_json::json;
+
+    /// A tool's screenshot: marked where it stands for the families that see, and the marks match the pictures found.
+    #[test]
+    fn a_picture_in_a_tools_answer_is_marked() {
+        let png = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}});
+        let msgs = [json!({"role": "tool", "content": [{"type": "text", "text": "the page:"}, png]})];
+        let mut i = 0;
+        let seen = tool_answers(&msgs, &mut i, text_of_pics);
+        assert_eq!(seen, format!("<tool_response>\nthe page:{VISION_MARK}\n</tool_response>"));
+        assert_eq!((i, images_of(&msgs).len()), (1, 1));
+        assert_eq!(tool_answers(&msgs, &mut 0, text_of), "<tool_response>\nthe page:\n</tool_response>");
+    }
 
     /// A picture part is the template's marker where a family reads pictures, and nothing at all where one does not;
     /// the order of markers is the order of the parts, which is what pairs them with the request's pictures.

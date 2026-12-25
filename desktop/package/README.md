@@ -29,6 +29,13 @@ Source, issues and the full documentation: https://github.com/Rendeverance/ToRc
 3. Press Auto-tune once: it measures this machine and keeps the fastest settings.
 4. Load the model and talk.
 
+On a Snapdragon X, the NPU reads prompts several times faster with Qwen4. It needs GenieX 0.13 or later, a free download from Qualcomm:
+https://github.com/qualcomm/GenieX/releases/tag/v0.13.0 (`geniex-cli-setup-windows-arm64-v0.13.0.exe`). Install it
+once, then say yes when the app asks about the NPU at the first load. The switch is on the Load screen too.
+
+To show a model pictures (Qwen3.5, Qwen3.6, Qwen3 VL or Qwen4), put its vision file (`mmproj-*.gguf`, on the model's
+Hugging Face page) beside it and tick Vision before you load. Qwen4 reads them on one machine; the others on two as well.
+
 On Linux the app needs WebKitGTK 4.1, which most desktops already have (if yours hasn't, on Ubuntu 22.04 or later and
 Debian 12 or later: `sudo apt install libwebkit2gtk-4.1-0`). `unzip` keeps the programs executable; if whatever
 unpacked the zip did not, run `chmod +x ToRc engine/*` in this folder.
@@ -52,6 +59,9 @@ Terminal once, then open `ToRc`.
 | `data` | the app's settings and benchmark results |
 | `docs` | the guides |
 
+The app can tell you when a new ToRc is out and install it. It asks once, and does not check unless you say yes
+(Settings, Updates).
+
 To move ToRc, move the folder. To remove it, delete the folder. The folder has to be one you can write to, so keep it
 somewhere like Documents rather than Program Files. What the engine learns about your machine (Auto-tune's results,
 which experts a model uses most) is kept outside it, in `%LOCALAPPDATA%\torc` on Windows and `~/.cache/torc` on Linux
@@ -67,6 +77,7 @@ and macOS: delete that folder too to remove every trace.
 - [docs/EXPERT-CACHE.md](docs/EXPERT-CACHE.md): models larger than memory
 - [docs/FORMAT.md](docs/FORMAT.md): the `.torc` file format
 - [docs/RESULTS.md](docs/RESULTS.md): measured speeds
+- [docs/CHANGELOG.md](docs/CHANGELOG.md): what each release changed
 
 ## Licence
 

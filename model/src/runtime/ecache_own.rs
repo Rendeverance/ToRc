@@ -11,8 +11,8 @@
 
 use crate::ecache::Stats;
 use format::{Result, err};
-use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -376,6 +376,14 @@ impl Arena {
         }
     }
 
+    /// Slot s holds no expert any more.
+    fn clear(&mut self, s: usize) {
+        if std::mem::replace(&mut self.key[s], EMPTY) != EMPTY {
+            self.used -= 1;
+        }
+        self.credit[s] = 0;
+    }
+
     /// Whether the cache is being swept: no empty slot is left, and the request in hand, repeated on every layer of
     /// the arena, wants more experts than the arena holds (a prompt block, where each layer asks for most of its
     /// experts). Every expert then comes back once a pass, in layer order, so how recently it was used says nothing
@@ -392,12 +400,29 @@ impl Arena {
     /// the layer order alone: a slot of layer l is wanted again after `wait(l)` layers (l - cur ahead of the current
     /// layer, a whole pass for the current layer itself), and the slot with the longest wait goes, the one with the
     /// least credit among equal waits. That is the optimal choice when the future is known, which here it is.
-    fn victim(&mut self, cur: usize, n_layer: usize, holder: u64, loading: &[AtomicU16]) -> Option<usize> {
+    ///
+    /// `soon`: the experts of the current layer that the block in hand has still to ask for (OwnCache::plan). A layer
+    /// is asked for in chunks, so its experts are not all a whole pass away: those in `soon` are wanted before anything
+    /// else and go last. Otherwise the first chunk's misses would evict what the second chunk is about to ask for.
+    fn victim(
+        &mut self,
+        cur: usize,
+        n_layer: usize,
+        holder: u64,
+        loading: &[AtomicU16],
+        soon: &HashSet<u32>,
+    ) -> Option<usize> {
         if self.cycling() {
             let free = |s: usize| self.holder[s] != holder && loading[s].load(Ordering::Acquire) == 0;
             let wait = |k: u32| {
                 let l = k as usize / self.n_expert;
-                if l > cur { l - cur } else { l + n_layer - cur }
+                if l == cur && soon.contains(&k) {
+                    0
+                } else if l > cur {
+                    l - cur
+                } else {
+                    l + n_layer - cur
+                }
             };
             return (0..self.n).filter(|&s| free(s)).max_by_key(|&s| (wait(self.key[s]), MAX_CREDIT - self.credit[s]));
         }
@@ -426,9 +451,35 @@ struct State {
     /// requests so far (the newest is the one in progress), and the layer it asked for
     requests: u64,
     layer_now: usize,
+    /// the experts (as keys) of layer `soon_layer` that the block in hand has still to ask for (plan), which victim
+    /// keeps
+    soon: HashSet<u32>,
+    soon_layer: usize,
+    /// how many experts that plan had
+    planned: usize,
 }
 
 impl State {
+    /// A request for experts `ids` of layer l, in arena a: they leave the block's plan, and the arena learns what a
+    /// pass over its layers will want if every layer asks for as much. That is the whole plan where the request is a
+    /// chunk of one: by the chunk alone (128 experts) a cache with room for more than a chunk a layer, but not for all
+    /// that a block uses, would not count as swept, and would lose its experts just before they are wanted.
+    fn asked(&mut self, l: usize, a: usize, ids: &[u32], n_expert: usize) {
+        let mut want = ids.len();
+        if self.soon_layer != l {
+            // a plan left over from another layer is dropped
+            self.soon.clear();
+        } else {
+            for &e in ids {
+                if self.soon.remove(&((l * n_expert + e as usize) as u32)) {
+                    want = self.planned.max(ids.len());
+                }
+            }
+        }
+        let ar = &mut self.arenas[a];
+        ar.demand = want * ar.layers;
+    }
+
     /// Takes a slot of arena a for expert k (a request's miss, or a read-ahead when req is 0) and points the index at
     /// it, dropping whatever the slot held. None when every slot is held by request holder or still being read.
     fn claim(
@@ -442,7 +493,7 @@ impl State {
         loading: &[AtomicU16],
     ) -> Option<usize> {
         let ar = &mut self.arenas[a];
-        let s = ar.victim(at.0, at.1, holder, loading)?;
+        let s = ar.victim(at.0, at.1, holder, loading, &self.soon)?;
         let old = std::mem::replace(&mut ar.key[s], EMPTY);
         if old != EMPTY {
             ar.used -= 1;
@@ -453,11 +504,29 @@ impl State {
         self.index.insert(k, (a, s));
         Some(s)
     }
+
+    /// Takes the experts whose reads failed out of the index, so that no request finds one there and computes on what
+    /// the read left: the next one that wants it reads it again. Returns whether any was the request in progress's own,
+    /// which then fails. A failure whose slot has gone to another expert since is over already.
+    fn drop_failed(&mut self, failed: &[Failed]) -> bool {
+        let mut own = false;
+        for &(a, s, k) in failed {
+            if self.arenas[a].key[s] == k {
+                self.arenas[a].clear(s);
+                self.index.remove(&k);
+                own |= self.held.contains(&(a, s));
+            }
+        }
+        own
+    }
 }
 
 // SAFETY: the arenas' memory is owned by the cache and only touched under the Mutex (reads fill slots no request is
 // using)
 unsafe impl Send for State {}
+
+/// A read that failed: the arena and slot it was for, and the expert.
+type Failed = (usize, usize, u32);
 
 /// A read for the reader threads: into slot (arena, slot) at ptr, len bytes from the file at off.
 #[derive(Clone, Copy)]
@@ -467,14 +536,16 @@ struct Job {
     off: u64,
     arena: usize,
     slot: usize,
+    /// the expert, as the arena keys it
+    key: u32,
     /// a request's read (settle waits for these), as opposed to a read-ahead
     req: bool,
 }
 
-/// The reader threads' queue: the jobs, how many are queued or running, failures, shutdown, and how many of those
-/// queued or running belong to a request.
+/// The reader threads' queue: the jobs, how many are queued or running, the reads that failed since they were last
+/// asked for (OwnCache::take_failed), shutdown, and how many of those queued or running belong to a request.
 struct Queue {
-    jobs: Mutex<(VecDeque<Job>, usize, bool, bool, usize)>,
+    jobs: Mutex<(VecDeque<Job>, usize, Vec<Failed>, bool, usize)>,
     work: Condvar,
     idle: Condvar,
 }
@@ -597,20 +668,40 @@ fn reader(q: &Queue, f: &File, loading: &[Vec<AtomicU16>]) {
                 g = q.work.wait(g).unwrap();
             }
         };
-        let ok = read_at(f, job.ptr as *mut u8, job.len, job.off).is_ok();
+        if read_at(f, job.ptr as *mut u8, job.len, job.off).is_err() {
+            // before the count below: whoever finds the slot landed finds the failure too
+            q.jobs.lock().unwrap().2.push((job.arena, job.slot, job.key));
+        }
         let landed = loading[job.arena][job.slot].fetch_sub(1, Ordering::AcqRel) == 1;
         let mut g = q.jobs.lock().unwrap();
         g.1 -= 1;
         if job.req {
             g.4 -= 1;
         }
-        if !ok {
-            g.2 = true;
-        }
         if g.1 == 0 || job.req && g.4 == 0 || landed {
             q.idle.notify_all();
         }
     }
+}
+
+/// The slots each arena gets of `budget` bytes, for arenas given as (slot bytes, layers, experts). Every layer gets the
+/// same bytes, but never more than its experts take, and what the layers of small experts have no use for goes to the
+/// others: a budget for all the experts has a slot for each. At least 16 slots, but never more than experts: that is
+/// memory no expert can use, and on large pages memory locked away from the system for nothing.
+fn slot_counts(budget: u64, arenas: &[(usize, usize, usize)]) -> Vec<usize> {
+    // the arenas whose layers are filled first, first: what they leave is then known when the others get theirs
+    let full = |a: usize| arenas[a].0 as u128 * arenas[a].2 as u128;
+    let mut order: Vec<usize> = (0..arenas.len()).collect();
+    order.sort_by_key(|&a| full(a) / arenas[a].1.max(1) as u128);
+    let (mut left, mut layers) = (budget as u128, arenas.iter().map(|a| a.1 as u128).sum::<u128>());
+    let mut out = vec![0; arenas.len()];
+    for a in order {
+        let (b, users, n) = arenas[a];
+        let share = (left * users as u128 / layers.max(1)).min(full(a));
+        (left, layers) = (left - share, layers - users as u128);
+        out[a] = ((share / b as u128) as usize).max(16).min(n);
+    }
+    out
 }
 
 impl OwnCache {
@@ -652,31 +743,31 @@ impl OwnCache {
         self.q.work.notify_all();
     }
 
-    /// Waits until no read is queued or running (with `all`), or until no request's read is; returns Err if any read
-    /// has ever failed.
-    fn wait_idle(&self, all: bool) -> Result<()> {
+    /// Waits until no read is queued or running (with `all`), or until no request's read is.
+    fn wait_idle(&self, all: bool) {
         #[cfg(windows)]
         if let Some(ov) = &self.ov {
-            return if ov.wait(&self.loading, |j| all || j.req) {
-                Ok(())
-            } else {
-                err("expert cache (own): a read failed")
-            };
+            ov.wait(&self.loading, |j| all || j.req);
+            return;
         }
         let mut g = self.q.jobs.lock().unwrap();
         while if all { g.1 > 0 } else { g.4 > 0 } {
             g = self.q.idle.wait(g).unwrap();
         }
-        // a failure is kept: the slot the read was for is still indexed, and must never be computed on
-        if g.2 {
-            return err("expert cache (own): a read failed");
-        }
-        Ok(())
     }
 
-    /// A cache of about `budget` bytes over the model file at `path`, split over its slot sizes in proportion to the
-    /// layers that use each. `warm` gives per-(layer, expert) counts, and the hottest experts are read first until the
-    /// cache is full.
+    /// The reads that have failed since the last call. A slot that has landed (loading 0) after a failed read is in
+    /// this list already, so a caller that looks at the slots first and here after misses none.
+    fn take_failed(&self) -> Vec<Failed> {
+        #[cfg(windows)]
+        if let Some(ov) = &self.ov {
+            return ov.take_failed();
+        }
+        std::mem::take(&mut self.q.jobs.lock().unwrap().2)
+    }
+
+    /// A cache of about `budget` bytes over the model file at `path`, split over its slot sizes (slot_counts). `warm`
+    /// gives per-(layer, expert) counts, and the hottest experts are read first until the cache is full.
     pub fn open(path: &str, budget: u64, io_threads: usize, warm: Option<&[u32]>) -> Result<OwnCache> {
         let (n_layer, n_expert, slots, pack_offset) = expert_table(path)?;
         let mut sizes: Vec<usize> = Vec::new();
@@ -695,17 +786,17 @@ impl OwnCache {
             });
             layer_arena[l] = a;
         }
-        let total_layers = layer_arena.iter().filter(|&&a| a != usize::MAX).count().max(1);
+        // each size's layers, and their experts (an expert the file does not have is at offset 0)
+        let mut users: Vec<(usize, usize, usize)> = sizes.iter().map(|&b| (b, 0, 0)).collect();
+        for (l, &a) in layer_arena.iter().enumerate().filter(|&(_, &a)| a != usize::MAX) {
+            users[a].1 += 1;
+            users[a].2 += pack_offset[l * n_expert..(l + 1) * n_expert].iter().filter(|&&o| o > 0).count();
+        }
         let mut arenas = Vec::new();
-        for (a, &b) in sizes.iter().enumerate() {
-            let users = layer_arena.iter().filter(|&&x| x == a).count();
-            let share = budget as u128 * users as u128 / total_layers as u128;
-            // never more slots than the arena's layers have experts: a budget past that is memory no expert can use
-            // (and on large pages, memory locked away from the system for nothing)
-            let n = ((share / b as u128) as usize).min((users * n_expert).max(16)).max(16);
+        for (n, (b, layers, _)) in slot_counts(budget, &users).into_iter().zip(users) {
             let (pieces, per) = new_pieces(n, b)?;
             let mut ar = Arena::new(b, n, pieces, per, n_expert);
-            ar.layers = users.max(1);
+            ar.layers = layers;
             arenas.push(ar);
         }
         let all = arenas.iter().map(|a: &Arena| a.bytes()).sum::<usize>();
@@ -747,12 +838,15 @@ impl OwnCache {
             stats: Stats::default(),
             requests: 0,
             layer_now: 0,
+            soon: HashSet::new(),
+            soon_layer: 0,
+            planned: 0,
         }));
         let loading: Arc<Vec<Vec<AtomicU16>>> = Arc::new(
             st_shared.lock().unwrap().arenas.iter().map(|ar| (0..ar.n).map(|_| AtomicU16::new(0)).collect()).collect(),
         );
         let q = Arc::new(Queue {
-            jobs: Mutex::new((VecDeque::new(), 0, false, false, 0)),
+            jobs: Mutex::new((VecDeque::new(), 0, Vec::new(), false, 0)),
             work: Condvar::new(),
             idle: Condvar::new(),
         });
@@ -830,6 +924,7 @@ impl OwnCache {
                     off: self.offset[k as usize],
                     arena: a,
                     slot: s,
+                    key: k,
                     req: false,
                 });
                 st.index.insert(k, (a, s));
@@ -837,7 +932,10 @@ impl OwnCache {
         }
         let (n, bytes) = (jobs.len(), jobs.iter().map(|j| j.len as u64).sum::<u64>());
         self.queue(jobs, false);
-        self.wait_idle(true)?;
+        self.wait_idle(true);
+        if !self.take_failed().is_empty() {
+            return err("expert cache (own): a read failed");
+        }
         self.st_shared.lock().unwrap().stats.warmup_bytes += bytes;
         eprintln!("expert cache (own): warmed {n} experts, {} MiB in {:.1} s", bytes >> 20, t.elapsed().as_secs_f64());
         Ok(())
@@ -856,13 +954,15 @@ impl OwnCache {
         if let Some(ov) = &self.ov {
             ov.poll(&self.loading);
         }
+        let failed = self.take_failed();
         let mut g = self.st_shared.lock().unwrap();
         let st = &mut *g;
+        // the failures nobody waited for (a read-ahead's, or a request's that was given up): read again if asked for
+        st.drop_failed(&failed);
         st.requests += 1;
         let req = st.requests;
         st.layer_now = l;
-        let ar = &mut st.arenas[a];
-        ar.demand = ids.len() * ar.layers;
+        st.asked(l, a, ids, self.n_expert);
         st.stats.asked += ids.len() as u64;
         st.held.clear();
         let mut out = vec![std::ptr::null::<u8>(); ids.len()];
@@ -904,6 +1004,7 @@ impl OwnCache {
                 off: self.offset[k as usize],
                 arena: a,
                 slot: s,
+                key: k,
                 req: true,
             });
             st.held.push((a, s));
@@ -927,30 +1028,47 @@ impl OwnCache {
         self.request(layer, ids)
     }
 
-    /// Waits for every queued read (the request's and any read-ahead).
+    /// A block's plan for a layer: `ids` are all the experts it will ask for there, over its coming requests. Until
+    /// each is asked for it is kept in memory if it is there (victim).
+    pub fn plan(&self, layer: u32, ids: &[u32]) {
+        let mut g = self.st_shared.lock().unwrap();
+        let l = layer as usize;
+        g.soon = ids.iter().map(|&e| (l * self.n_expert + e as usize) as u32).collect();
+        g.soon_layer = l;
+        g.planned = g.soon.len();
+    }
+
+    /// Waits for every read the request needs (its own, and a read-ahead into a slot it uses). An error when one of
+    /// them failed: that request is lost, but not the cache, which reads those experts again when they are next asked
+    /// for (State::drop_failed). A read-ahead nobody has asked for yet fails no one.
     pub fn settle(&self) -> Result<()> {
         let t = Instant::now();
-        #[cfg(windows)]
-        if let Some(ov) = &self.ov {
-            // the request's reads, plus any read-ahead into a slot the request uses
-            let held = self.st_shared.lock().unwrap().held.clone();
-            let ok = ov.wait(&self.loading, |j| j.req || held.contains(&(j.arena, j.slot)));
-            self.st_shared.lock().unwrap().stats.blocked += t.elapsed().as_secs_f64();
-            return if ok { Ok(()) } else { err("expert cache (own): a read failed") };
-        }
-        let r = self.wait_idle(false);
-        // a request's hit on a slot that is still being read ahead: wait for that read too (rare); the readers signal
-        // `idle` whenever a slot lands
         let held = self.st_shared.lock().unwrap().held.clone();
-        let busy = || held.iter().any(|&(a, s)| self.loading[a][s].load(Ordering::Acquire) > 0);
-        if busy() {
-            let mut g = self.q.jobs.lock().unwrap();
-            while busy() {
-                g = self.q.idle.wait_timeout(g, std::time::Duration::from_millis(1)).unwrap().0;
+        #[cfg(windows)]
+        let threads = if let Some(ov) = &self.ov {
+            ov.wait(&self.loading, |j| j.req || held.contains(&(j.arena, j.slot)));
+            false
+        } else {
+            true
+        };
+        #[cfg(not(windows))]
+        let threads = true;
+        if threads {
+            self.wait_idle(false);
+            // a request's hit on a slot that is still being read ahead: wait for that read too (rare); the readers
+            // signal `idle` whenever a slot lands
+            let busy = || held.iter().any(|&(a, s)| self.loading[a][s].load(Ordering::Acquire) > 0);
+            if busy() {
+                let mut g = self.q.jobs.lock().unwrap();
+                while busy() {
+                    g = self.q.idle.wait_timeout(g, std::time::Duration::from_millis(1)).unwrap().0;
+                }
             }
         }
-        self.st_shared.lock().unwrap().stats.blocked += t.elapsed().as_secs_f64();
-        r
+        let failed = self.take_failed();
+        let mut st = self.st_shared.lock().unwrap();
+        st.stats.blocked += t.elapsed().as_secs_f64();
+        if st.drop_failed(&failed) { err("expert cache (own): a read failed") } else { Ok(()) }
     }
 
     /// Read-ahead: up to max of ids (likeliest first) that are not in RAM, into victims no request holds, queued after
@@ -991,6 +1109,7 @@ impl OwnCache {
                 off: self.offset[k as usize],
                 arena: a,
                 slot: s,
+                key: k,
                 req: false,
             });
             st.stats.ahead += 1;
@@ -1066,20 +1185,40 @@ mod tests {
         Arena::new(4096, n, vec![(std::ptr::null_mut(), 0, false)], n, 8)
     }
 
+    /// A file with packs of several sizes: the layers get the same bytes, those that need less leave the rest to the
+    /// others, and a budget for all the experts has a slot for each.
+    #[test]
+    fn what_small_layers_do_not_need_goes_to_the_others() {
+        // 10 layers of 256 experts at 3 MB, 30 at 1 MB, and one with a single expert of 20 MB, as a dense layer has
+        let mb = 1usize << 20;
+        let sizes = [(3 * mb, 10, 2560), (mb, 30, 7680), (20 * mb, 1, 1)];
+        let slots = |budget: usize| slot_counts((budget * mb) as u64, &sizes);
+        let all = 7680 + 7680 + 20;
+        assert_eq!(slots(all), [2560, 7680, 1]);
+        assert_eq!(slots(3 * all), [2560, 7680, 1]);
+        // 100 MB for each of the 40 layers
+        assert_eq!(slots(4020), [333, 3000, 1]);
+        // 292 MB for each layer would be more than the small ones hold: the big ones get 430
+        assert_eq!(slots(12_000), [1433, 7680, 1]);
+        // one size: the whole budget; and never so few that a request has no slot
+        assert_eq!(slot_counts(100 * mb as u64, &[(mb, 30, 7680)]), [100]);
+        assert_eq!(slots(0), [16, 16, 1]);
+    }
+
     #[test]
     fn empty_slots_first_then_the_hand_spends_credit() {
         let (mut ar, busy) = (arena(4), idle(4));
         for k in [1, 2, 9, 10] {
-            let s = ar.victim(0, 2, 1, &busy).unwrap();
+            let s = ar.victim(0, 2, 1, &busy, &HashSet::new()).unwrap();
             ar.fill(s, k, 1, 1);
         }
         assert_eq!((ar.key.clone(), ar.used), (vec![1, 2, 9, 10], 4));
         // request 1 holds every slot, so it cannot evict any of them
-        assert_eq!(ar.victim(0, 2, 1, &busy), None);
+        assert_eq!(ar.victim(0, 2, 1, &busy, &HashSet::new()), None);
         // expert 9 is used twice more; one sweep takes a credit from each slot and slot 0 runs out first
         ar.hit(2, 2);
         ar.hit(2, 2);
-        assert_eq!(ar.victim(0, 2, 3, &busy), Some(0));
+        assert_eq!(ar.victim(0, 2, 3, &busy, &HashSet::new()), Some(0));
         assert_eq!(ar.credit, [0, 0, 2, 0]);
     }
 
@@ -1089,10 +1228,10 @@ mod tests {
         for (s, k, credit) in [(0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 4, 1)] {
             ar.fill(s, k, credit, 0);
         }
-        assert_eq!(ar.victim(0, 2, 1, &busy), Some(1));
+        assert_eq!(ar.victim(0, 2, 1, &busy, &HashSet::new()), Some(1));
         // a slot being read is passed over, credit or not
         busy[3].store(1, Ordering::Release);
-        assert_eq!(ar.victim(0, 2, 1, &busy), Some(0));
+        assert_eq!(ar.victim(0, 2, 1, &busy, &HashSet::new()), Some(0));
     }
 
     #[test]
@@ -1105,9 +1244,114 @@ mod tests {
         (ar.layers, ar.demand) = (3, 6);
         assert!(ar.cycling());
         // at layer 1 the order to come is 2, 0, 1: layer 1's slot is wanted last
-        assert_eq!(ar.victim(1, 3, 99, &busy), Some(1));
+        assert_eq!(ar.victim(1, 3, 99, &busy, &HashSet::new()), Some(1));
         // at layer 2, with request 7 holding slot 2, the other slot of layer 2
         ar.holder[2] = 7;
-        assert_eq!(ar.victim(2, 3, 7, &busy), Some(3));
+        assert_eq!(ar.victim(2, 3, 7, &busy, &HashSet::new()), Some(3));
+    }
+
+    #[test]
+    fn cycling_keeps_what_the_block_has_still_to_ask_for() {
+        // as above, at layer 2: its two experts are a whole pass away, unless the block has yet to ask for one
+        let (mut ar, busy) = (arena(4), idle(4));
+        for (s, k) in [(0, 0), (1, 8), (2, 16), (3, 17)] {
+            ar.fill(s, k, 1, 0);
+        }
+        (ar.layers, ar.demand) = (3, 6);
+        assert_eq!(ar.victim(2, 3, 99, &busy, &HashSet::new()), Some(3));
+        // expert 17 is planned: 16 goes, and with both planned the layer wanted last of the others (layer 1) goes
+        assert_eq!(ar.victim(2, 3, 99, &busy, &HashSet::from([17])), Some(2));
+        assert_eq!(ar.victim(2, 3, 99, &busy, &HashSet::from([16])), Some(3));
+        assert_eq!(ar.victim(2, 3, 99, &busy, &HashSet::from([16, 17])), Some(1));
+    }
+
+    /// The state of a cache of one arena of n slots.
+    fn state(n: usize) -> State {
+        State {
+            arenas: vec![arena(n)],
+            held: Vec::new(),
+            index: HashMap::new(),
+            stats: Stats::default(),
+            requests: 1,
+            layer_now: 0,
+            soon: HashSet::new(),
+            soon_layer: 0,
+            planned: 0,
+        }
+    }
+
+    #[test]
+    fn a_blocks_chunks_count_as_the_whole_block() {
+        let mut st = state(4);
+        st.arenas[0].layers = 3;
+        // a block of 6 experts of layer 1 asked for in two chunks wants 6 a layer; a token's request, which has no
+        // plan, what it asks for
+        (st.soon, st.soon_layer, st.planned) = ((8..14).collect(), 1, 6);
+        for (ids, want) in [(&[0, 1, 2, 3][..], 18), (&[4, 5], 18), (&[4, 5], 6)] {
+            st.asked(1, 0, ids, 8);
+            assert_eq!(st.arenas[0].demand, want, "{ids:?}");
+        }
+        // a plan that was given up goes when another layer asks
+        (st.soon, st.soon_layer, st.planned) = ((8..14).collect(), 1, 6);
+        st.asked(2, 0, &[0], 8);
+        assert!(st.soon.is_empty() && st.arenas[0].demand == 3);
+    }
+
+    /// A read that fails costs the request that needed it an error, once: the expert leaves the index, so the next
+    /// request for it reads it again instead of finding the slot, and nothing after that fails for it.
+    #[test]
+    fn a_failed_read_fails_one_request_not_the_cache() {
+        let busy = idle(4);
+        let mut st = state(4);
+        // request 1 reads experts 1 and 2 of layer 0, and expert 8 (layer 1's first) is read ahead
+        for k in [1, 2] {
+            let s = st.claim(0, k, 1, 1, 1, (0, 2), &busy).unwrap();
+            st.held.push((0, s));
+        }
+        let ahead = st.claim(0, 8, 1, 0, 1, (0, 2), &busy).unwrap();
+        let own = st.index[&2].1;
+        assert_eq!(st.arenas[0].used, 3);
+        // a read-ahead nobody asked for: no error, and it is not taken for resident
+        assert!(!st.drop_failed(&[(0, ahead, 8)]));
+        assert!(!st.index.contains_key(&8) && st.arenas[0].used == 2);
+        // the request's own: an error, and the next request for it finds nothing there
+        assert!(st.drop_failed(&[(0, own, 2)]));
+        assert!(!st.index.contains_key(&2) && st.index.contains_key(&1));
+        // the second piece of the same read failing says nothing new
+        assert!(!st.drop_failed(&[(0, own, 2)]));
+        // request 2 reads it again, and an old failure of what the slot held before is not its own
+        st.held.clear();
+        let s = st.claim(0, 2, 1, 2, 2, (0, 2), &busy).unwrap();
+        st.held.push((0, s));
+        assert!(!st.drop_failed(&[(0, s, 8)]));
+        assert_eq!((st.index[&2], st.arenas[0].used), ((0, s), 2));
+    }
+
+    /// A reader thread names the read that failed, before the slot counts as landed, and goes on with the next.
+    #[test]
+    fn a_reader_names_the_read_that_failed() {
+        let path = std::env::temp_dir().join(format!("torc-ecache-reader-{}", std::process::id()));
+        std::fs::write(&path, [7u8; 4096]).unwrap();
+        let f = File::open(&path).unwrap();
+        let mut buf = vec![0u8; 8192];
+        let p = buf.as_mut_ptr() as usize;
+        let job = |slot: usize, off: u64, key: u32| Job {
+            ptr: p + slot * 4096,
+            len: 4096,
+            off,
+            arena: 0,
+            slot,
+            key,
+            req: true,
+        };
+        // the first past the end of the file, the second in it; the queue is closed, so the reader ends after both
+        let jobs = VecDeque::from([job(0, 1 << 20, 5), job(1, 0, 6)]);
+        let q = Queue { jobs: Mutex::new((jobs, 2, Vec::new(), true, 2)), work: Condvar::new(), idle: Condvar::new() };
+        let loading = vec![vec![AtomicU16::new(1), AtomicU16::new(1)]];
+        reader(&q, &f, &loading);
+        let _ = std::fs::remove_file(&path);
+        assert!(loading[0].iter().all(|n| n.load(Ordering::Acquire) == 0));
+        assert_eq!(q.jobs.lock().unwrap().2, [(0, 0, 5)]);
+        assert_eq!(buf[4096..], [7u8; 4096]);
     }
 }

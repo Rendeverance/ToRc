@@ -19,6 +19,7 @@ use crate::moe::apply_group_multi;
 use crate::pool::{self, SyncPtr};
 
 /// One picture's worth of embeddings, in the order the language model reads them.
+#[derive(Clone)]
 pub struct Encoded {
     /// the merged grid: nx columns and ny rows, one row of `emb` a cell
     pub nx: usize,
@@ -750,7 +751,7 @@ unsafe fn value_tile(qkv: &[f32], sc: &[f32], acc: &mut [f32], o: usize, n: usiz
 }
 
 /// The same sweep on aarch64, four lanes a vector, so sixteen lanes are four vectors and the tile keeps twelve of them
-/// live — the most that leaves registers for the loads and the broadcasts.
+/// live - the most that leaves registers for the loads and the broadcasts.
 ///
 /// # Safety
 /// As for the x86-64 kernel: `sc` is `(ntok + KB) * QB`, `acc` is `d * QB`, `qkv` has `3 * n` a row.
@@ -932,9 +933,23 @@ mod tests {
         assert!(fits(&t, 32, 32));
     }
 
+    /// The head's grid, which a token count goes by, is the one the tower gives the picture once it is resized.
+    #[test]
+    fn the_grid_of_a_size_is_the_towers() {
+        use crate::vision::Head;
+        let t = dummy(16, 2, 1152);
+        for (w, h) in [(1, 1), (31, 33), (640, 488), (768, 768), (2048, 1536), (9000, 40)] {
+            let (tw, th) = fit(&t.hp, w, h);
+            let (nx, ny) = t.grid(w, h);
+            assert_eq!((nx * 32, ny * 32), (tw, th), "{w} x {h}");
+            assert_eq!(nx * ny, tokens_for(&t, tw, th), "{w} x {h}");
+        }
+        assert_eq!((t.width(), t.deepstack()), (2048, 0));
+    }
+
     /// What shrinks a big upload is the engine's token ceiling, not the file: a tower whose file states no pixel bound
     /// takes a 2048x1536 page down to 1184x896, which is 37 x 28 = 1036 tokens. `TORC_VIT_MAX_TOKENS` moves that
-    /// ceiling, and the same page then keeps all 64 x 48 = 3072 of its tokens — what an OCR page or a wide screenshot
+    /// ceiling, and the same page then keeps all 64 x 48 = 3072 of its tokens - what an OCR page or a wide screenshot
     /// wants from a server with the context and the feed-forward rows to hold them.
     #[test]
     fn the_token_ceiling_shrinks_a_big_picture_and_the_switch_raises_it() {

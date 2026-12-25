@@ -21,6 +21,34 @@ fn bytemuck_cast(v: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
 }
 
+/// TORC_PROF: the phase tables as milliseconds per prompt token, for a prompt of np tokens just read.
+fn prompt_phases(np: usize) {
+    if !model::switches::on("TORC_PROF") {
+        return;
+    }
+    for (name, phases, table) in model::phase_tables() {
+        let parts: Vec<String> = phases
+            .iter()
+            .zip(table)
+            .map(|(p, ns)| (p, ns.load(std::sync::atomic::Ordering::Relaxed)))
+            .filter(|(_, ns)| *ns > 0)
+            .map(|(p, ns)| format!("{p} {:.4}", ns as f64 / 1e6 / np as f64))
+            .collect();
+        if !parts.is_empty() {
+            eprintln!("prefill ms per token {name}: {}", parts.join(", "));
+        }
+    }
+}
+
+/// The phase tables back to zero.
+fn clear_phases() {
+    for (_, _, table) in model::phase_tables() {
+        for a in table {
+            a.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 fn main() {
     model::set_npu_env();
     model::pool::timer_1ms_if_asked();
@@ -36,9 +64,10 @@ fn main() {
     // else the tuned value, else the rule: 512 on one machine's CPU); block=1 asks for the token-by-token read
     let block: usize = args.iter().find_map(|a| a.strip_prefix("block=")).and_then(|v| v.parse().ok()).unwrap_or(0);
     // the positional arguments are what is left once the name=value options and the flags are taken out
-    const OPTIONS: [&str; 15] = [
+    const OPTIONS: [&str; 16] = [
         "dump=",
         "block=",
+        "reads=",
         "spec=",
         "gen=",
         "mtp=",
@@ -65,6 +94,10 @@ fn main() {
             .and_then(|f| format::meta::Meta::parse(&f.metadata).ok())
             .is_some_and(|mm| mm.str("general.architecture") == Some("inkling2_loop"))
     });
+    if serving {
+        // Ctrl+C and the like: the main machine's connection and the NPU are let go (stop.rs)
+        model::stop::install(|| true);
+    }
     // a pipeline worker loads ahead only its own layers (pipe::own_layers), so it says so before the model loads.
     // Not Inkling's: own_layers counts layers by the qwen engine's split, and Inkling's split counts layer passes
     // (its machines take TORC_CACHE_LAYERS when they need a share, as one machine does)
@@ -206,7 +239,7 @@ fn main() {
         // lastlogits: read the prompt as the server reads it, in blocks of block= with no logits, then the last token
         // alone for its row. Otherwise the whole prompt is one block with every row's logits, and an 8k prompt then
         // holds 8 GB of logits. The ids are the same either way on the CPU, since a token's bits do not depend on its
-        // block — with one exception: a KDA layer's chunked prefill (TORC_GDN_CHUNK) folds inside its chunk, so those
+        // block - with one exception: a KDA layer's chunked prefill (TORC_GDN_CHUNK) folds inside its chunk, so those
         // layers' bits do move with the block. It is off by default, which is why these two reads match
         // a gen run only needs the last row's logits: reading the prompt the way the server does (blocks with no
         // logits, then the last token alone) keeps an 8k+ prompt from paying a full head GEMM per row. dflash
@@ -216,6 +249,28 @@ fn main() {
         // prompt twice its time and keeps every chunked prefill kernel out of the run
         let blk = if block > 0 { block } else { model::tune::block() };
         let mut lg = vec![0.0f32; if last { nv } else { np * nv }];
+        // reads=N: the prompt read N times in this process, each from the zero state and each timed (the first also
+        // pays for what a load leaves to the first use); the last one is the read the reply goes on from
+        let reads: usize = args.iter().find_map(|a| a.strip_prefix("reads=")).and_then(|v| v.parse().ok()).unwrap_or(1);
+        for r in 1..reads.max(1) {
+            clear_phases();
+            let tp = Instant::now();
+            let one = if last {
+                m.prefill_blocks(&tokens[..np - 1], blk, false, &mut |_, _| {})
+                    .and_then(|_| m.prefill(&tokens[np - 1..], (np - 1) as u32, &mut lg))
+            } else {
+                m.prefill(&tokens, 0, &mut lg)
+            };
+            if let Err(e) = one {
+                eprintln!("prefill failed: {e}");
+                std::process::exit(1);
+            }
+            let pf = tp.elapsed().as_secs_f64();
+            eprintln!("read {r} of {reads}: prefill {np} tokens in {pf:.3} s = {:.0} tok/s", np as f64 / pf);
+            prompt_phases(np);
+            m.clear_states();
+        }
+        clear_phases();
         // with MTP, log the prompt's hidden rows as the server does (its MTP start reads them)
         if last && d > 0 {
             m.log_hidden();
@@ -244,37 +299,16 @@ fn main() {
         }
         let mut t = argmax(&lg[lg_last..lg_last + nv]) as u32;
         let mut ids: Vec<u32> = Vec::with_capacity(ng + 16);
-        // TORC_PROF: the phase tables still hold the prompt's work; dump it per prefill token before the reset
-        // (the decode report below keeps reading the same tables, just from here on)
-        if model::switches::on("TORC_PROF") {
-            for (name, phases, table) in model::phase_tables() {
-                let parts: Vec<String> = phases
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| table[*i].load(std::sync::atomic::Ordering::Relaxed) > 0)
-                    .map(|(i, p)| {
-                        format!(
-                            "{p} {:.2}",
-                            table[i].load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e3 / (pf * 1e6)
-                        )
-                    })
-                    .collect();
-                if !parts.is_empty() {
-                    eprintln!("prefill ms per token {name}: {}", parts.join(", "));
-                }
-            }
-        }
+        // TORC_PROF: the phase tables still hold the prompt's work; print it before the reset (the decode report below
+        // reads the same tables, from here on)
+        prompt_phases(np);
         // from here on the profile tables hold the reply's work alone, without the prompt's
         m.prof = Default::default();
         for a in &model::pipe::TRIP {
             a.store(0, std::sync::atomic::Ordering::Relaxed);
         }
         let cache0 = m.w.cache.as_ref().map(|c| c.stats());
-        for (_, _, table) in model::phase_tables() {
-            for a in table {
-                a.store(0, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        clear_phases();
         let mut t1 = Instant::now();
         let (mut passes, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
         // passes and seconds by pass size; kept / verified by position in the chain
@@ -330,7 +364,7 @@ fn main() {
                 let tk = Instant::now();
                 let (mut drafts, confs) = df.propose(&m.w, t, p as u32, k).expect("dflash propose");
                 if dconf > 0.0 {
-                    // the drafter's own softmax: from the first proposal it doubts onward, drop the tail — verifying
+                    // the drafter's own softmax: from the first proposal it doubts onward, drop the tail - verifying
                     // a row the draft itself expects to miss is pure cost
                     if let Some(j) = confs.iter().position(|c| *c < dconf) {
                         drafts.truncate(j);
@@ -737,6 +771,9 @@ fn main() {
         }
         if let Some((w, g)) = model::npu::stats() {
             eprintln!("npu: {g} graphs, {w:.3} s CPU waited on the NPU");
+        }
+        if let Some(b) = model::npu::busy_s() {
+            eprintln!("npu: about {b:.3} s busy on graphs");
         }
         model::npu::write_profile(m.h.n_layer, m.h.n_expert);
         return;

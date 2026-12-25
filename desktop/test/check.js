@@ -48,7 +48,9 @@ for (const d of ['data', 'mcps', 'chats', 'models']) fs.mkdirSync(path.join(root
 const app = path.join(root, 'ToRc.exe');
 fs.copyFileSync(exe, app);
 fs.copyFileSync(path.join(__dirname, 'echo-mcp.js'), path.join(root, 'mcps', 'echo-mcp.js'));
-const settings = { lastModel: model, binDir: bin, port: 8090, ctx: 16384, basic: { compact: true, wake: true } };
+const settings = {
+  lastModel: model, binDir: bin, port: 8090, ctx: 16384, basic: { compact: true, wake: true }, updateAsked: true,
+};
 fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settings));
 
 (async () => {
@@ -114,7 +116,26 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
   };
   const readOf = (turn) => Number(((turn && turn.speeds) || '').match(/read ([\d,]+) new/)?.[1]?.replace(/,/g, ''));
 
-  // ---- a model, a chat, the built-in tools
+  // ---- a model, a chat, the built-in tools. On a Snapdragon the first Load asks about the NPU, once: with the CPU
+  // chosen the model loads, and no later Load asks again
+  if ((await page('S.info.npu')) === 'snapdragon') {
+    await page('loadNow()');
+    const asks = await page("document.querySelector('.consent') ? document.querySelector('.consent').textContent : ''");
+    check('the first load asks about the NPU', /Use the NPU\?/.test(asks) && !(await page('S.loading')), asks);
+    await sleep(500);
+    const has = await page('window.torc.npuLibrary()');
+    const buttons = "[...document.querySelectorAll('.consent .btn')]";
+    const link = await page(`${buttons}.some((b) => /GenieX/.test(b.textContent) && b.offsetParent !== null)`);
+    check('GenieX is offered where it is missing', link === !has, `library here: ${has}, offered: ${link}`);
+    await click('.consent .btn', 'CPU only');
+    for (let i = 0; i < 600 && !(await page('S.loaded')); i++) await sleep(500);
+    await page("noteLine('npu: the runtime takes 4 of 12 wider weight types as they are')");
+    const old = await page("[...document.querySelectorAll('.pane-pending')].map((n) => n.innerText).join(' ')");
+    check('an old GenieX is said, with the way to a newer one', /older one/.test(old) && /Get GenieX/.test(old), old);
+    await page('(() => { S.notices = []; renderPane(); })()');
+    const kept = await page('({ npu: S.settings.npu, asked: S.settings.asked.npu, sheet: !!$("sheet").firstChild })');
+    check('CPU only loads the model and is remembered', !kept.npu && kept.asked && !kept.sheet, JSON.stringify(kept));
+  }
   await page('loadNow()');
   check('the model loads', !!(await page('S.loaded')), await page("$('status').textContent"));
   let turn = await say('What is 12 times 12? Answer with the number only.');
@@ -140,14 +161,20 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
   const calc = !!turn && (turn.used || []).some((u) => u.name === 'calc');
   const sum = calc && turn.text.replace(/,/g, '').includes('370370368');
   check('the model calls calc', sum, turn && turn.text.slice(0, 60));
-  // the Thinking folds open and close together, and the next reply's fold opens the way the last were left
+  // the Thinking folds open and close together, and the next reply's fold opens the way the last were left (asked again
+  // while a reply comes without any: a model may do that even with Thinking on)
   const folds = "[...document.querySelectorAll('details.thinking:not([hidden])')].map((d) => d.open)";
   const fold = "document.querySelector('details.thinking:not([hidden]) summary').click()";
   await page(fold);
   await sleep(400);
   const foldsOpen = await page(folds);
-  turn = await say('What is 9 times 9? Answer with the number only.');
+  await think();
+  for (let i = 0; i < 4 && !(i && turn && turn.thinking); i++) {
+    turn = await say(`Which is larger, ${17 + i} * 23 or 19 * 21? Work it out first.`);
+  }
   const after = await page(folds);
+  await think();
+  await think();
   await page(fold);
   await sleep(400);
   const closed = await page(folds);
@@ -170,6 +197,11 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
   check('the chat compacts', !!note1, await page("$('status').textContent"));
   turn = await say('What two numbers did I first ask you to multiply? One line.');
   check('the model answers from the summary', !!turn && turn.text.includes('12'), turn && turn.text.slice(0, 80));
+  // the list is kept up without the shell reading every chat again
+  await page('(() => { const was = torc.chats; S.asked = 0; torc.chats = () => (S.asked++, was()); })()');
+  await say('Thanks. Say OK.');
+  const list = await page('({ first: S.chats[0].id === S.chat.id, title: S.chats[0].title, asked: S.asked })');
+  check('a saved reply puts its chat first and reads no other', list.first && !!list.title && !list.asked, list.title);
   const cid = await page('S.chat.id');
   const turns = await page('S.chat.turns.length');
   await page('startNew()');
@@ -182,6 +214,19 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
     compacted = await page('(!S.busy && S.chat.compact && S.chat.compact.upto > 0 && S.chat.compact.note) || null');
   }
   check('the model compacts its own chat', !!compacted, r.turn && r.turn.text.slice(0, 60));
+
+  // ---- the message box grows with its text, to a limit, and goes back once it is empty
+  const tall = async (lines) => {
+    await page(
+      `(() => { const i = $('input'); i.value = 'a line\\n'.repeat(${lines});
+        i.dispatchEvent(new Event('input')); })()`,
+    );
+    return page("$('input').offsetHeight");
+  };
+  const heights = [await tall(0), await tall(4), await tall(60), await tall(0)];
+  const grows =
+    heights[1] > heights[0] + 40 && heights[2] > heights[1] && heights[2] <= 180 && heights[3] === heights[0];
+  check('the message box grows with its text, to a limit', grows, heights.join(', '));
 
   // ---- Stop, attachments, a message too big
   await page('startNew()');
@@ -213,7 +258,42 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
   await page(`(async () => { $('input').value = ${JSON.stringify('word '.repeat(40000))}; await send(); })()`);
   const refused = (await page('S.chat.turns.length')) === before;
   check('a message too big for the context is refused before it is sent', refused);
+  // a picture counts too: with room for 1,000 tokens the text would go, the picture does not
+  const full = await page(`(async () => {
+    const was = S.loadedCtx;
+    S.loadedCtx = (S.chat.used || 0) + 1000;
+    S.images.push({ name: 'p.png', path: '', url: 'data:image/png;base64,AAAA' });
+    $('input').value = 'What is this?';
+    await send();
+    const got = { toast: (document.querySelector('.toast') || {}).textContent, left: S.images.length };
+    S.images = [];
+    showAttached();
+    S.loadedCtx = was;
+    return got;
+  })()`);
+  const same = (await page('S.chat.turns.length')) === before;
+  check('and so is a picture there is no room for', same && full.left === 1 && /room for/.test(full.toast), full.toast);
   await page("$('input').value = ''");
+
+  // ---- with saving off, a chat with something in it is left only on a yes
+  await page('setSettings({ saveChats: false })');
+  await page('startNew()');
+  check('an empty chat is left without asking', !(await page("!!document.querySelector('#asks .ask')")));
+  await say('Say hello.');
+  const mine = await page('S.chat.id');
+  const leave = async (button) => {
+    await click('#pane .pane-acts .btn', 'New chat');
+    await sleep(300);
+    const asks = await page("(document.querySelector('#asks .ask-text') || {}).textContent || ''");
+    const still = (await page('S.chat.id')) === mine;
+    await click('#asks .ask .btn', button);
+    await sleep(300);
+    return /not saved/.test(asks) && still;
+  };
+  const stays = (await leave('Stay here')) && (await page('S.chat.id')) === mine;
+  const leaves = (await leave('Start a new chat')) && (await page('S.chat.turns.length')) === 0;
+  check('an unsaved chat is asked about before it is left', stays && leaves, `stay ${stays}, leave ${leaves}`);
+  await page('setSettings({ saveChats: true })');
 
   // ---- an MCP server of your own, kept in mcps
   const pidFile = path.join(root, 'echo.pid');
@@ -224,7 +304,7 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
     up = await page("(S.servers || []).find((k) => k.name === 'echo' && k.state === 'connected') || null");
   }
   await page('closeSheet()');
-  check('a server in mcps connects by its name alone', !!up && up.tools.length === 1, up ? '1 tool' : '');
+  check('a server in mcps connects by its name alone', !!up && up.tools.length === 3, up && up.tools.join());
   await page('startNew()');
   r = await sayAllowing('Use the shout tool on the text "quiet please" and tell me exactly what it gave back.');
   const shouted = !!r.turn && r.turn.text.includes('QUIET PLEASE');
@@ -232,7 +312,42 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
   turn = await say('Thanks. Answer in one word, without tools: was it in capital letters?');
   const fresh = readOf(turn);
   check('after a tool call the next message reads only the new part', fresh > 0 && fresh < 200, fresh);
-  const pid = fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, 'utf8')) : 0;
+  // Stop while a tool runs. hold is told so and its server stays; jam reads nothing any more, so its server is ended
+  // and started again. Either way the turn ends at once and the next call is answered
+  const pidNow = () => (fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, 'utf8')) : 0);
+  const alive = (p) => {
+    try {
+      return process.kill(p, 0);
+    } catch (_) {
+      return false;
+    }
+  };
+  for (const tool of ['hold', 'jam']) {
+    await page('startNew()');
+    const was = pidNow();
+    await page(`(() => { $('input').value = 'Call the ${tool} tool now, with no arguments.'; send(); })()`);
+    let asked = false;
+    for (let i = 0; i < 480 && !asked && (await page('S.busy')); i++) {
+      await sleep(250);
+      asked = await page("!!document.querySelector('#asks .ask .btn.primary')");
+    }
+    if (asked) await click('#asks .ask .btn', 'Allow');
+    await sleep(1000);
+    const running = asked && (await page('S.busy'));
+    await page('window.torc.stop()');
+    await sleep(1500);
+    check(`Stop ends a turn while its tool runs (${tool})`, running && !(await page('S.busy')), `asked ${asked}`);
+    if (tool === 'jam') for (let i = 0; i < 60 && pidNow() === was; i++) await sleep(250);
+    await sleep(500);
+    const cancelled = fs.existsSync(`${pidFile}.cancelled`);
+    const right = tool === 'hold' ? cancelled && pidNow() === was : pidNow() !== was && !alive(was);
+    check(tool === 'hold' ? 'its server is told and stays' : 'a stuck server is ended and started again', right);
+    await page("$('input').value = ''");
+    await page('startNew()');
+    r = await sayAllowing('Use the shout tool on the text "still here" and tell me exactly what it gave back.');
+    check('and the next call is answered', !!r.turn && r.turn.text.includes('STILL HERE'), r.turn && r.turn.text);
+  }
+  const pid = pidNow();
   await page("removeServer(S.settings.mcp.find((m) => m.name === 'echo'))");
   await page('closeSheet()');
   let gone = false;
@@ -280,7 +395,15 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
   await page('openSettings()');
   const sheetText = await page("document.querySelector('.sheet').textContent");
   check('Settings has the Share settings group', /Share settings/.test(sheetText));
+  const look = JSON.parse(await page('window.torc.updateCheck().then((r) => JSON.stringify(r))'));
+  const put = JSON.parse(await page('window.torc.updateInstall().then((r) => JSON.stringify(r))'));
+  check('with the update check off, the app asks GitHub nothing', look.off === true && put.off === true);
   await page('closeSheet()');
+  await page('askUpdateOnce()');
+  const question = await page("sheetIs('Check for new versions?')");
+  await page('closeSheet()');
+  const off = (await page('window.torc.settings().then((s) => s.updateCheck)')) === false;
+  check('its question closed without an answer leaves it off', question && off);
 
   // ---- what a new user does first: with a model loaded, a new context typed in and Load pressed again, by the buttons
   const reload = async (n) => {
@@ -312,6 +435,22 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
     turn = await say('What is 7 times 8? Answer with the number only.');
     check('and it answers', !!turn && turn.text.includes('56'), turn && turn.text.slice(0, 40));
   }
+
+  // ---- a settings file that cannot be written: a folder stands where the new one is first written. The app says so,
+  // and Load still goes by what the screen shows (the engine is asked for its threads)
+  const block = path.join(root, 'data', 'settings.tmp');
+  fs.mkdirSync(block);
+  await page("setSettings({ threads: '3' })");
+  const told = await page("(document.querySelector('.toast') || {}).textContent || ''");
+  check('a settings file that cannot be written is said', /couldn't be saved/.test(told), told);
+  await page('loadNow()');
+  const runs = await page('window.torc.engineSettings()');
+  const threads = runs && runs.profile && runs.profile.in_use.threads;
+  check('and Load uses what is on the screen', threads === 3, `${threads} threads`);
+  fs.rmdirSync(block);
+  await page("setSettings({ threads: 'auto' })");
+  await page('loadNow()');
+  check('and the engine loads again as before', !!(await page('S.loaded')), await page("$('status').textContent"));
 
   // ---- every screen opens from its own button, and the view switch goes both ways
   const opened = [];
@@ -399,6 +538,10 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
   // ---- Vision: the vision file beside the model, a picture asked about
   if (opt('vision')) await vision(opt('vision'));
 
+  // ---- a reply cut off half way: the engine is ended while it writes. The text stays, in the saved chat too, and
+  // Try again, once a model is loaded, puts a whole reply in its place
+  await cutOff();
+
   await page('unload()');
   await sleep(1000);
   check('the model unloads', !(await page('S.loaded')));
@@ -409,7 +552,65 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
   if (args.includes('--two')) await twoMachines();
   // ---- a GGUF converted in the app, then loaded
   if (opt('gguf')) await convert(opt('gguf'));
+  await closes();
   finish(proc);
+
+  // Last: the window's own ×. A chat no file has holds it open until the person says so, and then the app ends
+  async function closes() {
+    const press = async () => {
+      execSync(`powershell -NoProfile -Command "[void](Get-Process -Id ${proc.pid}).CloseMainWindow()"`);
+      await sleep(1000);
+      return page("(document.querySelector('#asks .ask-text') || {}).textContent || ''");
+    };
+    await page('setSettings({ saveChats: false }).then(() => startNew())');
+    await page("(() => { S.chat.turns.push({ role: 'user', text: 'kept nowhere' }); S.unsaved = true; render(); })()");
+    const asks = await press();
+    await click('#asks .ask .btn', 'Stay here');
+    await sleep(500);
+    const stays = proc.exitCode === null && (await page('S.chat.turns.length')) === 1;
+    const again = await press();
+    await page('setSettings({ saveChats: true })');
+    page("[...document.querySelectorAll('#asks .ask .btn')].find((b) => b.textContent === 'Close ToRc').click()");
+    for (let i = 0; i < 40 && proc.exitCode === null; i++) await sleep(250);
+    const ended = proc.exitCode !== null;
+    const ok = /not saved/.test(asks) && /not saved/.test(again) && stays && ended;
+    check('closing the window asks about an unsaved chat', ok, `asked "${asks}", stay ${stays}, ended ${ended}`);
+  }
+
+  // a reply is being written: waits until it has some text (or 60 s)
+  async function writing() {
+    for (let i = 0; i < 240; i++) {
+      if (await page("((S.chat.turns[S.chat.turns.length - 1] || {}).text || '').length > 20")) return true;
+      await sleep(250);
+    }
+    return false;
+  }
+
+  async function cutOff() {
+    await page('startNew()');
+    await page("(() => { $('input').value = 'Count from 1 to 60 in words.'; send(); })()");
+    await writing();
+    // the app's own engine, by the port it listens on: another torc-server on this machine is left alone
+    const ps = 'Stop-Process -Force -Id (Get-NetTCPConnection -LocalPort 8090 -State Listen).OwningProcess';
+    execSync(`powershell -NoProfile -Command "${ps}"`, { stdio: 'ignore' });
+    for (let i = 0; i < 40 && (await page('S.busy')); i++) await sleep(250);
+    const cut = await last();
+    const keeps = !!cut && cut.role === 'assistant' && cut.text.length > 20 && !!cut.cut;
+    check('a reply cut off keeps its text and says why', keeps, cut && cut.cut);
+    const file = path.join(root, 'chats', `${await page('S.chat.id')}.json`);
+    const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).turns.pop() : {};
+    check('and the saved chat holds the same', keeps && saved.text === cut.text && saved.cut === cut.cut);
+    await page('loadNow()');
+    await page("$('input').value = 'a draft'");
+    await click('.cut .btn', 'Try again');
+    await writing();
+    await page('window.torc.stop()');
+    for (let i = 0; i < 40 && (await page('S.busy')); i++) await sleep(250);
+    const anew = await page("({ n: S.chat.turns.length, cut: S.chat.turns[1].cut, draft: $('input').value })");
+    check('Try again replaces it, and leaves the box alone', anew.n === 2 && !anew.cut && anew.draft === 'a draft');
+    await page("$('input').value = ''");
+    await page('startNew()');
+  }
 
   // a screenshot of the window, into the run's folder
   async function shot(name) {

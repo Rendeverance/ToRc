@@ -9,6 +9,10 @@ pub mod neon;
 pub mod neon_mm;
 #[cfg(target_arch = "x86_64")]
 pub mod x86;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+pub mod x86_512;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+pub mod x86_512hc;
 #[cfg(target_arch = "x86_64")]
 pub mod x86_gemm;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]

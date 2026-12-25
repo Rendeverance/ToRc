@@ -13,7 +13,7 @@ One thing to know before you start: ToRc runs a lot of different models through 
 5. **Quality before and after.**
    - On the CPU the output has to be identical, bit for bit. Run `cargo test --release`, then on the main branch `torc-golden record <models folder>` with the models you have, and on your change `torc-golden check <models folder>`, and say they passed. The hashes in `tools/golden.json` only match my exact model files, so record your own; a check that compared nothing says so and fails.
    - The same input has to give the same bits every time, too. For anything that runs on several threads, run `torc-repeat <model> <text file> 1800 512,1024,256 30`: it reads the same prompt 30 times in one process, in three block sizes, and names the first position of any run that differs from the first. A race shows up as an occasional run that differs.
-   - Where the output is allowed to move (the GPU and NPU tiers, a new rounding), say by how much. `TORC_GPU_CHECK=1` prints the GPU's largest difference from the CPU. For anything else, dump the logits before and after with `torc-run` and compare them with `torc-kl`.
+   - Where the output is allowed to move (the GPU and NPU tiers, a new rounding), say by how much, and add its switch to `NUMERICS` in `model/src/runtime/markfile.rs`, so that a chat saved with it on is not taken up with it off. `TORC_GPU_CHECK=1` prints the GPU's largest difference from the CPU. For anything else, dump the logits before and after with `torc-run` and compare them with `torc-kl`.
 6. **Knock-on effects.** Anything else it touches: other models' speed, memory use, load time, the tune files, the other platform (ARM or x86). If you couldn't test something, say so and I'll test it here.
 
 One change per PR. A speed-up and a tidy-up in the same PR can't be measured apart.
@@ -41,6 +41,10 @@ A model with a network of its own is one folder under `model/src/models/`: its f
 - **Tool calls** are read out of the reply in the family's own syntax and handed to the server as `Call`s, so the server never sees the format.
 - **Auto-tune has to work with it.** A model with a network of its own needs an `Engine` in `torc-tune.rs` (read a prompt in blocks, write one token, clear, and which settings it reads), and one line in its `load`. Without it Auto-tune refuses the model, and nothing else will tell you. Its load registers its untuned block with `tune::set_block_rule` and calls `tune::set_reads_block`, and its server reads `tune::block()`, so an untuned run reads exactly as before. Check in the code that every setting Auto-tune offers reaches the model's code path, and say in its `Engine` when one doesn't. On two machines, a pipe that sends prompt blocks without waiting for their replies has to have read them all before any settings message goes out.
 - **Run Auto-tune on the model on a real machine** before the PR, and show: untuned, old code against new, gives the same reply and the same speed; the tune finishes with every candidate exact on the CPU; and tuned against untuned on the server gives the same reply and the speed Auto-tune measured.
+
+## Adding a vision head
+
+A vision file of a type ToRc doesn't read yet is one file in `model/src/vision/`: [VISION.md](VISION.md) walks through it.
 
 ## The desktop app
 

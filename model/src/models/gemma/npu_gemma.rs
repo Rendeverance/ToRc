@@ -13,6 +13,9 @@
 //!
 //! It is not bit-identical to the CPU path (the HTP uses f16/f32 arithmetic), so it is checked against that path by
 //! tolerance.
+//!
+//! There is no CPU to fall back to here, since the cache is on the NPU. So a graph runs on the engine's own thread, and
+//! an NPU that does not answer within TORC_NPU_WAIT_S ends the process with a line that says so (ggml::call).
 
 use crate::gemma::GemmaHp;
 use crate::weights::Weights;
@@ -93,6 +96,8 @@ pub struct GemmaNpu {
     pub cap: bool,
     /// the last run's hidden rows after the final norm, one row (d_model) per row of logits
     pub hid: Vec<f32>,
+    /// what a call into ggml threw: the session is not trusted after that, so every later run fails with it
+    broken: Option<String>,
 }
 
 const SPAN: usize = 256;
@@ -134,7 +139,8 @@ impl GemmaNpu {
             // an exception in ggml here (a buffer the driver will not map) comes back as an error (Linux)
             let buft = g.buft;
             // SAFETY: ctx holds only metadata tensors, and the buffer type is the open session's
-            let buf = match ggml::guarded(|| unsafe { (f.ggml_backend_alloc_ctx_tensors_from_buft)(ctx, buft) }) {
+            let alloc = || unsafe { (f.ggml_backend_alloc_ctx_tensors_from_buft)(ctx, buft) };
+            let buf = match ggml::load_call("a buffer was made", alloc) {
                 Ok(b) => b,
                 Err(e) => {
                     drop_ctx();
@@ -164,7 +170,10 @@ impl GemmaNpu {
                 if (f.ggml_nbytes)(t) != d.len() {
                     return err("NPU: a tensor's size does not match its data");
                 }
-                (f.ggml_backend_tensor_set)(t, d.as_ptr().cast(), 0, d.len());
+                ggml::load_call("a weight was uploaded", || {
+                    (f.ggml_backend_tensor_set)(t, d.as_ptr().cast(), 0, d.len())
+                })
+                .map_err(|e| format::Error(format!("NPU: weight upload: {e}")))?;
             }
             Ok(d.len())
         };
@@ -344,6 +353,7 @@ impl GemmaNpu {
             graphs: HashMap::new(),
             cap: true,
             hid: Vec::new(),
+            broken: None,
         })
     }
 
@@ -479,7 +489,8 @@ impl GemmaNpu {
             (f.ggml_set_output)(lo);
             (f.ggml_build_forward_expand)(gf, lo);
             let alloc = (f.ggml_gallocr_new)(self.g.buft);
-            if alloc.is_null() || !(f.ggml_gallocr_alloc_graph)(alloc, gf) {
+            let place = || (f.ggml_gallocr_alloc_graph)(alloc, gf);
+            if alloc.is_null() || ggml::call("a graph was given its memory", place) != Ok(true) {
                 // the graph is not kept, so its allocator and context go now
                 if !alloc.is_null() {
                     (f.ggml_gallocr_free)(alloc);
@@ -535,6 +546,9 @@ impl GemmaNpu {
         if end > self.n_ctx {
             return err("position past the context");
         }
+        if let Some(e) = &self.broken {
+            return err(format!("NPU: stopped by an earlier failure ({e}); restart to use it again"));
+        }
         let (r, win) = (self.ring, self.h.window as usize);
         let nkf = (end.div_ceil(SPAN) * SPAN).min(self.n_ctx);
         let nks = (end.div_ceil(SPAN) * SPAN).min(r);
@@ -578,8 +592,14 @@ impl GemmaNpu {
             set(b.mask_full, mf.as_ptr().cast(), mf.len() * 2);
             set(b.mask_swa, ms.as_ptr().cast(), ms.len() * 2);
             set(b.oid, oid.as_ptr().cast(), oid.len() * 4);
-            if (f.ggml_backend_graph_compute)(self.g.be, b.graph) != 0 {
-                return err("NPU: graph compute failed");
+            let (be, graph) = (self.g.be, b.graph);
+            match ggml::call("a graph ran", || (f.ggml_backend_graph_compute)(be, graph)) {
+                Ok(0) => {}
+                Ok(_) => return err("NPU: graph compute failed"),
+                Err(e) => {
+                    self.broken = Some(e.clone());
+                    return err(format!("NPU: {e}"));
+                }
             }
             if !out.is_empty() {
                 let nv = self.h.n_vocab;
@@ -646,7 +666,7 @@ impl Drop for GemmaNpu {
     fn drop(&mut self) {
         let f = &self.g.f;
         // SAFETY: everything here was made by this model and is freed once
-        unsafe {
+        let _ = ggml::load_call("the NPU's buffers were freed", || unsafe {
             for (_, b) in self.graphs.drain() {
                 (f.ggml_gallocr_free)(b.alloc);
                 (f.ggml_free)(b.ctx);
@@ -655,6 +675,6 @@ impl Drop for GemmaNpu {
                 (f.ggml_backend_buffer_free)(p.buf);
                 (f.ggml_free)(p.ctx);
             }
-        }
+        });
     }
 }

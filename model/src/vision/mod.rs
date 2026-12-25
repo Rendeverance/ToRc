@@ -3,7 +3,8 @@
 //! A vision model is two files. The language model is what `Model` already runs; the second (llama.cpp calls it
 //! `--mmproj`) holds a CLIP-style tower for the picture and a merger that writes the language model's width. This
 //! folder reads that file (mmproj), runs the tower (encoder), and turns the bytes of a JPEG or a PNG into normalised
-//! pixels (pixel).
+//! pixels (pixel). The two files here are one projector type, qwen3vl's; the server reaches it as a `Head` from a table
+//! (head, qwen3vl), so that another type is another file and one line there (VISION.md).
 //!
 //! What leaves here is one f32 row per image token, in the order the prompt's image placeholders are read, plus the
 //! grid those tokens sit on. `Engine::apply_images` (models/qwen/serve.rs) expands each `<|vision_start|>
@@ -19,9 +20,12 @@
 //! page shows while a request is holding a picture.
 
 pub mod encoder;
+pub mod head;
 pub mod mmproj;
 pub mod pixel;
+pub mod qwen3vl;
 
 pub use encoder::{Encoded, fit, fits, tokens_for};
-pub use mmproj::{Info, Mmproj, SUPPORTED};
+pub use head::Head;
+pub use mmproj::{Info, Mmproj};
 pub use pixel::{Pixmap, Resize, decode};

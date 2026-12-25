@@ -23,8 +23,9 @@ function modelCard() {
   const card = el('div', 'pane-card');
 
   const head = el('div', 'pane-model');
-  head.append(el('span', S.loaded ? 'dot good' : 'dot'), el('b', '', S.loaded || 'No model loaded'));
-  if (S.loaded) {
+  const what = S.loaded || (S.loading ? 'Loading the model' : 'No model loaded');
+  head.append(el('span', S.loaded ? 'dot good' : 'dot'), el('b', '', what));
+  if (S.loaded || S.loading) {
     const off = el('button', 'unload', 'Unload');
     off.title = 'Stop the engine and free the memory';
     off.onclick = unload;
@@ -32,7 +33,7 @@ function modelCard() {
   }
   card.append(head);
   // nothing loads by itself when ToRc starts: the model last chosen is one press away
-  if (!S.loaded && s.lastModel && !S.job) {
+  if (!S.loaded && !S.loading && s.lastModel && !S.job) {
     const again = el('button', 'btn primary pane-load', `Load ${baseName(s.lastModel).replace(/\.torc$/i, '')}`);
     again.title = 'Load it with the settings on Load a model';
     again.onclick = loadNow;
@@ -47,6 +48,14 @@ function modelCard() {
     again.title = 'Load the model again so the changes take effect';
     again.onclick = loadNow;
     note.append(again);
+    card.append(note);
+  }
+
+  // what the engine said about how this model runs here, the whole line in the tooltip
+  for (const n of S.notices) {
+    const note = el('div', 'pane-pending', n.text);
+    note.title = n.line;
+    if (n.about === 'npu' || n.about === 'geniex') note.append(geniexButton(n.about === 'geniex'));
     card.append(note);
   }
 
@@ -68,8 +77,9 @@ function modelCard() {
   card.append(meter);
   fact('CPU threads', String(run.threads));
   fact('NPU', npuState(run));
-  fact('GPU for long prompts', run.gpu ? 'on' : 'off');
-  fact('Machines', S.asWorker ? 'two, this the second' : run.worker ? 'two' : 'one');
+  fact('GPU for long prompts', !startedWith(run, 'gpu', 'TORC_GPU_ATTN') ? 'off' : noticed('gpu') ? 'not used' : 'on');
+  const two = (run.env || {}).TORC_PIPE ?? run.worker;
+  fact('Machines', S.asWorker ? 'two, this the second' : two ? 'two' : 'one');
   if (S.loaded && !S.asWorker) {
     // the shell shares it only with a key
     const isShared = run.share && !!(run.apiKey || '').trim();
@@ -121,6 +131,7 @@ function modelCard() {
     if (chat.turns.length) keep();
   });
   picker.title = 'What the model is told before this chat starts';
+  picker.setAttribute('aria-label', 'Primer');
   primer.append(el('span', '', 'Primer'), picker);
   card.append(primer);
 
@@ -146,6 +157,7 @@ function modelCard() {
     { min: 5, max: 50, step: 5, className: 'share-box' },
   );
   share.title = 'How long a compact summary aims to be, as a share of the context the chat holds';
+  share.setAttribute('aria-label', 'Compact target, percent');
   const unit = el('span', 'share');
   unit.append(share, document.createTextNode('%'));
   target.append(el('span', '', 'Compact target'), unit);
@@ -153,8 +165,16 @@ function modelCard() {
   return card;
 }
 
+// Whether the engine starts with a mode: its switch in Advanced wins over the Load screen's (switches_for, main.rs),
+// and the engine takes 1 for on (pure too, for the NPU) and anything else for off.
+function startedWith(run, key, name) {
+  const typed = (run.env || {})[name];
+  return typed === undefined ? !!run[key] : typed === '1' || (key === 'npu' && typed === 'pure');
+}
+
 function npuState(run) {
-  if (S.info.npu === 'snapdragon') return (run || S.settings).npu ? 'on' : 'off';
+  if (S.info.npu === 'snapdragon')
+    return !startedWith(run, 'npu', 'TORC_NPU') ? 'off' : noticed('npu') ? 'not used' : 'on';
   return S.info.npu === 'none' ? 'none' : 'not supported yet';
 }
 
@@ -180,12 +200,20 @@ function chatRow(c) {
   open.onclick = () => openChat(c.id);
   const remove = confirmButton('chat-del', '×', 'Delete?', async () => {
     if (S.busy && c.id === S.chat.id) return toast('Wait for the reply to finish, or press Stop');
-    await window.torc.chatDel(c.id);
-    S.chats = S.chats.filter((k) => k.id !== c.id);
-    if (c.id === S.chat.id) S.chat = newChat();
+    const r = await window.torc.chatDel(c.id);
+    // not deleted: a chat that was never saved, or whose file has gone, still leaves the list
+    S.chats = r.ok ? S.chats.filter((k) => k.id !== c.id) : await window.torc.chats();
+    if (S.chats.some((k) => k.id === c.id)) {
+      return toast('That chat could not be deleted: another program has its file');
+    }
+    if (c.id === S.chat.id) {
+      S.chat = newChat();
+      S.unsaved = false;
+    }
     render();
   });
   remove.title = 'Delete this chat';
+  remove.setAttribute('aria-label', `Delete the chat ${c.title || 'New chat'}`);
   r.append(open, remove);
   return r;
 }
@@ -199,9 +227,48 @@ function setModel() {
   $('btnLoad').textContent = S.loaded ? 'Change model' : 'Load a model';
 }
 
-function startNew() {
+// Whether the chat on screen may be left for another. One that no file has would be gone, so the person is asked
+// first, over the message box; `what` names the button that goes ahead. A second press asks again in place of the
+// first, and a message sent meanwhile is an answer too: stay.
+async function mayLeave(what) {
+  // saving turned on since, or a save that failed before: tried once more, and nothing to ask when it works
+  if (S.unsaved && S.settings.saveChats) await keep();
+  if (!S.unsaved) return true;
+  if (S.leaving) S.leaving(false);
+  return new Promise((resolve) => {
+    const bar = el('div', 'ask');
+    S.leaving = (yes) => {
+      bar.remove();
+      S.leaving = null;
+      resolve(yes);
+    };
+    const stay = el('button', 'btn primary', 'Stay here');
+    stay.onclick = () => S.leaving(false);
+    const go = el('button', 'btn', what);
+    go.onclick = () => S.leaving(true);
+    bar.append(el('span', 'ask-text', 'This chat is not saved. Once you leave it, it is gone.'), go, stay);
+    $('asks').append(bar);
+    stay.focus();
+  });
+}
+
+// The window is being closed, and the shell holds it open for the answer. It is told at once that the page is there:
+// one that says nothing is closed at the next press.
+async function closing() {
+  window.torc.closing(false);
+  // a reply being written is in no file yet: with saving on, mayLeave saves the chat with as much of it as there is
+  if (S.busy && S.chat.turns.length) S.unsaved = true;
+  // the question stands over the message box, behind any sheet, and a job's sheet stays up
+  if (S.unsaved && S.job) return toast(WAIT_FOR_JOB);
+  if (S.unsaved) closeSheet();
+  if (await mayLeave('Close ToRc')) window.torc.closing(true);
+}
+
+async function startNew() {
   if (S.busy) return toast('Wait for the reply to finish, or press Stop');
+  if (!(await mayLeave('Start a new chat'))) return;
   S.chat = newChat();
+  S.unsaved = false;
   $('speeds').textContent = '';
   render();
   $('input').focus();
@@ -212,7 +279,9 @@ async function openChat(id) {
   if (S.busy) return toast('Wait for the reply to finish, or press Stop');
   const chat = await window.torc.chatGet(id);
   if (!chat) return toast('That chat could not be read');
+  if (!(await mayLeave('Open the other chat'))) return;
   S.chat = Object.assign(newChat(), chat);
+  S.unsaved = false;
   $('speeds').textContent = '';
   render();
 }
@@ -221,10 +290,13 @@ async function unload() {
   if (S.busy) return toast('Wait for the reply to finish, or press Stop');
   if (S.job) return toast(WAIT_FOR_JOB);
   setStatus('Unloading', true);
+  // while a model loads: the load ends when its engine does, and says so (loadNow)
+  if (S.loading) {
+    S.loadStopped = true;
+    return window.torc.unload();
+  }
   await window.torc.unload();
-  S.loaded = null;
-  S.vision = false;
-  S.asWorker = false;
+  Object.assign(S, { loaded: null, vision: false, asWorker: false, notices: [] });
   setStatus('No model loaded', false);
   render();
 }

@@ -68,9 +68,9 @@ unsafe impl Sync for Pool {}
 
 static POOL: OnceLock<Pool> = OnceLock::new();
 
-/// The logical CPUs of the fastest core class (processor group 0), in order: the P-cores of a hybrid part (both threads
-/// of each), every CPU of a uniform one (and every CPU on ARM, see fast_cores). Every thread of a pool split takes an
-/// equal share, so one slow core sets the pace. None where this is not known.
+/// The logical CPUs of the fastest core class (processor group 0), in order: the P-cores of a hybrid part (both
+/// threads of each), every CPU of a uniform one (on ARM the clocks decide, see fast_cores). Every thread of a pool
+/// split takes an equal share, so one slow core sets the pace. None where this is not known.
 pub fn fast_cpus() -> Option<Vec<i32>> {
     let mut cpus: Vec<i32> = fast_cores()?.into_iter().flatten().collect();
     cpus.sort_unstable();
@@ -81,28 +81,11 @@ pub fn fast_cpus() -> Option<Vec<i32>> {
 fn fast_cores() -> Option<Vec<Vec<i32>>> {
     #[cfg(windows)]
     {
-        unsafe extern "system" {
-            fn GetLogicalProcessorInformationEx(rel: u32, buf: *mut u8, len: *mut u32) -> i32;
-        }
         const RELATION_PROCESSOR_CORE: u32 = 0;
-        let mut len = 0u32;
-        // SAFETY: with a null buffer the call only writes the size it needs into len
-        unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
-        if len == 0 {
-            return None;
-        }
-        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-        let b = buf.as_mut_ptr().cast::<u8>();
-        // SAFETY: b is buf, at least len bytes (len rounded up to whole u64s); a call that would need more fails
-        // instead
-        if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, b, &mut len) } == 0 {
-            return None;
-        }
+        let bytes = processor_info(RELATION_PROCESSOR_CORE)?;
         // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: Relationship u32 @0, Size u32 @4, then PROCESSOR_RELATIONSHIP: Flags
         // u8 @8, EfficiencyClass u8 @9, GroupCount u16 @30, GroupMask[] @32 (GROUP_AFFINITY: Mask usize, Group u16, 16
         // bytes on 64-bit)
-        // SAFETY: the call wrote len bytes into buf, which holds at least that many
-        let bytes = unsafe { std::slice::from_raw_parts(b, len as usize) };
         let mut cores: Vec<(u8, Vec<i32>)> = Vec::new();
         let mut off = 0usize;
         while off + 32 <= bytes.len() {
@@ -128,9 +111,16 @@ fn fast_cores() -> Option<Vec<Vec<i32>>> {
             off += size;
         }
         let top = cores.iter().map(|c| c.0).max()?;
-        // on ARM, every core: some parts report their clusters as different efficiency classes even when the cores are
-        // the same design, and the top class alone can be a small fraction of them
-        let all = cfg!(target_arch = "aarch64");
+        // on ARM the class alone does not say it: some parts report their clusters as different efficiency classes
+        // though the cores are the same design (a Snapdragon X, 4 and 4). There the top class is taken alone only
+        // where it is the faster one (a Snapdragon X2 Elite, 12 and 6)
+        let all = cfg!(target_arch = "aarch64") && {
+            let mhz = max_mhz();
+            let of = |top_class: bool| -> Vec<u32> {
+                cores.iter().filter(|c| (c.0 == top) == top_class).map(|c| mhz_of(&mhz, &c.1)).collect()
+            };
+            !top_is_faster(&of(true), &of(false))
+        };
         let mut cores: Vec<Vec<i32>> = cores.into_iter().filter(|c| all || c.0 == top).map(|c| c.1).collect();
         cores.sort_unstable();
         return Some(cores);
@@ -141,11 +131,113 @@ fn fast_cores() -> Option<Vec<Vec<i32>>> {
     None
 }
 
+/// What GetLogicalProcessorInformationEx says of one relationship, as its bytes.
+#[cfg(windows)]
+fn processor_info(rel: u32) -> Option<Vec<u8>> {
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(rel: u32, buf: *mut u8, len: *mut u32) -> i32;
+    }
+    let mut len = 0u32;
+    // SAFETY: with a null buffer the call only writes the size it needs into len
+    unsafe { GetLogicalProcessorInformationEx(rel, std::ptr::null_mut(), &mut len) };
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    let b = buf.as_mut_ptr().cast::<u8>();
+    // SAFETY: b is buf, at least len bytes (len rounded up to whole u64s); a call that would need more fails instead
+    if unsafe { GetLogicalProcessorInformationEx(rel, b, &mut len) } == 0 {
+        return None;
+    }
+    // SAFETY: the call wrote len bytes into buf, which holds at least that many
+    Some(unsafe { std::slice::from_raw_parts(b, len as usize) }.to_vec())
+}
+
+/// The CPUs that share each second level cache, as masks (processor group 0): the clusters of an ARM part.
+#[cfg(all(windows, target_arch = "aarch64"))]
+fn l2_masks() -> Vec<u64> {
+    const RELATION_CACHE: u32 = 2;
+    let bytes = processor_info(RELATION_CACHE).unwrap_or_default();
+    let (mut out, mut off) = (Vec::new(), 0usize);
+    // Relationship u32 @0, Size u32 @4, then CACHE_RELATIONSHIP: Level u8 @8, GroupMask @40 (Mask u64, Group u16)
+    while off + 50 <= bytes.len() {
+        let size = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        if size == 0 {
+            break;
+        }
+        if bytes[off + 8] == 2 && bytes[off + 48..off + 50] == [0, 0] {
+            out.push(u64::from_le_bytes(bytes[off + 40..off + 48].try_into().unwrap()));
+        }
+        off += size;
+    }
+    out
+}
+
+/// n of these CPUs, as many from each cluster as from the next, in order: 8 on a Snapdragon X2 Elite are four and four,
+/// so each cluster's cache and its way to memory serve four and not six. The first n where the clusters do not cover
+/// them.
+#[cfg_attr(not(all(windows, target_arch = "aarch64")), allow(dead_code))]
+fn over_clusters(cpus: &[i32], clusters: &[u64], n: usize) -> Vec<i32> {
+    let sets: Vec<Vec<i32>> =
+        clusters.iter().map(|m| cpus.iter().copied().filter(|&c| c < 64 && m >> c & 1 == 1).collect()).collect();
+    if sets.iter().map(|s| s.len()).sum::<usize>() != cpus.len() {
+        return cpus[..n].to_vec();
+    }
+    let mut out: Vec<i32> = (0..cpus.len()).flat_map(|k| sets.iter().filter_map(move |s| s.get(k).copied())).collect();
+    out.truncate(n);
+    out.sort_unstable();
+    out
+}
+
+/// Whether the cores of the top class are the faster ones: at least half of all the cores, and the slowest of them more
+/// than 5% above the fastest of the rest, by the highest clock Windows gives for each. A clock it does not give is 0.
+/// (Some Snapdragon X Elite parts let two cores alone go higher: those are not a class to run on by themselves.)
+#[cfg(any(windows, test))]
+fn top_is_faster(top: &[u32], rest: &[u32]) -> bool {
+    let (Some(&slowest), Some(&fastest)) = (top.iter().min(), rest.iter().max()) else { return false };
+    top.len() >= rest.len() && fastest > 0 && slowest as u64 * 100 > fastest as u64 * 105
+}
+
+/// The highest clock of a core, by its first CPU.
+#[cfg(windows)]
+fn mhz_of(mhz: &[u32], cpus: &[i32]) -> u32 {
+    cpus.first().and_then(|&c| mhz.get(c as usize)).copied().unwrap_or(0)
+}
+
+/// Each logical CPU's highest clock in MHz, in CPU order; empty where Windows does not say.
+#[cfg(windows)]
+fn max_mhz() -> Vec<u32> {
+    #[link(name = "powrprof")]
+    unsafe extern "system" {
+        fn CallNtPowerInformation(level: i32, i: *const u8, il: u32, o: *mut u8, ol: u32) -> i32;
+    }
+    const PROCESSOR_INFORMATION: i32 = 11;
+    // PROCESSOR_POWER_INFORMATION: Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState, all u32
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get()).max(64);
+    let mut buf = vec![[0u32; 6]; n];
+    // SAFETY: the call writes at most ol bytes into buf, which is that long
+    let r = unsafe {
+        let ol = std::mem::size_of_val(&buf[..]) as u32;
+        CallNtPowerInformation(PROCESSOR_INFORMATION, std::ptr::null(), 0, buf.as_mut_ptr().cast(), ol)
+    };
+    if r != 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0; n];
+    for e in &buf {
+        if e[1] > 0 && (e[0] as usize) < n {
+            out[e[0] as usize] = e[1];
+        }
+    }
+    out
+}
+
 /// The first n CPUs of the fastest class, one per core before any core's second (SMT) thread, so n threads land on as
 /// many cores as there are. CPUs 0..n would put them on n / 2 cores of an SMT part, and a decode step is bound by how
 /// much each core can have in flight from memory. With n = all of them the order still puts each core's first thread
-/// first, so a narrower width (set_width, the decode threads) lands on whole cores. None where the cores are not known
-/// or n is above their CPU count. TORC_SPREAD=0 uses CPUs 0..n.
+/// first, so a narrower width (set_width, the decode threads) lands on whole cores. On ARM fewer threads than cores are
+/// shared out over the clusters (over_clusters). None where the cores are not known or n is above their CPU count.
+/// TORC_SPREAD=0 uses CPUs 0..n.
 fn spread_cpus(n: usize) -> Option<Vec<i32>> {
     if crate::switches::is("TORC_SPREAD", "0") {
         return None;
@@ -153,6 +245,10 @@ fn spread_cpus(n: usize) -> Option<Vec<i32>> {
     let cores = fast_cores()?;
     let deepest = cores.iter().map(|c| c.len()).max()?;
     let cpus: Vec<i32> = (0..deepest).flat_map(|t| cores.iter().filter_map(move |c| c.get(t).copied())).collect();
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    if n < cpus.len() {
+        return Some(over_clusters(&cpus, &l2_masks(), n));
+    }
     (n <= cpus.len()).then(|| cpus[..n].to_vec())
 }
 
@@ -323,6 +419,8 @@ pub fn adopt_caller() {
     }
     #[cfg(target_os = "macos")]
     user_initiated();
+    // (macOS has no pinning)
+    #[cfg(not(target_os = "macos"))]
     if !pinned() {
         return;
     }
@@ -408,6 +506,16 @@ pub fn par_for_runs(n: usize, f: &(dyn Fn(usize) + Sync)) {
     });
 }
 
+/// f(i) for a block's rows i in 0..n, a few microseconds each: over the pool on the CPUs of kernels::x86_512, and one
+/// after the other on the others. The items are the same calls, so the bits are the same.
+pub fn par_rows(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+    if n > 1 && kernels::x86_512::on() {
+        return par_for(n, f);
+    }
+    (0..n).for_each(f)
+}
+
 /// par_for with guided self-scheduling: there is a shared cursor, and each thread claims the next contiguous run of
 /// max(1, remaining / (2 T)) items. Runs start long (prefetcher-friendly, as in par_for_runs) and shrink at the tail,
 /// so no thread is left with a long last run while the others wait. The items are the same calls in any order or on any
@@ -435,6 +543,25 @@ pub fn par_for_guided(n: usize, f: &(dyn Fn(usize) + Sync)) {
             }
         }
     });
+}
+
+/// Whether a written token's row chunks are claimed as threads get free rather than split evenly beforehand: on ARM. A
+/// token's sweep lasts a tenth of a millisecond, so one core taken away for a moment (or one that gets less of the
+/// memory's bandwidth) holds up all the others by its fixed share. TORC_TOKEN_SHARE=1 keeps the even split.
+fn token_claims() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| cfg!(target_arch = "aarch64") && !crate::switches::is("TORC_TOKEN_SHARE", "1"));
+    *ON
+}
+
+/// par_for over the row chunks of one token's products: par_for_guided where claiming is on (token_claims).
+pub fn par_for_token(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    if token_claims() { par_for_guided(n, f) } else { par_for(n, f) }
+}
+
+/// par_for_token for items that wait for earlier ones (waits_ok), claimed one at a time.
+pub fn par_for_token_flow(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    if token_claims() { par_for_dynamic(n, f) } else { par_for(n, f) }
 }
 
 /// par_for with dynamic scheduling: there is a shared cursor, and each thread claims the next item until none are left.
@@ -502,6 +629,91 @@ pub fn par_stages(stages: &[(usize, &(dyn Fn(usize) + Sync))]) {
         }
         (stages[s].1)(i);
         done[s].fetch_add(1, Ordering::Release);
+    });
+}
+
+/// wait_for that reads `ahead` while it waits: the weights the waiting thread's next item will go through. Those reads
+/// happen anyway; made here they fill time in which memory would otherwise be idle, and land in the core's own second
+/// level cache. ARM only; TORC_AHEAD=0 only waits.
+pub fn wait_reading(c: &std::sync::atomic::AtomicUsize, n: usize, ahead: &[u8]) {
+    use std::sync::atomic::Ordering::Acquire;
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| cfg!(target_arch = "aarch64") && !crate::switches::is("TORC_AHEAD", "0"));
+    // a line of each of 8 groups between two looks at the counter; no further than a core's share of its cache
+    const LINE: usize = 64;
+    const MOST: usize = 512 << 10;
+    if *ON {
+        for part in ahead[..ahead.len().min(MOST)].chunks(8 * LINE) {
+            if c.load(Acquire) >= n {
+                return;
+            }
+            for l in part.iter().step_by(LINE) {
+                // SAFETY: a read of a live reference
+                std::hint::black_box(unsafe { std::ptr::read_volatile(l) });
+            }
+        }
+    }
+    wait_for(c, n);
+}
+
+/// A stage of [`par_stages_dynamic`]: n items of f, and the weights an item reads (`reads`), where the thread that has
+/// claimed it may read them ahead while it waits for the stage before.
+pub struct Stage<'a> {
+    pub n: usize,
+    pub f: &'a (dyn Fn(usize) + Sync),
+    pub reads: Option<&'a (dyn Fn(usize) -> &'a [u8] + Sync)>,
+}
+
+impl<'a> Stage<'a> {
+    pub fn new(n: usize, f: &'a (dyn Fn(usize) + Sync)) -> Stage<'a> {
+        Stage { n, f, reads: None }
+    }
+    pub fn reading(n: usize, f: &'a (dyn Fn(usize) + Sync), r: &'a (dyn Fn(usize) -> &'a [u8] + Sync)) -> Stage<'a> {
+        Stage { n, f, reads: Some(r) }
+    }
+}
+
+/// [`par_stages`] with the items claimed one at a time from a shared cursor instead of split statically: a thread that
+/// loses its core for a moment takes fewer items, and the others do not wait for its fixed share. Waiting is as safe
+/// as there: items are claimed in increasing order, so one being waited on is held by a thread that is working on it.
+/// Items should be a few microseconds of work or more. The same calls whichever thread makes them. On ARM; elsewhere
+/// it is par_stages.
+pub fn par_stages_dynamic(stages: &[Stage]) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if !cfg!(target_arch = "aarch64") || !waits_ok() {
+        let plain: Vec<_> = stages.iter().map(|s| (s.n, s.f)).collect();
+        return par_stages(&plain);
+    }
+    // each counter on its own line: the cursor and the running stage's count are written by every thread
+    let next = Padded(AtomicUsize::new(0));
+    let done: Vec<Padded<AtomicUsize>> = stages.iter().map(|_| Padded(AtomicUsize::new(0))).collect();
+    let total: usize = stages.iter().map(|s| s.n).sum();
+    par_for(get().threads, &|_| {
+        // stages before `ready` are known to be done
+        let mut ready = 0;
+        loop {
+            let mut i = next.0.fetch_add(1, Ordering::Relaxed);
+            if i >= total {
+                break;
+            }
+            let mut s = 0;
+            while i >= stages[s].n {
+                i -= stages[s].n;
+                s += 1;
+            }
+            let st = &stages[s];
+            while ready < s {
+                match st.reads {
+                    Some(r) if done[ready].0.load(Ordering::Acquire) < stages[ready].n => {
+                        wait_reading(&done[ready].0, stages[ready].n, r(i))
+                    }
+                    _ => wait_for(&done[ready].0, stages[ready].n),
+                }
+                ready += 1;
+            }
+            (st.f)(i);
+            done[s].0.fetch_add(1, Ordering::Release);
+        }
     });
 }
 
@@ -932,6 +1144,47 @@ mod tests {
 #[cfg(test)]
 mod width_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn every_thread_count_gets_its_own_cpus_on_this_machine() {
+        let Some(all) = super::fast_cpus() else { return };
+        for n in 1..=all.len() {
+            let mut c = super::spread_cpus(n).unwrap();
+            println!("{n} threads: CPUs {c:?}");
+            c.sort_unstable();
+            c.dedup();
+            assert!(c.len() == n && c.iter().all(|c| all.contains(c)));
+        }
+    }
+
+    #[test]
+    fn fewer_threads_than_cores_are_shared_out_over_the_clusters() {
+        // Snapdragon X2 Elite: the fast cores 6 to 17 in two clusters, the slow ones 0 to 5 in a third
+        let (fast, masks): (Vec<i32>, _) = ((6..18).collect(), [0x3f, 0x3f << 6, 0x3f << 12]);
+        let of = |n| super::over_clusters(&fast, &masks, n);
+        assert_eq!(of(8), [6, 7, 8, 9, 12, 13, 14, 15]);
+        assert_eq!(of(7), [6, 7, 8, 9, 12, 13, 14]);
+        assert_eq!(of(1), [6]);
+        assert_eq!(of(12), fast);
+        // clusters unknown, or not all of the cores in one
+        assert_eq!(super::over_clusters(&fast, &[], 8), [6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(super::over_clusters(&fast, &masks[..2], 3), [6, 7, 8]);
+    }
+
+    #[test]
+    fn the_top_class_is_taken_alone_only_where_it_is_faster() {
+        // Snapdragon X2 Elite: 12 prime cores and 6 slower ones
+        assert!(super::top_is_faster(&[4032; 12], &[3417; 6]));
+        // Snapdragon X: two classes of the same core
+        assert!(!super::top_is_faster(&[2956; 4], &[2956; 4]));
+        // an X Elite part whose two best cores alone go higher, whichever class they are in
+        assert!(!super::top_is_faster(&[3417, 3417, 4012, 4012, 3417, 3417, 3417, 3417], &[3417; 4]));
+        assert!(!super::top_is_faster(&[4012; 2], &[3417; 10]));
+        // clocks unknown, one class, no cores
+        assert!(!super::top_is_faster(&[0; 12], &[0; 6]));
+        assert!(!super::top_is_faster(&[4032; 12], &[]));
+        assert!(!super::top_is_faster(&[], &[]));
+    }
 
     /// A run at every width in turn, many times over: exactly the threads inside the width take part, each sees that
     /// width, and a thread left out of narrow runs comes back for a wide one.

@@ -21,6 +21,10 @@ Copyright (c) 2023-2026 The ggml authors. MIT licence: https://github.com/ggml-o
   reference.
 - `kernels/src/platform/npu/ggml.rs` - declarations of ggml's C API (function signatures and enum values from `ggml.h`), used to call a ggml build at run time.
 - `model/src/models/gemma/npu_gemma.rs` - Gemma 4's graph for the NPU follows llama.cpp's `src/models/gemma4.cpp` and its `build_moe_ffn`. `model/src/models/gemma/gemma_mtp.rs` - Gemma 4's draft model follows llama.cpp's `src/models/gemma4-assistant.cpp` and `common/speculative.cpp`.
+- `kernels/src/platform/npu/split/rec.rs` and `att.rs` - the graphs of Qwen4's layers for the NPU follow llama.cpp's
+  `src/models/qwen4exp.cpp` (`build_layer_attn_linear`, `build_norm_gated`, `build_layer_attn`, `build_hc_combine`).
+- `model/src/layers/ops.rs` `rope_row_interleaved` - which rope pair takes which position of a picture follows
+  llama.cpp's rule (`ggml_mrope_cache_init`), and `model/src/models/qwen/picture.rs` its `qwen4exp` for a picture's rows.
 - `model/src/models/qwen/hc.rs` `to_bf16` rounds as ggml's `ggml_compute_fp32_to_bf16`. The eight-lane horizontal sums in `kernels/src/platform/cpu/x86.rs`, `x86dot.rs` and `model/src/layers/moe.rs` add the lanes in the order of ggml's `hsum_float_8`.
 - Where a model's maths has to match llama.cpp's to give the same answers, the code follows llama.cpp's and says so
   in its comments: MLA's absorbed attention (`model/src/layers/mla.rs`), LFM2's short convolution
@@ -164,8 +168,19 @@ https://github.com/abliter8-ai/Qwen4Snap35B, abliter8's fork of ik_llama.cpp for
 
 - How ToRc drafts Qwen4's replies with the draft block in its own file was inspired by it.
 - `kernels/src/lib.rs`, `model/src/layers/rec.rs` (`TORC_REC_SIGMA`): the delta-net state held scaled across a block.
-- `model/src/tiers/npu.rs`: hot experts sent to the NPU by a memory budget, in their own types, and the dense products
-  it sends there. The code is ToRc's own.
+- `model/src/tiers/npu.rs`: hot experts sent to the NPU by a memory budget, in smaller exact copies, and the dense
+  products, routers and n-gram products it sends there (`model/src/layers/moe.rs`, `model/src/models/qwen/hc.rs`).
+- `kernels/src/platform/npu/split.rs`, `ggml.rs`: a mixer's inputs and outputs used in place in the NPU's buffer, and the
+  backend's FP16 products.
+- `model/src/layers/fattn.rs`, `kernels/src/platform/cpu/mix.rs`: the 8-bit attention cache copy and the mixers' 8-bit
+  input, as it runs them.
+
+The code is ToRc's own.
+
+## HexaDragon (MIT or Apache-2.0)
+
+- `kernels/src/platform/npu/split/rec.rs`: the idea of multiplying the delta-net state and values by a power of two on
+  the NPU, so that small ones keep their bits in half precision. The code is ToRc's own.
 
 ## Research credits
 

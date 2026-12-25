@@ -39,8 +39,8 @@
 //!
 //! Protocol 14: every request, reply and early frame ends with a check (check64, 8 bytes) over all of its bytes, and
 //! the machine that reads it compares. TCP's own checksum is not enough here: on a USB4 link with checksum offload
-//! (Windows' default for its USB4 network adapter) nothing verifies it, and such a link was measured delivering one
-//! segment's bytes in another's place about once in 70 GB, which changed a prompt block's rows without any error. A
+//! (Windows' default for its USB4 network adapter) nothing verifies it, and such a link can put one segment's bytes in
+//! another's place, very rarely, which changes a prompt block's rows without any error. A
 //! frame that fails the check is an error like a dropped link: the worker hangs up and the main machine's read fails.
 //! torc-server then reconnects (reconnect_resume) and goes on: a prompt from its last checkpoint, a reply from the
 //! prompt's mark, in plain decode. A checkpoint is taken at the start of every piped stretch of TORC_CHECKPOINT_MIN
@@ -53,6 +53,14 @@
 //! carries the mark's id (MARK_ID_SHIFT) and the worker keeps a slot's last two marks: a save whose answer was lost
 //! has still happened there, and the main machine's load names the mark it holds, so the two always go back to the
 //! same point or fail.
+//!
+//! Protocol 16: a prompt with a picture. Where its rows stand is four numbers a row (the rope planes: temporal, height,
+//! width, spare), and the worker's attention layers turn by them as the main machine's do, so such a prompt's requests
+//! are "TPV1": a "TPP1" with n x 4 u32s, the planes row by row, between the tokens and the rows. The reply's tokens
+//! come that way too, since a picture moves every position after it. Each request has all the planes its rows need, so
+//! the worker keeps none and a mark or a resumed connection has nothing to restore. Of the picture itself nothing
+//! else goes over: the main machine writes its rows over the embedding, before the split. A request of words is the
+//! same bytes as before.
 
 use format::{Result, err};
 use std::io::{Read, Write};
@@ -60,6 +68,9 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Mutex, OnceLock};
 
 const MAGIC: u32 = 0x3150_5054;
+/// A request whose rows come with their rope planes ("TPV1", protocol 16): four u32s a row, between its tokens and its
+/// rows.
+const PLANES: u32 = 0x3156_5054;
 const HELLO: u32 = 0x3148_5054;
 /// A saved-state request ("TPK1", protocol 5): l0 | op << 16 (KEY_SAVE or KEY_LOAD), the key's two halves, then the
 /// positions. The worker saves or loads its layers l0.. at those positions (Model::worker_mark) and answers one f32: 1
@@ -82,7 +93,7 @@ pub const NONE: u32 = u32::MAX;
 /// The pipe protocol version. Both machines must run the same one: any change to what goes over the wire (a new op,
 /// field or frame, or a different layout of the bytes) moves it on, so a mismatched pair refuses at the hello instead
 /// of misreading each other.
-const VERSION: u32 = 15;
+const VERSION: u32 = 16;
 /// The version's own bits in the hello's version word (above them: the lane, and RESUME).
 const VERSION_MASK: u32 = 0xffff;
 /// Protocol 12: the main machine's lane (TORC_SLOTS: its slot), in the hello's version word. Protocol 13: a block's
@@ -250,7 +261,10 @@ fn connect(a: &str, resume: bool, lane: usize) -> std::result::Result<Conn, (boo
     // from a mark (torc-server). It is generous: a worker's longest legitimate silence is one prompt block or a large
     // state saved to disk, a matter of seconds
     let t = crate::switches::num::<u64>("TORC_PIPE_TIMEOUT").unwrap_or(90);
-    let _ = s.set_read_timeout((t > 0).then(|| std::time::Duration::from_secs(t)));
+    let t = (t > 0).then(|| std::time::Duration::from_secs(t));
+    let _ = s.set_read_timeout(t);
+    // and a write, to a worker that has stopped reading while its machine still answers (keepalive sees nothing wrong)
+    let _ = s.set_write_timeout(t);
     if ok != 0 {
         return Err(refused("a different model or protocol".into()));
     }
@@ -463,9 +477,11 @@ pub fn set_piped() {
 /// The layers this machine runs on a pipeline, for what it loads ahead of use: the expert cache's warm set and budget,
 /// and the NPU's hot experts. TORC_CACHE_LAYERS=a-b when it is given. Otherwise a shard's layers, or, on the main
 /// machine of a model that pipelines (TORC_PIPE, without TORC_PIPE_PULL or TORC_PIPE_FALLBACK, which can leave it
-/// running every layer alone), 0..S + 2, and on the worker S - 2..L, S being TORC_PIPE_SPLIT or half the layers. The
-/// two layers either side cover a split learned a layer or two off S; for two machines that differ, set
-/// TORC_PIPE_SPLIT (or TORC_CACHE_LAYERS on each). None otherwise: the machine loads every layer, as one machine does.
+/// running every layer alone), 0..S + 2, and on the worker S - 2..L, S being TORC_PIPE_SPLIT, else the
+/// split of an earlier run (the main machine keeps the one it learned, the worker the one it was asked for), else half
+/// the layers. The two layers either side cover a split that moves a layer or two off S; for the first run of two
+/// machines that differ, set TORC_PIPE_SPLIT on both (or TORC_CACHE_LAYERS on each). None otherwise: the machine loads
+/// every layer, as one machine does.
 pub fn own_layers(n_layer: usize) -> Option<(usize, usize)> {
     if let Some(v) = crate::switches::get("TORC_CACHE_LAYERS") {
         let (a, b) = v.split_once('-')?;
@@ -483,8 +499,38 @@ pub fn own_layers(n_layer: usize) -> Option<(usize, usize)> {
     if !worker && !main {
         return None;
     }
-    let s = crate::switches::num::<usize>("TORC_PIPE_SPLIT").unwrap_or(n_layer / 2).min(n_layer);
+    let s = crate::switches::num::<usize>("TORC_PIPE_SPLIT")
+        .or_else(|| if worker { worker_split(n_layer) } else { learned_split(n_layer) })
+        .unwrap_or(n_layer / 2)
+        .min(n_layer);
     Some(if worker { (s.saturating_sub(2), n_layer) } else { (0, (s + 2).min(n_layer)) })
+}
+
+/// A worker's record of the split its main machine runs for this model shape: the first layer its requests ask for. Its
+/// next load sizes the layers it holds from it (own_layers), as the main machine sizes its own from the balance it
+/// saved, so a learned split away from the middle stays inside both machines' sizing.
+fn worker_split_file() -> Option<std::path::PathBuf> {
+    let d = crate::tune::cache_dir()?;
+    std::fs::create_dir_all(&d).ok()?;
+    Some(d.join(format!("pipe-split-worker-{}.txt", SHAPE.get()?)))
+}
+
+fn worker_split(n_layer: usize) -> Option<usize> {
+    let v = std::fs::read_to_string(worker_split_file()?).ok()?;
+    v.trim().parse::<usize>().ok().filter(|&s| s > 0 && s < n_layer)
+}
+
+/// Called with each request's first layer on the worker: writes it down when it changes.
+fn note_worker_split(l0: usize) {
+    static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if l0 == 0 || LAST.swap(l0, std::sync::atomic::Ordering::Relaxed) == l0 {
+        return;
+    }
+    if let Some(p) = worker_split_file()
+        && std::fs::read_to_string(&p).ok().and_then(|v| v.trim().parse::<usize>().ok()) != Some(l0)
+    {
+        let _ = std::fs::write(p, format!("{l0}\n"));
+    }
 }
 
 /// The first layer the worker runs: a shard's end on the main machine (TORC_PIPE_SPLIT must agree), else
@@ -504,12 +550,37 @@ pub fn split(n_layer: usize) -> usize {
     if let Some(s) = crate::switches::num::<usize>("TORC_PIPE_SPLIT") {
         return s.min(n_layer);
     }
+    learned_split(n_layer).unwrap_or(n_layer / 2).min(HELD.get().map_or(n_layer, |h| h.1))
+}
+
+/// The split an earlier run learned for this model's shape (save_split), if any.
+fn learned_split(n_layer: usize) -> Option<usize> {
     split_file(n_layer)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|v| v.trim().parse::<f64>().ok())
         .map(|v| v.round() as usize)
         .filter(|&s| s > 0 && s < n_layer)
-        .unwrap_or(n_layer / 2)
+}
+
+/// The layers (a, b) this machine holds in memory without an expert cache, when it could not hold the whole model
+/// (Weights::load_with: the fit test counted own_layers alone). More layers than these would page.
+static HELD: OnceLock<(usize, usize)> = OnceLock::new();
+
+pub fn set_held(a: usize, b: usize) {
+    let _ = HELD.set((a, b));
+}
+
+/// The worker's side of HELD, said once: the main machine sent it a split that gives it more layers than it counted
+/// when it chose to hold them in memory.
+pub fn check_held(l0: usize) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if let Some(&(a, _)) = HELD.get().filter(|h| l0 < h.0) {
+        SAID.call_once(|| {
+            eprintln!(
+                "two boxes (pipeline): this machine runs layers {l0}.. but made room in memory for {a}.. only, so it may read slowly; set TORC_PIPE_SPLIT={l0} here too and start it again"
+            )
+        });
+    }
 }
 
 /// The loaded model's shape (layers, width, streams), set at load. The saved split is kept per model shape, not per
@@ -892,11 +963,44 @@ pub struct Conn {
     s: TcpStream,
     sent: u64,
     read: u64,
+    _open: Listed,
+}
+
+/// Every Conn there is, by number, as a second handle on its socket: close_all shuts them while another thread is
+/// reading or writing one.
+static OPEN: Mutex<Vec<(u64, TcpStream)>> = Mutex::new(Vec::new());
+
+/// A place in OPEN for a Conn, given up when the Conn goes.
+struct Listed(u64);
+
+impl Listed {
+    fn new(s: &TcpStream) -> Listed {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(s) = s.try_clone() {
+            OPEN.lock().unwrap_or_else(|p| p.into_inner()).push((n, s));
+        }
+        Listed(n)
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        OPEN.lock().unwrap_or_else(|p| p.into_inner()).retain(|o| o.0 != self.0);
+    }
+}
+
+/// Shuts every connection to the other machine, which sees it end (stop.rs: the program is ending).
+pub(crate) fn close_all() {
+    for (_, s) in OPEN.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 impl Conn {
     pub fn new(s: TcpStream) -> Self {
-        Conn { s, sent: 0, read: 0 }
+        let _open = Listed::new(&s);
+        Conn { s, sent: 0, read: 0, _open }
     }
 
     /// The check of the next frame this end sends, over its parts (for a frame written in pieces).
@@ -969,6 +1073,55 @@ impl Frame {
     }
 }
 
+/// Writes sealed frames to the other machine on a thread of its own, in order, while the caller computes and reads.
+/// `finish` waits until they are all out. Dropped without it (the caller met an error, a reply that did not come in
+/// TORC_PIPE_TIMEOUT for one), it does not wait: the thread can be inside a write that never ends, to a worker that
+/// has stopped reading while its machine still answers, so the connection is shut (what it carried is out of step by
+/// then, and every caller makes a new one) and the thread is left to end by itself.
+pub struct Writer {
+    s: TcpStream,
+    tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    t: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+impl Writer {
+    pub fn new(s: &TcpStream) -> std::io::Result<Writer> {
+        let (own, mut ws) = (s.try_clone()?, s.try_clone()?);
+        // no limit on a write here: a worker reads the next block only once it has done the last one and sent its rows
+        // back, which the caller reads after a block of its own, so a write may wait for longer than any reply does
+        ws.set_write_timeout(None)?;
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let t = std::thread::spawn(move || -> std::io::Result<()> {
+            for b in rx {
+                ws.write_all(&b)?;
+            }
+            ws.flush()
+        });
+        Ok(Writer { s: own, tx: Some(tx), t: Some(t) })
+    }
+
+    /// Hands a frame over. False once a write has failed.
+    pub fn send(&self, b: Vec<u8>) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(b).is_ok())
+    }
+
+    /// Waits for every frame to go out, and puts the connection's own write timeout (its read timeout) back.
+    pub fn finish(mut self) -> std::io::Result<()> {
+        drop(self.tx.take());
+        let r = self.t.take().map_or(Ok(()), |t| t.join().unwrap());
+        let _ = self.s.set_write_timeout(self.s.read_timeout().ok().flatten());
+        r
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if self.t.is_some() {
+            let _ = self.s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 /// Reads exactly `n` bytes into a new buffer, growing it as the bytes arrive (64 MB at a time), so a length word the
 /// link changed cannot make this machine allocate more than it has been sent.
 pub fn read_grown(s: &mut TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
@@ -1009,15 +1162,26 @@ fn test_damage(b: &mut [u8], head: usize) {
 
 /// A request (Conn::send, or Conn::seal for a writer thread).
 pub fn request(s: usize, pos0: u32, tokens: &[u32], want: u32, res: &[f32]) -> Frame {
-    let mut b = Vec::with_capacity(28 + tokens.len() * 4 + res.len() * 4);
-    for v in [MAGIC, s as u32, pos0, tokens.len() as u32, want] {
+    request_at(s, pos0, tokens, want, None, res)
+}
+
+/// A request whose rows stand at `planes`, one [temporal, height, width, spare] a token (protocol 16); None is a prompt
+/// without a picture, whose rows stand at pos0 and on.
+pub fn request_at(s: usize, pos0: u32, tokens: &[u32], want: u32, planes: Option<&[[u32; 4]]>, res: &[f32]) -> Frame {
+    let magic = if planes.is_some() { PLANES } else { MAGIC };
+    let planes = planes.unwrap_or_default();
+    // the worker counts them by the tokens
+    assert!(magic == MAGIC || planes.len() == tokens.len(), "a request with planes for other rows than its own");
+    let at = 20 + tokens.len() * 4 + planes.len() * 16;
+    let mut b = Vec::with_capacity(at + res.len() * 4 + 8);
+    for v in [magic, s as u32, pos0, tokens.len() as u32, want] {
         b.extend(v.to_le_bytes());
     }
-    for t in tokens {
-        b.extend(t.to_le_bytes());
+    for v in tokens.iter().chain(planes.iter().flatten()) {
+        b.extend(v.to_le_bytes());
     }
     b.extend_from_slice(f32_bytes(res));
-    Frame { b, rows_at: (!res.is_empty()).then_some(20 + tokens.len() * 4) }
+    Frame { b, rows_at: (!res.is_empty()).then_some(at) }
 }
 
 /// f32s viewed as their bytes.
@@ -1155,6 +1319,11 @@ pub trait Worker {
     fn worker_mark(&mut self, op: u32, key: u64, l0: usize, npos: usize) -> Result<bool>;
     /// The head's rows r0..r1 over xq (HEADOP, TORC_HEAD_SPLIT).
     fn head_rows(&self, xq: kernels::Q8s, r0: usize, r1: usize) -> Result<Vec<f32>>;
+    /// The rope planes of the rows the next hc_back runs, given before every one: None for a request of words. A model
+    /// that reads no picture over the pipe (the default) refuses them, and the request is not run.
+    fn set_planes(&mut self, planes: Option<Vec<[u32; 4]>>) -> Result<()> {
+        planes.map_or(Ok(()), |_| err("a picture's planes, for a model that takes none"))
+    }
     /// The worker's half of a pass: layers l0.. on `res`, then what `want` asks for (or a control request when there
     /// are no tokens). `early` sends a frame ahead of the reply.
     fn hc_back(
@@ -1594,7 +1763,7 @@ fn serve_conn<M: Worker>(
                 }
                 continue;
             }
-            if g(0) != MAGIC {
+            if g(0) != MAGIC && g(0) != PLANES {
                 eprintln!("two boxes (pipeline): bad request");
                 break;
             }
@@ -1611,20 +1780,29 @@ fn serve_conn<M: Worker>(
                 break;
             }
             let mut tb = vec![0u8; n * 4];
+            let mut pb = vec![0u8; if g(0) == PLANES { n * 16 } else { 0 }];
             let len = m.res_len(l0, n);
             let mut res = vec![0.0f32; len];
             // SAFETY: f32 has no invalid bit patterns
             let rb = unsafe { std::slice::from_raw_parts_mut(res.as_mut_ptr() as *mut u8, len * 4) };
-            if let Err(e) = s.read_exact(&mut tb).and_then(|_| s.read_exact(rb)) {
+            if let Err(e) = s.read_exact(&mut tb).and_then(|_| s.read_exact(&mut pb)).and_then(|_| s.read_exact(rb)) {
                 eprintln!("two boxes (pipeline): {e}");
                 break;
             }
             // a request the link changed is not run: the connection ends, and the main machine reads again from its
             // last mark on a new one (its read of this request's reply fails)
-            if s.read_check("a request", &[&h, &tb, rb]).is_err() {
+            if s.read_check("a request", &[&h, &tb, &pb, rb]).is_err() {
                 break;
             }
-            let tokens: Vec<u32> = tb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            note_worker_split(l0);
+            let word = |c: &[u8]| u32::from_le_bytes(c.try_into().unwrap());
+            let tokens: Vec<u32> = tb.chunks_exact(4).map(word).collect();
+            let planes = (g(0) == PLANES)
+                .then(|| pb.chunks_exact(16).map(|r| std::array::from_fn(|k| word(&r[4 * k..4 * k + 4]))).collect());
+            if let Err(e) = m.set_planes(planes) {
+                eprintln!("two boxes (pipeline): {e}");
+                break;
+            }
             if prof && n == 0 && want & OP_RESET != 0 {
                 armed = true;
                 // a new prompt starts its profile from zero (not from the last reply's decode passes)
@@ -1895,6 +2073,12 @@ pub fn page_faults() -> u64 {
 mod settings_tests {
     use super::*;
 
+    /// Held by every test with a worker: a new run puts the process-wide settings back.
+    fn one_worker() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// A worker that holds no layers: enough to answer the hello and a settings request.
     struct Stub;
 
@@ -1931,6 +2115,7 @@ mod settings_tests {
     /// NONE puts the worker's own value back.
     #[test]
     fn hello_names_the_worker_and_settings_reach_it() {
+        let _one = one_worker();
         let _ = IDENT.set((0x1234_5678_9abc_def0, 4096, 7));
         // this machine only, and bound before the worker starts, so the connection cannot come too early
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -2013,6 +2198,7 @@ mod settings_tests {
     /// changed is refused by the machine that reads it.
     #[test]
     fn frames_carry_a_check() {
+        let _one = one_worker();
         let _ = IDENT.set((0x1234_5678_9abc_def0, 4096, 7));
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let a = l.local_addr().unwrap().to_string();
@@ -2048,6 +2234,187 @@ mod settings_tests {
         let mut s = Conn::new(TcpStream::connect(a).unwrap());
         let e = recv(&mut s, &mut out).expect_err("a damaged reply is refused");
         assert!(e.0.contains("arrived damaged"), "{}", e.0);
+    }
+
+    /// A worker whose layers answer with the planes their rows came with, or with the rows when there are none.
+    struct Placed(Option<Vec<[u32; 4]>>);
+
+    impl Worker for Placed {
+        fn n_ctx(&self) -> usize {
+            4096
+        }
+        fn res_len(&self, _l0: usize, n: usize) -> usize {
+            n * 4
+        }
+        fn clear_states(&mut self) {}
+        fn clear_marks(&mut self) {}
+        fn worker_mark(&mut self, _op: u32, _key: u64, _l0: usize, _npos: usize) -> Result<bool> {
+            Ok(false)
+        }
+        fn head_rows(&self, _xq: kernels::Q8s, _r0: usize, _r1: usize) -> Result<Vec<f32>> {
+            Ok(Vec::new())
+        }
+        fn set_planes(&mut self, planes: Option<Vec<[u32; 4]>>) -> Result<()> {
+            self.0 = planes;
+            Ok(())
+        }
+        fn hc_back(
+            &mut self,
+            _tokens: &[u32],
+            _pos0: u32,
+            _l0: usize,
+            res: Vec<f32>,
+            _want: u32,
+            _early: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+        ) -> Result<Vec<f32>> {
+            Ok(self.0.as_ref().map_or(res, |p| p.iter().flatten().map(|&v| v as f32).collect()))
+        }
+    }
+
+    /// Protocol 16, the bytes: a request with planes has them between its tokens and its rows, and a request of words
+    /// is what protocol 15 sent.
+    #[test]
+    fn a_request_of_words_keeps_its_bytes() {
+        let rows: Vec<f32> = (0..8).map(|i| i as f32 * 0.37 - 1.0).collect();
+        let frame = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|v| v.to_le_bytes()).chain(f32_bytes(&rows).iter().copied()).collect()
+        };
+        let f = request(3, 40, &[5, 6], 2, &rows);
+        assert_eq!((f.b, f.rows_at), (frame(&[u32::from_le_bytes(*b"TPP1"), 3, 40, 2, 2, 5, 6]), Some(28)));
+        let f = request_at(3, 40, &[5, 6], 2, Some(&[[7, 8, 9, 0], [7, 8, 10, 0]]), &rows);
+        let want = [u32::from_le_bytes(*b"TPV1"), 3, 40, 2, 2, 5, 6, 7, 8, 9, 0, 7, 8, 10, 0];
+        assert_eq!((f.b, f.rows_at), (frame(&want), Some(60)));
+    }
+
+    /// Protocol 16 end to end over a local socket: the planes reach the worker with their rows, the next request does
+    /// not find them there, a request with a plane changed on the way is not run, and a worker whose model takes no
+    /// picture hangs up instead of answering as if there were no planes.
+    #[test]
+    fn a_pictures_planes_go_with_its_rows() {
+        let _one = one_worker();
+        let _ = IDENT.set((0x1234_5678_9abc_def0, 4096, 7));
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let a = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let _ = serve_on(&mut Placed(None), l);
+        });
+        let rows: Vec<f32> = (0..8).map(|i| i as f32 * 0.37 - 1.0).collect();
+        let planes = [[7u32, 8, 9, 0], [7, 8, 10, 0]];
+        let picture = || request_at(1, 40, &[5, 6], 2, Some(&planes), &rows);
+        let mut s = connect(&a, false, 0).expect("the worker answers the hello");
+        let mut out = vec![0.0f32; 8];
+        for _ in 0..2 {
+            s.send(picture()).unwrap();
+            recv(&mut s, &mut out).unwrap();
+            assert_eq!(out, [7.0, 8.0, 9.0, 0.0, 7.0, 8.0, 10.0, 0.0]);
+            s.send(request(1, 42, &[7, 8], 2, &rows)).unwrap();
+            recv(&mut s, &mut out).unwrap();
+            assert_eq!(out, rows, "a request of words after a picture's");
+        }
+        let mut rq = s.seal(picture());
+        rq[32] ^= 1;
+        s.write_all(&rq).unwrap();
+        assert!(recv(&mut s, &mut out).is_err(), "a row moved on the way must not be answered");
+
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let a = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let _ = serve_on(&mut Echo, l);
+        });
+        let mut s = connect(&a, false, 0).expect("the worker answers the hello");
+        s.send(picture()).unwrap();
+        assert!(recv(&mut s, &mut out).is_err(), "planes nobody reads must not be answered");
+    }
+
+    /// A machine of the protocol before this one is refused at the hello, whichever end it is.
+    #[test]
+    fn another_protocol_is_refused_at_the_hello() {
+        let _one = one_worker();
+        let _ = IDENT.set((0x1234_5678_9abc_def0, 4096, 7));
+        let id = IDENT.get().unwrap().0;
+        // an older main machine
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let a = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let _ = serve_on(&mut Echo, l);
+        });
+        let mut s = TcpStream::connect(a).unwrap();
+        for v in [HELLO, VERSION - 1, id as u32, (id >> 32) as u32, 4096] {
+            s.write_all(&v.to_le_bytes()).unwrap();
+        }
+        assert_eq!(read_u32(&mut s).unwrap(), 1, "refused");
+        assert_eq!(read_u32(&mut s).unwrap(), 4096);
+        assert!(read_u32(&mut s).is_err(), "and hung up on");
+        // an older worker, which refuses a version that is not its own the same way
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let a = l.local_addr().unwrap().to_string();
+        let older = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut h = [0u8; 20];
+            c.read_exact(&mut h).unwrap();
+            c.write_all(&1u32.to_le_bytes()).unwrap();
+            c.write_all(&4096u32.to_le_bytes()).unwrap();
+            u32::from_le_bytes(h[4..8].try_into().unwrap()) & VERSION_MASK
+        });
+        let Err((refused, e)) = connect(&a, false, 0) else { panic!("connected to an older worker") };
+        assert!(refused && e.contains(&format!("protocol {VERSION}")), "{e}");
+        assert_eq!(older.join().unwrap(), VERSION);
+    }
+
+    /// A worker that hangs while its machine still answers: the writes to it are bounded as the reads are, and the
+    /// writer thread of a prompt's blocks, caught inside a write that cannot end, holds nobody once the prompt has
+    /// failed.
+    #[test]
+    fn a_worker_that_stops_reading_holds_nobody() {
+        let _one = one_worker();
+        let _ = IDENT.set((0x1234_5678_9abc_def0, 4096, 7));
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let a = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let _ = serve_on(&mut Echo, l);
+        });
+        let s = connect(&a, false, 0).expect("the worker answers the hello");
+        let wait = s.read_timeout().unwrap();
+        assert!(wait.is_some());
+        assert_eq!(s.write_timeout().unwrap(), wait, "a write waits as long as a read, not for ever");
+
+        // the other end takes the connection and never reads
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (_held, _) = l.accept().unwrap();
+        let w = Writer::new(&s).unwrap();
+        // far more than the sockets' buffers hold
+        assert!(w.send(vec![0; 64 << 20]));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let t = std::time::Instant::now();
+        drop(w);
+        assert!(t.elapsed().as_secs() < 10, "the error waited for the write");
+        assert!((&s).write_all(&[0]).is_err(), "the connection is shut, so nothing follows half a frame");
+    }
+
+    /// The writer's frames arrive whole and in order, and finish waits for the last of them.
+    #[test]
+    fn the_writer_sends_every_frame_before_it_finishes() {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut c, _) = l.accept().unwrap();
+        let got = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            c.read_to_end(&mut b).unwrap();
+            b
+        });
+        // both limits on the caller's own handle: on Windows a clone keeps limits of its own, elsewhere they are shared
+        s.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+        s.set_write_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+        let w = Writer::new(&s).unwrap();
+        for i in 0..5u8 {
+            assert!(w.send(vec![i; 1 << 20]));
+        }
+        w.finish().unwrap();
+        assert_eq!(s.write_timeout().unwrap(), s.read_timeout().unwrap(), "the connection's own limit is back");
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let want: Vec<u8> = (0..5u8).flat_map(|i| vec![i; 1 << 20]).collect();
+        assert!(got.join().unwrap() == want);
     }
 
     /// Protocol 15: frames that each pass their own check are still refused when they arrive out of turn (two in each
@@ -2175,6 +2542,7 @@ mod settings_tests {
     /// no marks; and a worker that hung up on a damaged frame serves the next connection.
     #[test]
     fn a_lost_save_answer_resumes_at_the_same_point() {
+        let _one = one_worker();
         let _ = IDENT.set((0x1234_5678_9abc_def0, 4096, 7));
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let a = l.local_addr().unwrap().to_string();

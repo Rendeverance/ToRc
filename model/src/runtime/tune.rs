@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// This machine: FNV-1a of the CPU's identifier, the CPU count and the memory installed, as a hex string. A new CPU or
-/// more memory means re-tuning; a new engine build does not (the model key covers the file, not yet the kernels).
+/// more memory means re-tuning; a new engine build does not, but the server says when the values are from an older
+/// engine (old_note).
 pub fn machine() -> String {
     let cpu = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default();
     let n = std::thread::available_parallelism().map_or(0, |n| n.get());
@@ -60,6 +61,35 @@ fn read() -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+/// Which engine's speeds an entry was measured on: put keeps it beside every value. Raised when a change to the engine
+/// moves what torc-tune would choose (other prompt blocks, another split of the work, faster kernels for some sizes).
+/// An entry without one is from before 0.1.18.
+const VERSION: u64 = 1;
+
+/// The settings torc-tune chose (not what the server learns as it runs, the GPU's shares).
+const TUNED: [&str; 5] = ["block", "block_long", "guided", "pin", "decode_threads"];
+
+/// What the server says at its start when torc-tune's choices for this layout are from an older engine, if they are.
+/// They stay in use: an old choice may still be the best one, and only a new tune can tell.
+pub fn old_note() -> Option<String> {
+    old_note_in(&read(), &layout())
+}
+
+/// old_note for a tune file's contents `v` and the layout `lay`.
+fn old_note_in(v: &Value, lay: &str) -> Option<String> {
+    let l = v.get(lay)?;
+    let old = |name: &&str| l.get(*name).is_some_and(|e| e["version"].as_u64().unwrap_or(0) < VERSION);
+    let names: Vec<&str> = TUNED.into_iter().filter(|n| old(n)).collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "tune: this machine's settings for this model were measured on an older ToRc ({}). They stay in use, \
+             except a block that was tuned from another rule; this ToRc may be faster with others, so run torc-tune \
+             again",
+            names.join(", ")
+        )
+    })
+}
+
 /// The tuned value of `name` for this layout, if torc-tune chose one. It is read once per process, so after tuning
 /// again the server must be restarted.
 pub fn get(name: &str) -> Option<u64> {
@@ -94,7 +124,8 @@ pub fn put(name: &str, entry: Value) -> std::io::Result<PathBuf> {
 }
 
 /// put, for a given layout ("one-npu" and so on) rather than the one this process runs.
-pub fn put_in(lay: &str, name: &str, entry: Value) -> std::io::Result<PathBuf> {
+pub fn put_in(lay: &str, name: &str, mut entry: Value) -> std::io::Result<PathBuf> {
+    entry["version"] = json!(VERSION);
     let p = file().ok_or_else(|| std::io::Error::other("no model loaded or no cache directory"))?;
     let mut v = read();
     if !v.is_object() {
@@ -121,6 +152,17 @@ pub fn set_arch(arch: &str) {
     let _ = ARCH.set(arch.to_string());
 }
 
+/// The loaded model's experts a layer (Model::load), 0 before a load.
+static EXPERTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_experts(n: usize) {
+    EXPERTS.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn experts() -> usize {
+    EXPERTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The loaded model's architecture, or "" before a load.
 pub fn arch() -> &'static str {
     ARCH.get().map_or("", String::as_str)
@@ -132,6 +174,11 @@ static RESIDENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// Records whether the loaded model sits whole in memory (Model::load).
 pub fn set_resident(on: bool) {
     RESIDENT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the loaded model sits whole in memory (set_resident).
+pub fn resident() -> bool {
+    RESIDENT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether the loaded model reads its prompt block from the tune file: each engine's load says so (Model::load, and
@@ -149,20 +196,17 @@ pub fn reads_block() -> bool {
 }
 
 /// The NPU's prompt block and hot experts a layer on one machine, by architecture, with the whole model in memory.
-/// The Qwen3.6-35B was measured reading faster with these than with the general 256 and 16, writing as fast and giving
-/// the same replies, and the other Qwen3.5 / 3.6 MoE models share its build. Qwen4 (GSQ IQ3_XXS, a 16K prompt on a
-/// Snapdragon X) read 145.6 tokens/s at 256, 163 at 512, 177 at 1024 and 181 at 2048 with 24 hot experts a layer,
-/// writing the same: in a bigger block each cold expert gets more tokens per pass over its weights. The Qwen3.6-35B
-/// (UD-Q4_K_XL) then read the same 16K prompt at 149 tokens/s in its earlier 1024-token blocks and 183 to 187 at 2048,
-/// writing the same, so it reads in 2048s too. Every other model keeps the general values, since neither is better
-/// on every model, and so does a model read from disk through the expert cache.
+/// In a bigger block each cold expert gets more tokens per pass over its weights, so the Qwen3.5 / 3.6 MoE models and
+/// Qwen4 read faster in these than with the general 256 and 16, writing as fast. Every other model keeps the general
+/// values, since neither is better on every model. A model read from disk through the expert cache keeps the block and
+/// takes the general 16 hot experts (each is a second copy in memory it does not have), but for Flash Next (512 experts
+/// a layer), which keeps the general block there too.
 fn npu_defaults() -> Option<(usize, usize)> {
-    if !RESIDENT.load(std::sync::atomic::Ordering::Relaxed) {
-        return None;
-    }
+    let resident = resident();
     match arch() {
-        "qwen35moe" => Some((2048, 32)),
-        "qwen4exp" => Some((2048, 24)),
+        "qwen35moe" => Some((2048, if resident { 32 } else { 16 })),
+        "qwen4exp" if resident => Some((2048, 24)),
+        "qwen4exp" if experts() <= 256 => Some((2048, 16)),
         _ => None,
     }
 }
@@ -198,9 +242,8 @@ pub fn block_rule() -> usize {
 }
 
 /// The tuned block in a tune file's contents `v` for the layout `lay`, if it still stands: torc-tune keeps the rule it
-/// climbed from beside the value, and a value measured from another rule is from an engine that read differently
-/// (the Qwen4 block tuned as 256 on 0.1.15's NPU set held a later build at 256 when it read 24% faster at 2048), so
-/// it is passed over until torc-tune runs again. An entry without a rule (read in from another machine) stands.
+/// climbed from beside the value, and a value measured from another rule is from an engine that read differently, so it
+/// is passed over until torc-tune runs again. An entry without a rule (read in from another machine) stands.
 fn tuned_block_in(v: &Value, lay: &str, rule: usize) -> Option<usize> {
     let e = v.get(lay)?.get("block")?;
     let b = e.get("value")?.as_u64().filter(|&b| b > 0)? as usize;
@@ -225,8 +268,7 @@ pub fn tuned_block() -> Option<usize> {
 
 /// The tuned long-prompt block in a tune file's contents `v` for the layout `lay`: (block, from), a prompt of `from`
 /// tokens or more being read in blocks of `block`. torc-tune measures it on two machines, where the best block for
-/// a long prompt is bigger than the best for a short one (Qwen4 GSQ, two Snapdragon X with the NPU: 128
-/// reads a 584-token prompt 5% faster than 512, and 512 reads 4K and 16K 27% faster than 128). It stands only beside
+/// a long prompt is bigger than the best for a short one. It stands only beside
 /// the short block it was raced against (`block`): after TORC_BLOCK or a new tune it is passed over.
 fn long_block_in(v: &Value, lay: &str, block: usize) -> Option<(usize, usize)> {
     let e = v.get(lay)?.get("block_long")?;
@@ -283,6 +325,24 @@ mod pair_tests {
         assert_eq!(tuned_block_in(&v, "two-cpu", 512), Some(128));
         assert_eq!(tuned_block_in(&v, "two-npu", 128), None);
         assert_eq!(tuned_block_in(&v, "one-gpu", 512), None);
+    }
+
+    /// A tune file from before the version is read as it was, and said to be old, for its own layout only.
+    #[test]
+    fn an_old_tune_is_kept_and_said_to_be_old() {
+        let v = json!({
+            "one-cpu": {"block": {"value": 1024, "rule": 512}, "pin": {"value": 0}, "guided": {"value": 1, "version": 1}},
+            "two-cpu": {"block": {"value": 128, "rule": 128, "version": 1}},
+            // learned by the server as it runs, not by torc-tune
+            "one-npu": {"gpu_share_permille x": {"value": 300}},
+        });
+        assert_eq!(tuned_block_in(&v, "one-cpu", 512), Some(1024));
+        let note = old_note_in(&v, "one-cpu").expect("old values");
+        assert!(note.contains("were measured on an older ToRc (block, pin). They stay in use"), "{note}");
+        for lay in ["two-cpu", "one-npu", "two-npu"] {
+            assert_eq!(old_note_in(&v, lay), None, "{lay}");
+        }
+        assert_eq!(old_note_in(&json!({}), "one-cpu"), None);
     }
 
     /// A long-prompt block stands only beside the short block it was raced against; a zero is none.

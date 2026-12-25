@@ -60,6 +60,16 @@ impl Default for BlockX {
 /// Quantises x (a multiple of 32 long) into blocks: q1 = round(x / s), then the remainder in 256ths of s, then that
 /// remainder's remainder in 65536ths (the remainders are taken in f64, which is exact enough not to add to the error).
 pub fn quantize(x: &[f32], out: &mut [BlockX]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+    if crate::x86_512::on() {
+        // SAFETY: on() says the CPU has the features; planes checks the lengths
+        return unsafe { crate::x86_512hc::planes(x, out) };
+    }
+    quantize_scalar(x, out)
+}
+
+/// quantize a number at a time (the definition).
+pub fn quantize_scalar(x: &[f32], out: &mut [BlockX]) {
     assert!(x.len().is_multiple_of(32) && out.len() >= x.len() / 32);
     fn step(v: f64) -> (f64, f64) {
         let q = v.round_ties_even();

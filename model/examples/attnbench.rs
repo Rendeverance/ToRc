@@ -2,7 +2,7 @@
 //! synthetic qkv rows. Half the tower's time at 1024 picture tokens is attention, and the value pass inside it cost
 //! several times the score pass, which the score kernel's own rate said should not be true. This settles that without
 //! rebuilding the tower per try: the block shape (`QB` queries, `KB` keys) is fixed as `encoder.rs` fixes it and only
-//! the value sweep's register plan is swept — how many value components ride in registers at a time (`tc`) and how
+//! the value sweep's register plan is swept - how many value components ride in registers at a time (`tc`) and how
 //! many query lanes a step covers (`vl`). Both group outputs that are independent of one another, which is why
 //! changing them cannot move a bit. Rates are single-thread: the bench calls the kernels in line, without the pool.
 

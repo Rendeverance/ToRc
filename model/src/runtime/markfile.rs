@@ -12,56 +12,88 @@ use std::path::PathBuf;
 
 const MAGIC: &[u8; 8] = b"TORCMRK1";
 
-/// This machine's build and the settings that change its numbers (the executable's size and time, TORC_NPU,
-/// TORC_NPU_HOT, TORC_GPU_ATTN, TORC_TAIL_SKIP and the rounding tests TORC_ATTN_EXACT, TORC_ROUTER_F32 and
-/// TORC_REC_F32, and TORC_NGRAM_IDMAP and TORC_MTP_FILE with their files' size and time), folded into the identity a
-/// file is checked against. So a state saved by another build, with the NPU or a GPU tier switched, with another id map
-/// or with another MTP file is never read: a sequence resumed from it would not give the tokens of a fresh read (a
-/// GPU's products, for example, are not the CPU's bits). TORC_MTP is in it too: a server without drafts saves a state
-/// without the MTP block's rows, and one with drafts that read it would draft over nothing.
+/// The switches that change the numbers a state holds, so that the same tokens read with another value of one leave
+/// another state. A new switch of that kind (SWITCHES.md: "not bit-identical", "changes the bits") belongs here.
+const NUMERICS: [&str; 32] = [
+    // the fast modes and what each of them turns on, which can also be set alone (lib.rs set_modes)
+    "TORC_CPU_FAST",
+    "TORC_QSA_IX",
+    "TORC_ATTN_Q8",
+    "TORC_ATTN_Q8_F16",
+    "TORC_MIX_PLANES",
+    "TORC_REC_SIGMA",
+    "TORC_ATTN_FAST",
+    "TORC_TAIL_SKIP",
+    // the rounding tests, the reference paths and the cache's format
+    "TORC_ATTN_EXACT",
+    "TORC_ROUTER_F32",
+    "TORC_REC_F32",
+    "TORC_GDN_CHUNK",
+    "TORC_MIX",
+    "TORC_KV16",
+    "TORC_KV",
+    // the GPU and NPU tiers, and which rows the NPU computes and in what form
+    "TORC_QWEN3VL_ROPE",
+    "TORC_GPU_ATTN",
+    "TORC_NPU",
+    "TORC_NPU_HOT",
+    "TORC_NPU_HOT_MB",
+    "TORC_NPU_HOT_MIN",
+    "TORC_NPU_MIN_N",
+    "TORC_NPU_MAX_MB",
+    "TORC_NPU_ROUTER",
+    "TORC_NPU_EXACT",
+    "TORC_NPU_NATIVE",
+    "TORC_NPU_LAYER",
+    "TORC_NPU_PIPE",
+    "TORC_NPU_ATT_SPAN",
+    "TORC_NPU_PROFILE",
+    "TORC_GEMMA_NPU",
+    // not a number but the state's shape: without drafts it lacks the MTP block's rows
+    "TORC_MTP",
+];
+
+/// This machine's build and the settings that change its numbers (the executable's size and time, NUMERICS, and
+/// TORC_NGRAM_IDMAP and TORC_MTP_FILE with their files' size and time), folded into the identity a file is checked
+/// against. So a state saved by another build, with the NPU, a GPU tier or a fast mode switched, with another id map or
+/// with another MTP file is never read: a sequence resumed from it would not give the tokens of a fresh read (a GPU's
+/// products, for example, are not the CPU's bits). TORC_MTP is in it too: a server without drafts saves a state without
+/// the MTP block's rows, and one with drafts that read it would draft over nothing. With the NPU, whether the experts
+/// come through the expert cache counts as well (the CPU then runs the ones the NPU has otherwise), and that can differ
+/// from one start to the next with the memory that is free (Weights::load_with).
 fn fingerprint() -> u64 {
     static F: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *F.get_or_init(|| {
-        let mut h = blake3::Hasher::new();
-        if let Some(m) = std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).ok()) {
+    let streamed = crate::switches::on("TORC_NPU") && !crate::tune::resident();
+    *F.get_or_init(|| fingerprint_of(crate::switches::get)) ^ if streamed { 0x5EAD_E000_57EA_3ED1 } else { 0 }
+}
+
+/// fingerprint for the switch values `get` gives.
+fn fingerprint_of(get: impl Fn(&str) -> Option<String>) -> u64 {
+    let mut h = blake3::Hasher::new();
+    if let Some(m) = std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).ok()) {
+        h.update(&m.len().to_le_bytes());
+        let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        h.update(&t.to_le_bytes());
+    }
+    for v in NUMERICS {
+        h.update(v.as_bytes());
+        h.update(get(v).unwrap_or_default().as_bytes());
+        h.update(&[0]);
+    }
+    // a file-valued setting: the file may change under the same name
+    for v in ["TORC_NGRAM_IDMAP", "TORC_MTP_FILE"] {
+        let p = get(v).unwrap_or_default();
+        h.update(v.as_bytes());
+        h.update(p.as_bytes());
+        h.update(&[0]);
+        if let Ok(m) = std::fs::metadata(&p) {
             h.update(&m.len().to_le_bytes());
             let t =
                 m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
             h.update(&t.to_le_bytes());
         }
-        for v in [
-            "TORC_NPU",
-            "TORC_NPU_HOT",
-            "TORC_GPU_ATTN",
-            "TORC_TAIL_SKIP",
-            "TORC_ATTN_EXACT",
-            "TORC_ROUTER_F32",
-            "TORC_REC_F32",
-            "TORC_KV16",
-            "TORC_MTP",
-        ] {
-            h.update(v.as_bytes());
-            h.update(crate::switches::get(v).unwrap_or_default().as_bytes());
-            h.update(&[0]);
-        }
-        // a file-valued setting: the file may change under the same name
-        for v in ["TORC_NGRAM_IDMAP", "TORC_MTP_FILE"] {
-            let p = crate::switches::get(v).unwrap_or_default();
-            h.update(v.as_bytes());
-            h.update(p.as_bytes());
-            h.update(&[0]);
-            if let Ok(m) = std::fs::metadata(&p) {
-                h.update(&m.len().to_le_bytes());
-                let t = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs());
-                h.update(&t.to_le_bytes());
-            }
-        }
-        u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap())
-    })
+    }
+    u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap())
 }
 
 /// How many files a machine keeps (TORC_MARKS, default 16; 0 turns it off).
@@ -240,5 +272,36 @@ mod tests {
         raw[n - 1] ^= 1;
         std::fs::write(&p, raw).unwrap();
         assert!(load(7, "m", 42, 0, None, 518).is_none());
+    }
+
+    /// A state read with fast mode on is not what the default reads, so it is refused once the mode is off again: every
+    /// switch that changes a state's numbers changes the fingerprint, whether a mode set it or the run did.
+    #[test]
+    fn the_fingerprint_moves_with_every_switch_that_changes_the_numbers() {
+        let plain = fingerprint_of(|_| None);
+        assert_eq!(plain, fingerprint_of(|_| None));
+        for name in [
+            "TORC_CPU_FAST",
+            "TORC_QSA_IX",
+            "TORC_ATTN_Q8",
+            "TORC_ATTN_Q8_F16",
+            "TORC_MIX_PLANES",
+            "TORC_REC_SIGMA",
+            "TORC_ATTN_FAST",
+            "TORC_GDN_CHUNK",
+            "TORC_MIX",
+            "TORC_KV",
+            "TORC_NPU_ROUTER",
+            "TORC_NPU",
+            "TORC_NPU_LAYER",
+            "TORC_NPU_PIPE",
+            "TORC_KV16",
+        ] {
+            let with = |v: &'static str| fingerprint_of(move |n| (n == name).then(|| v.to_string()));
+            assert_ne!(with("1"), plain, "{name}=1 leaves the fingerprint as it was");
+            assert_ne!(with("1"), with("0"), "{name}: 1 and 0 give one fingerprint");
+        }
+        // a switch that only picks a kernel with the same bits leaves saved states readable
+        assert_eq!(fingerprint_of(|n| (n == "TORC_ATTN_TILE").then(|| "1".to_string())), plain);
     }
 }

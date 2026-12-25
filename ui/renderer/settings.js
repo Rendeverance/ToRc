@@ -195,6 +195,8 @@ function openSettings() {
     ]),
   );
 
+  body.append(updatesGroup());
+
   const saveSet = el('button', 'btn', 'Save…');
   saveSet.onclick = saveProfile;
   const readSet = el('button', 'btn', 'Choose a file…');
@@ -240,7 +242,14 @@ function statusGroup(keyChanged) {
     env().TORC_STATUS_PORT || '',
     (typed) => {
       const n = Number(typed.trim());
-      return setEnv('TORC_STATUS_PORT', Number.isInteger(n) && n > 0 && n < 65536 ? String(n) : undefined);
+      const good = Number.isInteger(n) && n > 0 && n < 65536;
+      // not a port, or the API's own, which the engine would refuse to start on: back to the API's port, and said so
+      if (typed.trim() && (!good || n === S.settings.port)) {
+        port.value = '';
+        toast(good ? 'That is the API’s port already: leave this empty' : 'A port is a number from 1 to 65535');
+        return setEnv('TORC_STATUS_PORT', undefined);
+      }
+      return setEnv('TORC_STATUS_PORT', good ? String(n) : undefined);
     },
     { placeholder: 'the API’s' },
   );

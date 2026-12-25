@@ -3,7 +3,7 @@
 // Replies group on the Load a model sheet chooses between that, coding, greedy and custom values.
 
 // [temperature, top_p, top_k, presence penalty] (top_k 0: no cut; no fourth value: no penalty). The model is told
-// apart by its architecture and, for the two that share deepseek2, its file name.
+// apart by its architecture and, for those that share one, its file name.
 const SAMPLING = [
   {
     is: (a) => a === 'qwen35moe' || a === 'qwen35',
@@ -13,7 +13,33 @@ const SAMPLING = [
     plain: [0.7, 0.8, 20, 1.5],
   },
   {
-    is: (a) => a === 'qwen3moe' || a === 'qwen3next' || a === 'qwen4exp',
+    is: (a) => a === 'qwen4exp',
+    name: 'Qwen4 (Qwen model card)',
+    think: [1.0, 0.95, 20],
+    plain: [0.7, 0.8, 20, 1.5],
+  },
+  // a Qwen3 VL model thinks or it doesn't, by its name. The cards give settings for pictures and for text: these are
+  // the pictures'
+  {
+    is: (a, n) => a === 'qwen3vl' && /thinking/.test(n),
+    name: 'Qwen3 VL Thinking (Qwen model card, for pictures)',
+    think: [1.0, 0.95, 20],
+    plain: [1.0, 0.95, 20],
+  },
+  {
+    is: (a) => a === 'qwen3vl',
+    name: 'Qwen3 VL (Qwen model card, for pictures)',
+    think: [0.7, 0.8, 20, 1.5],
+    plain: [0.7, 0.8, 20, 1.5],
+  },
+  {
+    is: (a, n) => a === 'bailingmoe3' && /tiny/.test(n),
+    name: 'Ling-3.0-tiny (inclusionAI model card)',
+    think: [1.0, 0.95, 20],
+    plain: [1.0, 0.95, 20],
+  },
+  {
+    is: (a) => a === 'qwen3moe' || a === 'qwen3next',
     name: 'Qwen3 (Qwen model card)',
     think: [0.6, 0.95, 20],
     plain: [0.7, 0.8, 20],
@@ -38,8 +64,9 @@ const SAMPLING = [
   },
   { is: (a) => a === 'lfm2moe', name: 'LFM2.5 (Liquid AI model card)', think: [0.2, 1.0, 80], plain: [0.2, 1.0, 80] },
 ];
-// a model whose maker publishes no settings (ERNIE 4.5, Moonlight): a common middle ground, said as such
-const SAMPLING_NONE = { name: 'no settings published by its maker: a general default', think: [0.7, 0.95, 40] };
+// a model whose card gives no settings (ERNIE 4.5, Moonlight, Inkling 2), or that isn't known here: a common middle
+// ground, said as such
+const SAMPLING_NONE = { name: 'a general default, as ToRc knows none from its maker', think: [0.7, 0.95, 40] };
 SAMPLING_NONE.plain = SAMPLING_NONE.think;
 
 // The entry for a model ({arch, name} from window.torc.modelArch).

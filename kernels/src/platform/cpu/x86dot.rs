@@ -10,6 +10,7 @@ use core::arch::x86_64::*;
 /// The eight lane sums of s[0..8], as the eight lanes of one register (exact).
 #[inline(always)]
 unsafe fn sums8(s: &[__m256i; 8]) -> __m256i {
+    // SAFETY: AVX2 register arithmetic, no memory touched
     unsafe {
         let a = _mm256_hadd_epi32(_mm256_hadd_epi32(s[0], s[1]), _mm256_hadd_epi32(s[2], s[3]));
         let b = _mm256_hadd_epi32(_mm256_hadd_epi32(s[4], s[5]), _mm256_hadd_epi32(s[6], s[7]));
@@ -24,6 +25,7 @@ unsafe fn sums8(s: &[__m256i; 8]) -> __m256i {
 /// uses it too.
 #[inline(always)]
 pub(crate) unsafe fn fold(a: __m256) -> f32 {
+    // SAFETY: register arithmetic, no memory touched
     unsafe {
         let s4 = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps::<1>(a));
         let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
@@ -42,6 +44,9 @@ unsafe fn rows_pass<const R: usize, const VNNI: bool>(
     y: *mut f32,
     ahead: usize,
 ) {
+    // SAFETY: the caller's w holds R rows, row_bytes apart, of x.len() blocks of 8 x 18 bytes, and y takes R floats
+    // (each_row): sub-block k's scale and nibbles end at 18 (k + 1), and the activations are read inside their
+    // Groups32
     unsafe {
         let (m15, ones) = (_mm_set1_epi8(15), _mm256_set1_epi16(1));
         let mut acc = [_mm256_setzero_ps(); R];
@@ -78,6 +83,7 @@ unsafe fn rows_pass<const R: usize, const VNNI: bool>(
 #[inline(always)]
 unsafe fn each_row<const VNNI: bool>(w: &[u8], row_bytes: usize, rows: usize, x: &[Groups32], y: &mut [f32]) {
     let (r2, ahead) = (rows / 2 * 2, lookahead_blocks(1));
+    // SAFETY: rows r and r + 1 (or the last one) are inside w and y, whose lengths q4_0_rows checked
     unsafe {
         for r in (0..r2).step_by(2) {
             rows_pass::<2, VNNI>(w.as_ptr().add(r * row_bytes), row_bytes, x, y.as_mut_ptr().add(r), ahead);
@@ -90,6 +96,7 @@ unsafe fn each_row<const VNNI: bool>(w: &[u8], row_bytes: usize, rows: usize, x:
 
 #[target_feature(enable = "avxvnni")]
 unsafe fn rows_vnni(w: &[u8], row_bytes: usize, n: usize, x: &[Groups32], y: &mut [f32]) {
+    // SAFETY: q4_0_rows' call, with the lengths it checked, on a CPU it found to have AVX-VNNI
     unsafe { each_row::<true>(w, row_bytes, n, x, y) }
 }
 
@@ -104,5 +111,6 @@ pub unsafe fn q4_0_rows(w: &[u8], row_bytes: usize, rows: usize, x: &[Groups32],
     static VNNI: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::arch::is_x86_feature_detected!("avxvnni") && !crate::switches::is("TORC_VNNI", "0")
     });
+    // SAFETY: the lengths are checked above, and the VNNI form is taken only where the CPU has it
     unsafe { if *VNNI { rows_vnni(w, row_bytes, rows, x, y) } else { each_row::<false>(w, row_bytes, rows, x, y) } }
 }

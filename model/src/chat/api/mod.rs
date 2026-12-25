@@ -50,6 +50,9 @@ pub struct Chat {
     /// whether a reply may make more than one tool call (OpenAI's parallel_tool_calls, Anthropic's
     /// tool_choice.disable_parallel_tool_use the other way round). Off, the reply ends at its first finished call
     pub parallel: bool,
+    /// the texts that end the reply where one appears in it (OpenAI's stop, Anthropic's stop_sequences), themselves
+    /// not sent (serve::Stops)
+    pub stops: Vec<String>,
 }
 
 /// The tokens a reply cost, as both APIs report them.
@@ -125,6 +128,49 @@ pub fn from_chat_completions(req: &Value) -> Chat {
         presence_penalty: req["presence_penalty"].as_f64().unwrap_or(0.0) as f32,
         frequency_penalty: req["frequency_penalty"].as_f64().unwrap_or(0.0) as f32,
         parallel: req["parallel_tool_calls"].as_bool().unwrap_or(true),
+        stops: stop_list(&req["stop"]),
+    }
+}
+
+/// A request's stop sequences: one text, or a list of them.
+fn stop_list(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The picture a content part of the Messages or Responses API carries, as the url the vision path reads: an `image`
+/// block's source (base64 inline, the usual, or a url, which the vision path refuses by name), or an `input_image`
+/// part's image_url. A picture in a form this server does not read (a file id) comes out as an empty url, so that the
+/// request is refused for it: left out, the model would answer about the words alone and never say so.
+fn picture_url(p: &Value) -> Option<String> {
+    let src = &p["source"];
+    let url = match (p["type"].as_str(), src["type"].as_str()) {
+        (Some("input_image"), _) => p["image_url"].as_str().map(str::to_string),
+        // the media type names the bytes, the data is the bytes
+        (Some("image"), Some("base64")) => src["data"]
+            .as_str()
+            .map(|d| format!("data:{};base64,{d}", src["media_type"].as_str().unwrap_or("image/png"))),
+        (Some("image"), Some("url")) => src["url"].as_str().map(str::to_string),
+        (Some("image"), _) => None,
+        _ => return None,
+    };
+    Some(url.unwrap_or_default())
+}
+
+/// A content value in the chat completions shape: its text, or, when it holds a picture, its text and picture parts.
+fn content_parts(c: &Value) -> Value {
+    match c {
+        Value::Array(parts) if parts.iter().any(|p| picture_url(p).is_some()) => parts
+            .iter()
+            .map(|p| match picture_url(p) {
+                Some(url) => json!({"image_url": {"url": url}}),
+                None => json!({"type": "text", "text": p["text"].as_str().unwrap_or("")}),
+            })
+            .collect(),
+        _ => Value::String(content_text(c)),
     }
 }
 
@@ -208,6 +254,42 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_a_tool_or_the_responses_api_sends_is_not_left_out() {
+        let images = |c: &Chat| crate::chat::format::images_of(&c.msgs);
+        // a tool's answer with a picture (a screenshot) keeps it, beside its text
+        let c = from_messages(&json!({"messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": [
+                {"type": "text", "text": "the page"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}}]}]}]}));
+        assert_eq!(images(&c), ["data:image/png;base64,aGk="]);
+        assert_eq!(crate::chat::format::text_of(&c.msgs[0]), "Error: the page");
+        // the Responses API's own picture part, in a message and in a call's output
+        let part = json!({"type": "input_image", "image_url": "data:image/png;base64,aGk="});
+        let c = from_responses(&json!({"input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "what is this?"}, part]},
+            {"type": "function_call_output", "call_id": "c1", "output": [part]}]}));
+        assert_eq!(images(&c).len(), 2);
+        assert_eq!(crate::chat::format::text_of(&c.msgs[0]), "what is this?");
+        // a picture in a form that is not read is still one, so the request is refused rather than answered without it
+        let c = from_responses(
+            &json!({"input": [{"role": "user", "content": [{"type": "input_image", "file_id": "f1"}]}]}),
+        );
+        assert_eq!(images(&c), [""]);
+        // the system's words go first, and a picture beside them is not dropped
+        let c = from_responses(&json!({"input": [
+            {"role": "developer", "content": [{"type": "input_text", "text": "The logo:"}, part]},
+            {"role": "user", "content": "Which colour is it?"}]}));
+        assert_eq!(images(&c), ["data:image/png;base64,aGk="]);
+        assert_eq!(c.msgs[0], json!({"role": "system", "content": "The logo:"}));
+        assert_eq!(c.msgs[1]["role"], "user");
+        assert_eq!(c.msgs[2..], [json!({"role": "user", "content": "Which colour is it?"})]);
+        // words alone stay one text
+        let c =
+            from_responses(&json!({"input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]}));
+        assert_eq!(c.msgs, [json!({"role": "user", "content": "hi"})]);
+    }
+
+    #[test]
     fn responses_request() {
         let req = json!({
             "model": "x", "instructions": "You are a coder.", "stream": true, "reasoning": {"effort": "low"},
@@ -265,7 +347,7 @@ mod tests {
         s += &m.delta(false, "Hi");
         s += &m.delta(false, " there");
         let calls = json!([{"id": "call_0", "type": "function", "function": {"name": "Read", "arguments": "{\"path\":\"a\"}"}}]);
-        s += &m.finish(&calls, "tool_calls", &Usage { prompt: 10, cached: 4, output: 5, reasoning: 1 });
+        s += &m.finish(&calls, "tool_calls", None, &Usage { prompt: 10, cached: 4, output: 5, reasoning: 1 });
         let ev = events(&s);
         let types: Vec<&str> = ev.iter().map(|e| e["type"].as_str().unwrap()).collect();
         assert_eq!(
@@ -298,7 +380,8 @@ mod tests {
     #[test]
     fn messages_stream_hides_reasoning() {
         let mut m = MessagesStream::new(false);
-        let s = m.delta(true, "secret") + &m.delta(false, "ok") + &m.finish(&json!([]), "stop", &Usage::default());
+        let s =
+            m.delta(true, "secret") + &m.delta(false, "ok") + &m.finish(&json!([]), "stop", None, &Usage::default());
         let ev = events(&s);
         assert!(ev.iter().all(|e| e["content_block"]["type"] != "thinking"));
         assert_eq!(ev[0]["index"], 0);

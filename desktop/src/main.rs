@@ -23,14 +23,16 @@ use basic::{BASIC, basic_specs, run_basic};
 mod jobs;
 mod node;
 mod tools;
+mod update;
 
 const BRIDGE: &str = include_str!("../bridge.js");
 const SWITCHES_MD: &str = include_str!("../../SWITCHES.md");
 pub(crate) const LOAD_SECONDS: u64 = 600;
 const MAX_ROUNDS: usize = 8;
 const MAX_ATTACH_BYTES: u64 = 4 << 20;
-/// The largest picture the Image button takes: the engine fits any picture to its own grid, so more is only bytes
-const MAX_IMAGE_BYTES: u64 = 20 << 20;
+/// The largest picture the Image button takes: the engine reads a request of 16 MB at most (torc-server's MAX_BODY),
+/// and a picture goes in it as base64, a third bigger than the file
+const MAX_IMAGE_BYTES: u64 = 11 << 20;
 const CHAT_FORMAT: &str = "torc-chat-1";
 const SPLASH: Duration = Duration::from_millis(1500);
 
@@ -53,6 +55,8 @@ pub(crate) struct Server {
 pub(crate) struct Shell {
     /// the app's own data folder: settings.json, chats/, primers/, toolfunnel/, node/
     pub dir: PathBuf,
+    /// the settings as last changed, when their file could not be written: what the app goes by until a save works
+    unsaved: Mutex<Option<Value>>,
     pub server: Mutex<Option<Server>>,
     /// the request in flight, so Stop can cut it
     turn: Mutex<Option<TcpStream>>,
@@ -65,6 +69,8 @@ pub(crate) struct Shell {
     /// tool calls waiting for the user's yes or no
     pub waiting: Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<bool>>>,
     pub asked: std::sync::atomic::AtomicU64,
+    /// the page has been told that the window is being closed and has not answered yet
+    closing: AtomicBool,
 }
 
 // ---- settings: one JSON file, over the defaults
@@ -91,19 +97,40 @@ fn defaults() -> Value {
         "saveChats": true, "chatDir": "", "autoCompact": true, "compactShare": 15, "compactMaxWords": 5000,
         "primer": "", "firstView": "chat",
         "binDir": bin.to_string_lossy(), "port": 8080, "share": false, "apiKey": "", "lastModel": "", "ctx": 16384, "replyMax": 16384,
-        "threads": "auto",
+        "threads": "auto", "vision": false,
         "npu": false, "gpu": false, "fast": false, "worker": "", "asWorker": false, "workerBind": "", "env": {},
         "tools": "basic", "basic": {"now": true, "calc": true, "ctx": true, "compact": false, "wake": false},
         "mcp": [], "toolfunnel": "", "agentSetup": false,
+        // the update check (update.rs): off until the user turns it on; asked about once
+        "updateCheck": false, "updateAsked": false,
     })
 }
 
 impl Shell {
+    fn new(dir: PathBuf) -> Shell {
+        Shell {
+            dir,
+            unsaved: Mutex::new(None),
+            server: Mutex::new(None),
+            turn: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+            job: Mutex::new(None),
+            servers: Mutex::new(Vec::new()),
+            syncing: Mutex::new(()),
+            waiting: Mutex::new(std::collections::HashMap::new()),
+            asked: std::sync::atomic::AtomicU64::new(0),
+            closing: AtomicBool::new(false),
+        }
+    }
+
     fn settings_file(&self) -> PathBuf {
         self.dir.join("settings.json")
     }
 
     pub(crate) fn settings(&self) -> Value {
+        if let Some(s) = self.unsaved.lock().unwrap().as_ref() {
+            return s.clone();
+        }
         let mut s = defaults();
         let Ok(text) = std::fs::read_to_string(self.settings_file()) else { return s };
         match serde_json::from_str::<Value>(&text) {
@@ -144,8 +171,11 @@ impl Shell {
             }
         }
         // a save that fails (a full disk, a folder that can't be written) is said so to the page, which tells the
-        // person, rather than shown as saved; the settings handed back are then the ones in use until the app closes
-        match self.save(&self.settings_file(), &serde_json::to_string_pretty(&s).unwrap_or_default()) {
+        // person, rather than shown as saved; the settings handed back are then the ones in use until the app closes,
+        // by Load and everything else that reads them
+        let done = self.save(&self.settings_file(), &serde_json::to_string_pretty(&s).unwrap_or_default());
+        *self.unsaved.lock().unwrap() = done.is_err().then(|| s.clone());
+        match done {
             Ok(()) => s,
             Err(e) => {
                 let mut out = s;
@@ -170,6 +200,14 @@ fn switches_only(env: &Value) -> Value {
 }
 
 // ---- chats and primers, as plain files
+
+/// The page's answer to a save: done, or the reason with the file it was for
+fn saved(r: std::io::Result<()>, file: &Path) -> Value {
+    match r {
+        Ok(()) => json!({"ok": true}),
+        Err(e) => json!({"ok": false, "error": format!("{}: {e}", file.display())}),
+    }
+}
 
 fn valid_id(id: &Value) -> Option<String> {
     let id = id.as_str()?;
@@ -230,14 +268,14 @@ impl Shell {
     }
 
     fn chat_put(&self, chat: &Value) -> Value {
-        let Some(id) = valid_id(&chat["id"]) else { return json!({"ok": false}) };
+        let Some(id) = valid_id(&chat["id"]) else { return json!({"ok": false, "error": "the chat has no id"}) };
         if self.settings()["saveChats"] == false {
-            return json!({"ok": false});
+            return json!({"ok": false, "error": "saving chats is off"});
         }
         let mut c = chat.clone();
         c["format"] = json!(CHAT_FORMAT);
         let file = self.chat_dir().join(format!("{id}.json"));
-        json!({"ok": self.save(&file, &serde_json::to_string(&c).unwrap_or_default()).is_ok()})
+        saved(self.save(&file, &serde_json::to_string(&c).unwrap_or_default()), &file)
     }
 
     /// Only a file that reads as a ToRc chat is ever deleted.
@@ -285,7 +323,9 @@ impl Shell {
         };
         let file = self.beside("primers").join(format!("{id}.md"));
         let text = format!("# {name}\n\n{}", p["text"].as_str().unwrap_or(""));
-        json!({"ok": self.save(&file, &text).is_ok(), "id": id})
+        let mut out = saved(self.save(&file, &text), &file);
+        out["id"] = json!(id);
+        out
     }
 
     /// The primers folder is the app's own, so every .md in it is a primer (unlike the chats folder, which can be one
@@ -450,6 +490,24 @@ pub(crate) fn server_switches(s: &Value) -> Vec<(String, String)> {
     env
 }
 
+/// The GenieX release this version was tested with, which brings the NPU's ggml library
+const GENIEX: &str = "https://github.com/qualcomm/GenieX/releases/tag/v0.13.0";
+
+/// Whether the ggml library the NPU needs is where the engine looks for it (kernels: ggml.rs default_dir):
+/// TORC_NPU_DIR, from Advanced or this program's environment, else GenieX's folder, or /usr/local/lib on Linux.
+fn npu_library(env: &Value) -> bool {
+    let set = env["TORC_NPU_DIR"].as_str().map(str::to_string).or_else(|| std::env::var("TORC_NPU_DIR").ok());
+    let dir = match set.filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None if cfg!(windows) => {
+            let Some(base) = std::env::var_os("LOCALAPPDATA") else { return false };
+            Path::new(&base).join("GenieX CLI").join("llama_cpp")
+        }
+        None => PathBuf::from("/usr/local/lib"),
+    };
+    dir.join(if cfg!(windows) { "ggml.dll" } else { "libggml.so" }).is_file()
+}
+
 fn npu_kind() -> &'static str {
     let cpu = cpu_name().to_lowercase();
     if cpu.contains("snapdragon") || cpu.contains("oryon") || cpu.contains("qualcomm") {
@@ -476,11 +534,22 @@ fn cpu_name() -> String {
     std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default()
 }
 
+/// Each line a child prints, to its end. Bytes that are not UTF-8 (a driver's message in the system's own code page)
+/// are shown as they can be: a reader that stopped at them would close the pipe, and the child's next line would fail.
+pub(crate) fn each_line(r: impl Read, mut line: impl FnMut(&str)) {
+    let mut r = BufReader::new(r);
+    let mut b = Vec::new();
+    while r.read_until(b'\n', &mut b).is_ok_and(|n| n > 0) {
+        line(String::from_utf8_lossy(&b).trim_end_matches(['\r', '\n']));
+        b.clear();
+    }
+}
+
 fn lines_of(r: impl Read + Send + 'static, app: AppHandle) {
     std::thread::spawn(move || {
-        for line in BufReader::new(r).lines().map_while(Result::ok) {
+        each_line(r, |line| {
             let _ = app.emit("torc:log", format!("{line}\n"));
-        }
+        });
     });
 }
 
@@ -520,6 +589,15 @@ impl Shell {
         }
     }
 
+    /// Forgets an engine that ended by itself while it was loading. Only that one: another load may have started its
+    /// own since, and an engine nobody holds could not be stopped again, not even with the app.
+    pub(crate) fn forget(&self, child: &Arc<Mutex<Child>>) {
+        let mut server = self.server.lock().unwrap();
+        if server.as_ref().is_some_and(|s| Arc::ptr_eq(&s.child, child)) {
+            *server = None;
+        }
+    }
+
     fn load(&self, app: &AppHandle) -> Value {
         let s = self.settings();
         if s["asWorker"] == true {
@@ -553,11 +631,12 @@ impl Shell {
         let mut cmd = Command::new(&exe);
         without_app_vars(&mut cmd);
         cmd.args([model.as_str(), &port.to_string(), &threads, &ctx.to_string()]).envs(server_switches(&s));
-        // the Vision tick: the vision file beside the model, when there is one
-        // one machine only: the second machine's layers would read a picture's positions as plain text
+        // the Vision tick: the vision file beside the model, when there is one. Over two machines too, but for Qwen4,
+        // which reads pictures on one machine only (VISION.md): the server would say it reads them, then refuse each
+        let two = switches_for(&s).iter().any(|(k, v)| k == "TORC_PIPE" && !v.is_empty());
         if s["vision"] == true
-            && s["worker"].as_str().unwrap_or("").trim().is_empty()
             && let Some(mm) = vision_file(&model)
+            && !(two && self.model_arch(&model)["arch"] == "qwen4exp")
         {
             cmd.env("TORC_MMPROJ", mm);
         }
@@ -586,8 +665,10 @@ impl Shell {
         });
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_secs(LOAD_SECONDS) {
-            if let Ok(Some(_)) = child.lock().unwrap().try_wait() {
-                *self.server.lock().unwrap() = None;
+            // the child's lock is let go before the server's is taken: stop_server takes them the other way round
+            let exited = matches!(child.lock().unwrap().try_wait(), Ok(Some(_)));
+            if exited {
+                self.forget(&child);
                 return json!({"ok": false, "error": "the engine stopped while it was loading the model"});
             }
             if answers(port) {
@@ -640,6 +721,11 @@ fn request(shell: &Shell, app: &AppHandle, port: u16, messages: &[Value], opts: 
         Err(e) => return json!({"ok": false, "error": e.to_string()}),
     };
     *shell.turn.lock().unwrap() = s.try_clone().ok();
+    // Stop pressed with no request in flight (the tools being gathered, or between two rounds) had nothing to cut
+    if shell.stopped.load(Ordering::SeqCst) {
+        *shell.turn.lock().unwrap() = None;
+        return json!({"ok": true, "stopped": true, "text": "", "calls": []});
+    }
     let head = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -757,6 +843,10 @@ impl Shell {
             messages.push(asked.clone());
             let mut round = vec![asked];
             for call in &calls {
+                // Stop ends the round: the calls after it are neither run nor asked about
+                if self.stopped.load(Ordering::SeqCst) {
+                    break;
+                }
                 let name = call["function"]["name"].as_str().unwrap_or("").to_string();
                 let args: Value =
                     serde_json::from_str(call["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
@@ -818,7 +908,7 @@ fn read_image(file: &str) -> Value {
         return json!({"ok": false, "error": "not a JPEG or PNG"});
     }
     match std::fs::metadata(path) {
-        Ok(m) if m.len() > MAX_IMAGE_BYTES => json!({"ok": false, "error": "over 20 MB"}),
+        Ok(m) if m.len() > MAX_IMAGE_BYTES => json!({"ok": false, "error": "over 11 MB, save it smaller"}),
         Ok(_) => match std::fs::read(path) {
             Ok(bytes) => {
                 let png = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
@@ -836,13 +926,22 @@ fn read_image(file: &str) -> Value {
 /// opened from here.
 fn open_file(file: &str) -> Value {
     let path = Path::new(file);
+    // a chat file can come from someone else, and Windows signs in to a server a path names: not even looked at
+    if cfg!(windows) && file.starts_with(['\\', '/']) {
+        return json!({"ok": false, "error": "a picture on a network share is not opened from here"});
+    }
     if !is_image(path) || !path.is_file() {
         return json!({"ok": false, "error": "not a picture that is there"});
     }
+    // Explorer opens it as a double click would. Not cmd's start: cmd reads %NAME% inside quotes, and one of those can
+    // end the quotes and begin another command
     #[cfg(windows)]
-    let mut cmd = Command::new("cmd");
+    let mut cmd = Command::new("explorer");
     #[cfg(windows)]
-    cmd.args(["/C", "start", ""]).arg(path);
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(format!("\"{}\"", path.display()));
+    }
     #[cfg(target_os = "macos")]
     let mut cmd = Command::new("open");
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -952,7 +1051,7 @@ fn model_core(name: &str) -> String {
     let quant = |t: &str| {
         let t = t.trim_start_matches('i');
         (t.starts_with('q') && t[1..].starts_with(|c: char| c.is_ascii_digit()))
-            || ["ud", "f16", "bf16", "f32", "mxfp4"].contains(&t)
+            || ["ud", "gsq", "f16", "bf16", "f32", "mxfp4"].contains(&t)
     };
     let mut core = String::new();
     for t in stem.split(['-', '_']) {
@@ -1113,8 +1212,57 @@ async fn call(app: AppHandle, shell: State<'_, Arc<Shell>>, name: String, args: 
         "tfUninstall" => shell.tf_uninstall(&app),
         "tfManage" => shell.manage(&a(0), &a(1)),
         "openStatus" => open_status(&a(0)),
+        "npuLibrary" => json!(npu_library(&shell.settings()["env"])),
+        "openGeniex" => open_page(GENIEX),
         "addresses" => {
             json!(jobs::interfaces().into_iter().map(|(n, a)| json!({"name": n, "address": a})).collect::<Vec<_>>())
+        }
+        // the update check calls the internet without anyone pressing a button, so it does nothing while the
+        // user has it off
+        "updateCheck" if shell.settings()["updateCheck"] != true => json!({"ok": false, "off": true}),
+        "updateCheck" => update::check(),
+        "updateInstall" if shell.settings()["updateCheck"] != true => json!({"ok": false, "off": true}),
+        "updateInstall" => {
+            let say = |line: &str| {
+                let _ = app.emit("torc:joblog", format!("{line}\n"));
+            };
+            // the engine's files are about to be replaced, so it must not be running by then
+            let stopped = std::cell::Cell::new(false);
+            let mut r = update::install(&say, &|| {
+                stopped.set(true);
+                shell.stop_job();
+                shell.stop_server();
+            });
+            r["stopped"] = json!(stopped.get());
+            r
+        }
+        // the page is up, so this version runs: what the last update left behind can go
+        "updateTidy" => {
+            update::tidy();
+            json!(true)
+        }
+        // the page's answers to a window being closed: that it heard, and then that nothing holds it open
+        "closing" => {
+            shell.closing.store(false, Ordering::SeqCst);
+            if a(0) == true
+                && let Some(w) = app.get_webview_window("main")
+            {
+                let _ = w.destroy();
+            }
+            json!(true)
+        }
+        "updateRestart" => {
+            let r = update::restart();
+            if r["ok"] == true {
+                // exit does not close the window, which is what ends these; a running tool first, as it holds the
+                // servers
+                shell.stop_turn();
+                shell.stop_job();
+                shell.stop_server();
+                shell.close_servers();
+                app.exit(0);
+            }
+            r
         }
         other => json!({"ok": false, "error": format!("{other}: not a call this shell knows")}),
     })
@@ -1129,17 +1277,21 @@ fn open_status(port: &Value) -> Value {
     let Some(port) = port.as_u64().filter(|p| (1..=65535).contains(p)) else {
         return json!({"ok": false, "error": "no port"});
     };
-    let url = format!("http://127.0.0.1:{port}/");
+    open_page(&format!("http://127.0.0.1:{port}/"))
+}
+
+/// Opens an address of the app's own in the browser: never one that comes from the page or from a file.
+fn open_page(url: &str) -> Value {
     #[cfg(windows)]
     let mut cmd = Command::new("cmd");
     #[cfg(windows)]
-    cmd.args(["/C", "start", "", &url]);
+    cmd.args(["/C", "start", "", url]);
     #[cfg(target_os = "macos")]
     let mut cmd = Command::new("open");
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut cmd = Command::new("xdg-open");
     #[cfg(not(windows))]
-    cmd.arg(&url);
+    cmd.arg(url);
     match jobs::quiet(&mut cmd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         Ok(_) => json!({"ok": true, "url": url}),
         Err(e) => json!({"ok": false, "error": e.to_string()}),
@@ -1200,8 +1352,8 @@ fn reveal(main: tauri::WebviewWindow, started: Instant) {
 /// Set once the app's window is shown: a splash that draws later than that stays hidden.
 static REVEALED: AtomicBool = AtomicBool::new(false);
 
-/// Says why the app cannot start, where someone will see it: a message box on Windows (a windowed program has no
-/// console), the terminal elsewhere.
+/// Says what went wrong before there is a window, where someone will see it: a message box on Windows (a windowed
+/// program has no console), the terminal elsewhere.
 fn fatal(text: &str) {
     #[cfg(windows)]
     {
@@ -1223,6 +1375,15 @@ fn main() {
     let run = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            // an update that was cut short is undone before anything reads the folder
+            match update::recover() {
+                Some(Ok(())) => eprintln!("update: one was cut short; the old version is back in place"),
+                Some(Err(e)) => fatal(&format!(
+                    "An update of ToRc was cut short, and {e}. Close every ToRc, wait a moment and start it again: it \
+                     will put the old version back."
+                )),
+                None => {}
+            }
             // portable: settings, Node, ToolFunnel, the benchmark and the window's own cache in data, chats in
             // chats, beside the app. Otherwise the system's folder for app data.
             // a portable folder that cannot be written to (unpacked into Program Files, say) falls back, and says so
@@ -1247,17 +1408,7 @@ fn main() {
                     .title("ToRc")
                     .show(|_| {});
             }
-            app.manage(Arc::new(Shell {
-                dir: dir.clone(),
-                server: Mutex::new(None),
-                turn: Mutex::new(None),
-                stopped: AtomicBool::new(false),
-                job: Mutex::new(None),
-                servers: Mutex::new(Vec::new()),
-                syncing: Mutex::new(()),
-                waiting: Mutex::new(std::collections::HashMap::new()),
-                asked: std::sync::atomic::AtomicU64::new(0),
-            }));
+            app.manage(Arc::new(Shell::new(dir.clone())));
             let cache = portable.then(|| dir.join("webview"));
             let webview = |w| browser(w, cache.clone());
             // the splash, while the app's page loads behind it. Each window shows once its page has drawn, so
@@ -1311,9 +1462,21 @@ fn main() {
                     let p: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                     let _ = w.emit("torc:drop", p);
                 }
+                // the page is asked first, as it may show a chat that no file has. It answers at once that it heard
+                // (the call "closing"), so a page that has died cannot keep the window: a second press closes it
+                tauri::WindowEvent::CloseRequested { api, .. } if w.label() == "main" => {
+                    let shell = w.try_state::<Arc<Shell>>();
+                    if shell.is_some_and(|s| !s.closing.swap(true, Ordering::SeqCst))
+                        && w.emit("torc:close", ()).is_ok()
+                    {
+                        api.prevent_close();
+                    }
+                }
                 // everything started from here stops with the app: the engine, a job and the tool servers
                 tauri::WindowEvent::Destroyed if w.label() == "main" => {
                     if let Some(shell) = w.try_state::<Arc<Shell>>() {
+                        // a tool still running would hold up close_servers
+                        shell.stop_turn();
                         shell.stop_job();
                         shell.stop_server();
                         shell.close_servers();
@@ -1335,7 +1498,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{model_core, vision_file};
+    use super::{model_core, npu_library, vision_file};
+
+    #[test]
+    fn the_npu_library_is_looked_for_where_the_switch_says() {
+        let dir = std::env::temp_dir().join(format!("torc-npulib-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = serde_json::json!({"TORC_NPU_DIR": dir.display().to_string()});
+        assert!(!npu_library(&env));
+        std::fs::write(dir.join(if cfg!(windows) { "ggml.dll" } else { "libggml.so" }), b"").unwrap();
+        assert!(npu_library(&env));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A vision file is recognised by the model's own name: the quantisation and extension don't count, and another
     /// model in the same folder doesn't match
@@ -1344,6 +1518,7 @@ mod tests {
         assert_eq!(model_core("qwen3.6-35b-a3b-q4_0.torc"), "qwen3635ba3b");
         assert_eq!(model_core("qwen3.6-35b-a3b-ud-q4_k_xl.gguf"), "qwen3635ba3b");
         assert_eq!(model_core("qwen3-30b-a3b-instruct-2507-q4_0.torc"), "qwen330ba3binstruct2507");
+        assert_eq!(model_core("qwen4-35b-a3b-gsq-rco-iq3_xxs.torc"), "qwen435ba3b");
         assert_eq!(model_core("model.gguf"), "");
         let dir = std::env::temp_dir().join(format!("torc-vision-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1369,7 +1544,7 @@ mod tests {
             name(vision_file(&own.join("model.gguf").display().to_string())).as_deref(),
             Some("mmproj-F16.gguf")
         );
-        // a Hugging Face repo's layout: the vision files at the top, the quantisation in a folder below (Reddit, mirh)
+        // a Hugging Face repo's layout: the vision files at the top, the quantisation in a folder below
         let repo = dir.join("Qwen4-35B-A3B-GGUF");
         let quant = repo.join("UD-IQ2_XXS");
         std::fs::create_dir_all(&quant).unwrap();
@@ -1400,6 +1575,31 @@ mod tests {
         std::fs::write(repo.join("Qwen4-35B-A3B-Q8_0.gguf"), b"").unwrap();
         assert_eq!(in_quant("qwen4-35b-a3b-ud-iq2_xxs.torc"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Settings whose file cannot be written still hold for everything that reads them, and are saved once it can be
+    #[test]
+    fn settings_that_cannot_be_saved_still_hold() {
+        let dir = std::env::temp_dir().join(format!("torc-settings-{}", std::process::id()));
+        // a folder where the new file is first written
+        let block = dir.join("settings.tmp");
+        std::fs::create_dir_all(&block).unwrap();
+        let shell = super::Shell::new(dir.clone());
+        let said = shell.settings_set(&serde_json::json!({"ctx": 4096}));
+        assert!(said["saveError"].is_string());
+        assert_eq!(shell.settings()["ctx"], 4096);
+        assert!(shell.settings()["saveError"].is_null());
+        std::fs::remove_dir(&block).unwrap();
+        assert!(shell.settings_set(&serde_json::json!({"port": 8081}))["saveError"].is_null());
+        assert_eq!(super::Shell::new(dir.clone()).settings()["ctx"], 4096);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_end_the_log() {
+        let mut got = Vec::new();
+        super::each_line(&b"one\r\nd\xe9j\xe0\nthree"[..], |l| got.push(l.to_string()));
+        assert_eq!(got, ["one", "d\u{fffd}j\u{fffd}", "three"]);
     }
 
     #[test]

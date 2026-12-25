@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.1.18 (26 December 2026)
+
+**Qwen4 reads up to three times as fast with the NPU, fits in memory where it used to stream, and reads pictures**
+
+Speeds are tokens a second, 0.1.17 -> 0.1.18, on 32 GB Snapdragon X boxes unless a line says otherwise.
+
+- **Qwen4 with the NPU:** whole layers run on the NPU while the CPU works on the other half of the prompt block. A new
+  4,000-token prompt reads at 236 -> 485 (GSQ IQ3_XXS) and 166 -> 537 (Q4_K_M), a 32,000-token one at 229 -> 344 and
+  158 -> 355. Two boxes read 16k at 422 -> 718 and 310 -> 757. Writing on one box, prompts of 600 to 32,000 tokens: GSQ
+  with drafts 27 -> 31, Q4_K_M 21 -> 22. `TORC_NPU_PIPE=0` turns it off. Flash Next has not been measured with it, so
+  there it is off (`TORC_NPU_PIPE=1` turns it on).
+- **Qwen4 loads faster:** Q4_K_M with the NPU in about 37 s (was 57). Its n-gram table no longer
+  fills the memory while the file is checked.
+- **Mixture-of-experts prompts read faster on the Snapdragon's CPU, with the same results** (not gpt-oss). 4,000
+  tokens: Qwen3.6-35B Q4_0 169 -> 197, Qwen4 90 -> 106 (GSQ) and 83 -> 114 (Q4_K_M).
+- **AMD Zen 4 (AVX512-VNNI) has kernels of its own:** prompts read faster there, with the same results.
+- **Snapdragon X2 Elite:** ToRc works on it as it is, NPU included, and takes the 12 faster of its 18 cores by itself.
+  Its NPU reads and writes a prompt's data in memory the CPU uses too, instead of in copies. An X2E-88-100 laptop reads a
+  4,000-token prompt at 762 (GSQ) and 710 (Q4_K_M).
+- **Qwen4 Q4_K_M (32.9 GB) is now held in memory on a 32 GB box,** with other programs closed. Its n-gram table is no longer counted, and on two
+  machines each counts its own layers.
+- **A model must also fit in the memory that is free when it loads.** If not, the server says so and streams. The expert
+  cache then leaves 4 GB free, 6 GB with the NPU on (it left 6 and 8), so more of the model stays in memory.
+- **The expert cache streams less:** memory the layers of small experts have no use for goes to the others, and a cache
+  that holds about half of the experts no longer loses many just before they are wanted.
+- **Qwen4 streams faster with the NPU,** whole layers on it as when it fits in memory.
+- **Pictures:** Qwen4 reads them, on one machine. Qwen3.5, Qwen3.6 and Qwen3 VL read them on two as well, and a
+  fault that mixed up where things are in a picture is fixed. A second picture of the same size no longer gets the first one's answer. A picture
+  in a tool's answer is read too. Every kind of PNG is read, and faults with some JPEGs are fixed. A picture a model
+  cannot read is refused, not left out.
+- **Stop sequences now work** (`stop`, `stop_sequences`), and `max_tokens` 0 writes nothing, on every model.
+- **NPU: fewer wrong values in Qwen4 prompts.** The NPU's library now and then gives a few values of a product wrong.
+  ToRc now asks for narrow products in a wider form, where this is far rarer, and has two copies agree on what it reads
+  back. The CPU also makes a few rows of each DeltaNet layer's biggest product itself, and has the NPU run the layer
+  again when they are clearly off (`TORC_NPU_CHECK=0` turns that off; it costs about 1% of the reading speed). That
+  catches most of them; a small one can still get through, very rarely.
+- **An NPU that stops answering no longer hangs the server.** After 30 seconds (`TORC_NPU_WAIT_S`) the CPU takes over,
+  or the server ends with exit code 4 and says why.
+- **Server:** a failed disk read fails one request, not every one after it. A saved chat is only taken up under the
+  settings that made it. A web page that points its own name at your machine is refused; a local proxy that uses a name
+  of its own now has to send the API key.
+- **Two machines: both need 0.1.18.** Checkpoints no longer slow a long read, and a worker that stops reading no longer
+  holds the main machine for ever.
+- **Ctrl+C, a closed console, SIGINT and SIGTERM end the server cleanly:** the reply stops, and the NPU and the second
+  machine are let go, in 8 seconds at most. A second Ctrl+C ends it at once.
+- **`/health` says whether the NPU is on, off or failed,** and why.
+- **Settings tuned on an older ToRc are still used, and the server and the app now say so,** as another tune may find
+  faster ones. Only a prompt block that was tuned from another default is passed over, as before.
+- **The app asks about the NPU at the first load** on a Snapdragon X, not only after Auto-tune, and says where to get
+  GenieX when it is missing, or too old for Qwen4's full speed.
+- **The app asks before it closes on a chat that is not saved.**
+- **The app** can say when a new ToRc is out and install it. It asks once, and does not check unless you say yes. Stop
+  ends every tool call, load and save errors are shown, the keyboard reaches every control, and a picture's file name
+  can no longer run a command.
+- **The app's Recommended sampling** now follows each maker's model card. Qwen4 thinks at temperature 1.0 (was 0.6)
+  and has a presence penalty of 1.5 without thinking; Qwen3 VL and Ling-3.0-tiny changed too.
+- **27 development switches removed.** [SWITCHES.md](SWITCHES.md) lists the ones that are left.
+
+**Other numbers than 0.1.17:** Qwen4 with the NPU (KL divergence from Qwen's BF16 weights, GSQ file: 0.382, was 0.378;
+0.372 on the CPU), Qwen3.5 and Qwen3.6 mixture-of-experts models streamed with the NPU, and pictures. Text on the CPU
+gives the same numbers.
+
 ## 0.1.17 (21 December 2026)
 
 **NPU bug fix and two-box frame checking**
@@ -255,7 +317,7 @@ and feedback which contributed to the commits in this release:
 
 - Seven more weight types (RainerSC): Q2_K, Q2_0, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ1_M. Unsloth's smallest
   quants, the GSQ-RCO releases and the 2-bit GSQ-hybrid 35B now load. IQ1_S isn't supported yet.
-- Faster two-bit weights (RainerSC on x86, ours on ARM), same results bit for bit: the GSQ-hybrid 35B writes at 29
+- Faster two-bit weights (RainerSC on x86, mine on ARM), same results bit for bit: the GSQ-hybrid 35B writes at 29
   tok/s instead of 12.7 on a 13900K, and 30.5 instead of 17 on a Snapdragon X.
 - `torc plan <file>` tells you in a second or two whether a model will run, and if not, why. Converting and the app
   check it first.

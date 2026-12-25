@@ -24,6 +24,14 @@ function openTools() {
   body.append(serversGroup(viaToolfunnel));
 }
 
+// Draws the sheet again with what a check in the background found, unless a server is being typed into its form: that
+// would wipe it (the next change on the sheet draws it anyway).
+function redrawTools() {
+  if (!sheetIs('Tools')) return;
+  if ([...document.querySelectorAll('.addform input')].some((box) => box.value.trim())) return;
+  openTools();
+}
+
 // The two ways the model gets its tools.
 function toolsChoice() {
   const choices = [
@@ -121,7 +129,7 @@ function checkToolfunnelUpdate() {
   window.torc.tfLatest().then((version) => {
     if (!version || version === S.toolfunnelLatest) return;
     S.toolfunnelLatest = version;
-    if (sheetIs('Tools')) openTools();
+    redrawTools();
   });
 }
 
@@ -172,7 +180,7 @@ async function loadToolfunnelLists() {
   if (JSON.stringify(next) === JSON.stringify({ tools: S.tfTools, mcps: S.tfMcps })) return;
   S.tfTools = next.tools;
   S.tfMcps = next.mcps;
-  if (sheetIs('Tools')) openTools();
+  redrawTools();
 }
 
 // ToolFunnel's own tools, each one on or off for the model.
@@ -297,5 +305,5 @@ async function removeServer(m) {
 async function refreshServers() {
   S.toolfunnel = await window.torc.tfHave();
   S.servers = await window.torc.mcp();
-  if (sheetIs('Tools')) openTools();
+  redrawTools();
 }

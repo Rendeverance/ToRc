@@ -4,7 +4,6 @@
 
 use crate::{EXE, Server, Shell, switches_for};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -145,12 +144,12 @@ impl Shell {
         if let Some(err) = child.stderr.take() {
             let app = app.clone();
             std::thread::spawn(move || {
-                for line in BufReader::new(err).lines().map_while(Result::ok) {
+                crate::each_line(err, |line| {
                     if line.contains("serving layers on") {
                         let _ = tx.send(());
                     }
                     let _ = app.emit("torc:log", format!("{line}\n"));
-                }
+                });
             });
         }
         let child = Arc::new(Mutex::new(child));
@@ -175,8 +174,9 @@ impl Shell {
                 let addresses: Vec<String> = shown.iter().map(|a| format!("{a}:{WORKER_PORT}")).collect();
                 return json!({"ok": true, "worker": true, "name": name, "addresses": addresses});
             }
-            if let Ok(Some(_)) = child.lock().unwrap().try_wait() {
-                *self.server.lock().unwrap() = None;
+            let exited = matches!(child.lock().unwrap().try_wait(), Ok(Some(_)));
+            if exited {
+                self.forget(&child);
                 return json!({"ok": false, "error": "the engine did not start as the second machine"});
             }
         }
@@ -205,7 +205,12 @@ impl Shell {
         let ctx = s["ctx"].as_u64().unwrap_or(16384).to_string();
         let mut cmd = Command::new(&exe);
         crate::without_app_vars(&mut cmd);
-        cmd.args([model.as_str(), &threads, &ctx]).envs(switches_for(&s));
+        let mut env = switches_for(&s);
+        // a second machine is tuned alone, as its button says: an address left in its Second machine box is not used
+        if s["asWorker"] == true {
+            env.retain(|(k, _)| k != "TORC_PIPE");
+        }
+        cmd.args([model.as_str(), &threads, &ctx]).envs(env);
         self.follow(app, cmd)
     }
 
@@ -262,7 +267,7 @@ impl Shell {
         let folder =
             crate::portable_dir("models").filter(|d| d.is_dir()).or_else(|| src_path.parent().map(PathBuf::from));
         let out = folder.unwrap_or_default().join(format!("{stem}.torc"));
-        let bytes = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+        let bytes = gguf_bytes(src);
         let free = out.parent().and_then(free_bytes);
         json!({"ok": true, "arch": arch, "supported": supported, "why": why, "archs": archs.unwrap_or_default(),
             "bytes": bytes, "free": free, "out": out.display().to_string()})
@@ -277,7 +282,7 @@ impl Shell {
         if std::path::Path::new(dst).exists() {
             return json!({"ok": false, "error": format!("{dst} is there already: choose another name")});
         }
-        let need = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+        let need = gguf_bytes(src);
         if let Some(free) = Path::new(dst).parent().and_then(free_bytes).filter(|&f| f < need) {
             let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
             let error = format!("there is not enough space: it needs {:.1} GB, {:.1} GB is free", gb(need), gb(free));
@@ -287,7 +292,13 @@ impl Shell {
         let mut cmd = Command::new(bin.join(format!("torc{EXE}")));
         crate::without_app_vars(&mut cmd);
         cmd.args(["convert-gguf", src, dst]);
-        self.follow(app, cmd)
+        let done = self.follow(app, cmd);
+        // stopped or failed: the part written is no model, takes the model's space, and would be in the way of the
+        // next try (nothing was there before this job, see above)
+        if done["ok"] != true {
+            let _ = std::fs::remove_file(dst);
+        }
+        done
     }
 
     /// Runs a job to its end, its output to the page as "joblog", Stop able to end it.
@@ -305,9 +316,9 @@ impl Shell {
         for p in pipes.into_iter().flatten() {
             let app = app.clone();
             readers.push(std::thread::spawn(move || {
-                for line in BufReader::new(p).lines().map_while(Result::ok) {
+                crate::each_line(p, |line| {
                     let _ = app.emit("torc:joblog", format!("{line}\n"));
-                }
+                });
             }));
         }
         let child = Arc::new(Mutex::new(child));
@@ -332,6 +343,19 @@ impl Shell {
     }
 }
 
+/// The size of a GGUF, every part of a split one (`...-00001-of-0000N.gguf`) counted: they are converted into one file
+fn gguf_bytes(src: &str) -> u64 {
+    let size = |p: &str| std::fs::metadata(p).map_or(0, |m| m.len());
+    let split = || {
+        let (head, total) = src.strip_suffix(".gguf")?.rsplit_once("-of-")?;
+        let (base, no) = head.rsplit_once('-')?;
+        let n = total.parse::<usize>().ok().filter(|&n| n > 1 && n < 100_000)?;
+        let w = total.len();
+        (no.len() == w).then(|| (1..=n).map(|i| size(&format!("{base}-{i:0w$}-of-{total}.gguf"))).sum::<u64>())
+    };
+    split().unwrap_or_else(|| size(src))
+}
+
 /// A path for the inside of a single-quoted PowerShell string, where a quote is written twice
 #[cfg(windows)]
 pub fn ps_quoted(p: &Path) -> String {
@@ -351,4 +375,19 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     let out = Command::new("df").args(["-B1", "--output=avail"]).arg(dir).output();
     let text = String::from_utf8_lossy(&out.ok()?.stdout).to_string();
     text.lines().rev().find_map(|l| l.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_split_gguf_counts_every_part() {
+        let dir = std::env::temp_dir().join(format!("torc-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (f, n) in [("m-00001-of-00002.gguf", 3), ("m-00002-of-00002.gguf", 5), ("one.gguf", 7)] {
+            std::fs::write(dir.join(f), vec![0u8; n]).unwrap();
+        }
+        let of = |f: &str| super::gguf_bytes(&dir.join(f).display().to_string());
+        assert_eq!((of("m-00001-of-00002.gguf"), of("one.gguf"), of("none.gguf")), (8, 7, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

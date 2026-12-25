@@ -19,12 +19,17 @@ const S = {
   switches: [],
   basicTools: [],
   loaded: null, // the loaded model's name
+  loading: false, // a model is being loaded
+  loadLog: [], // what the engine has printed since that load began
   loadedWith: null, // the settings it was loaded with: a change after that waits for the next Load
   shareAt: [], // where other machines reach the loaded model's server, when Settings shares it
   busy: false, // a reply is being written, or a compact is running
   job: false, // the tuner or the benchmark is running
+  notices: [], // what the engine said that changes how it runs, for the side pane: { text, line, about } (notices.js)
   view: 'chat',
   chat: null,
+  unsaved: false, // the chat on screen holds something no file has: saving is off, or its last save failed
+  leaving: null, // answers the question asked before such a chat is left, while it is up (mayLeave)
   chats: [], // what the list shows: { id, title, updated, model }
   primers: [],
   servers: [], // the tool servers' states
@@ -83,6 +88,7 @@ const LOAD_TIME = [
   ['npu', 'NPU'],
   ['gpu', 'GPU'],
   ['fast', 'fast mode'],
+  ['vision', 'vision'],
   ['worker', 'second machine'],
   ['asWorker', 'second machine'],
   ['workerBind', 'second machine'],
@@ -116,10 +122,15 @@ function showPending() {
   note.firstChild.textContent = `Changed since ${S.loaded} was loaded: ${what}. Load it again to use them.`;
 }
 
+// A line over the page for as long as it takes to read. A new one takes the last one's place, as they share it.
 function toast(text) {
+  for (const old of document.querySelectorAll('.toast')) old.remove();
   const t = el('div', 'toast', text);
+  t.setAttribute('role', 'status');
+  t.title = 'Click to close';
+  t.onclick = () => t.remove();
   document.body.append(t);
-  setTimeout(() => t.remove(), 3200);
+  setTimeout(() => t.remove(), Math.max(3200, String(text).length * 60));
 }
 
 // The context the running server was started with; the Load screen's box only counts from the next load
@@ -129,6 +140,8 @@ function ctxSize() {
 
 function setStatus(text, busy) {
   $('status').textContent = text;
+  // the strip has one line: what does not fit is in the tooltip
+  $('status').title = text;
   $('bar').classList.toggle('busy', !!busy);
 }
 
@@ -141,8 +154,13 @@ function sheet(title, lead, wide) {
   }
   const wrap = el('div', 'sheet');
   const card = el('div', wide ? 'sheet-card wide' : 'sheet-card');
+  card.setAttribute('role', 'dialog');
+  card.setAttribute('aria-modal', 'true');
+  card.setAttribute('aria-label', title);
+  card.tabIndex = -1;
   const body = el('div', 'sheet-body');
   const close = el('button', 'sheet-close', '×');
+  close.setAttribute('aria-label', 'Close');
   close.onclick = closeSheet;
   body.append(el('h2', 'title', title));
   if (lead) body.append(el('p', 'lead', lead));
@@ -151,9 +169,19 @@ function sheet(title, lead, wide) {
   wrap.onclick = (event) => {
     if (event.target === wrap) closeSheet();
   };
+  // the keyboard goes to the sheet and stays in it: the page behind it is out of reach until it closes
+  if (!$('sheet').firstChild) S.openedFrom = document.activeElement;
   $('sheet').replaceChildren(wrap);
   $('sheet').dataset.name = title;
+  behindSheet(true);
+  card.focus({ preventScroll: true });
   return body;
+}
+
+function behindSheet(on) {
+  for (const part of document.querySelectorAll('body > header, body > aside, body > main, body > section')) {
+    part.inert = on;
+  }
 }
 
 function closeSheet() {
@@ -161,6 +189,9 @@ function closeSheet() {
   if (S.job) return;
   $('sheet').replaceChildren();
   delete $('sheet').dataset.name;
+  behindSheet(false);
+  if (S.openedFrom && S.openedFrom.isConnected) S.openedFrom.focus();
+  S.openedFrom = null;
 }
 
 const sheetIs = (title) => $('sheet').dataset.name === title;
@@ -175,7 +206,8 @@ function toggle(on, change) {
   return label;
 }
 
-// A text or number box. A number box that is emptied or holds something else keeps the value it had.
+// A text or number box. A number box that is emptied or holds something else keeps the value it had, and one past its
+// limits (`extra.min`, `extra.max`) takes the limit, so what it shows is what was saved.
 function field(type, value, change, extra) {
   const input = el('input');
   input.type = type;
@@ -183,11 +215,16 @@ function field(type, value, change, extra) {
   Object.assign(input, extra || {});
   input.onchange = () => {
     if (type !== 'number') return change(input.value);
-    const n = Number(input.value);
+    const { min = -Infinity, max = Infinity, step = 1 } = extra || {};
+    let n = Number(input.value);
     if (input.value.trim() === '' || !Number.isFinite(n)) {
       input.value = value ?? '';
       return;
     }
+    if (Number.isInteger(step)) n = Math.round(n);
+    n = Math.min(max, Math.max(min, n));
+    value = n;
+    input.value = n;
     change(n);
   };
   return input;
@@ -217,17 +254,26 @@ function row(name, hint, control, explanation) {
   if (explanation) {
     const info = el('button', 'info', 'i');
     info.title = 'What this does';
+    info.setAttribute('aria-label', `What ${name} does`);
+    info.setAttribute('aria-expanded', 'false');
     const more = el('div', 'row explain');
     more.hidden = true;
     more.append(el('b', '', `${name}. `), document.createTextNode(explanation));
     info.onclick = () => {
       more.hidden = !more.hidden;
       info.classList.toggle('on', !more.hidden);
+      info.setAttribute('aria-expanded', String(!more.hidden));
     };
     r.append(info);
     out.push(more);
   }
-  if (control) r.append(control);
+  if (control) {
+    // the row's name is the control's, for a screen reader
+    for (const input of [control, ...control.querySelectorAll('input, select')]) {
+      if (input.matches('input, select')) input.setAttribute('aria-label', name);
+    }
+    r.append(control);
+  }
   return out;
 }
 

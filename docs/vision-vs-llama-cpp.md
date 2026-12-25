@@ -59,7 +59,7 @@ Nothing here is bit-identical, and it is not meant to be: the mmproj arrives as 
 ## The same numbers value by value
 
 A sum can match while the rows are in the wrong order, so the check is repeated on the values themselves.
-`inp_pos_emb` in the reference is `inp` in ToRc — the patches after the convolution, the convolution's bias and the
+`inp_pos_emb` in the reference is `inp` in ToRc: the patches after the convolution, the convolution's bias and the
 learned position table, before the first block:
 
 ```
@@ -116,10 +116,9 @@ gives the same bits, because the products are dealt by rows and each row's sum k
 Per-element stages (norm, bias, gelu, the Q8 quantisation, rope) were moved into the pool as a measurement, not as a
 guess: they halve on their own (0.038 s to 0.018 s for the gelu stage of one block, 0.006 s to 0.003 s for a LayerNorm)
 and the whole moved 14.6 s to 13.6 s, because the products dominate. Where the products sit: 0.36 s for a block's QKV
-product over 1280 vectors, which is 14 GMAC/s over 8 threads. That is the portable multi-row loop, not a tuned one: the
-fast gemm paths in `dot_multi_rows` are for Q4_K, Q5_K and Q4_0 (`kernels`' SMMLA and NEON gemms), and Q8_0 weights fall
-through to the generic case. Giving the tower a fast product is a kernels change and a quality question at the same
-time - it is the follow-up, not part of this change.
+product over 1280 vectors, which is 14 GMAC/s over 8 threads. The product is the one `dot_multi_rows`
+(`layers/moe.rs`) picks for Q8_0 weights: SMMLA on ARM with i8mm, a packed kernel on x86-64 with VNNI, and a plain
+multi-row loop elsewhere.
 
 ## Every stage, value by value
 
@@ -193,14 +192,36 @@ The tower's rows reach the language model the way the reference implementation's
 | step | here | in llama.cpp |
 |---|---|---|
 | the marker in the prompt | `<|vision_start|><|image_pad|><|vision_end|>`, one per picture part (`chat/format.rs::content_text`) | the model's own chat template, then `mtmd_tokenize` |
-| expansion | that one pad becomes one pad per `nx` x `ny` grid cell (`Engine::apply_images`) | the batch's image chunk, `n_tokens()` of them |
-| the rows | `Model::set_vision`, and `std_embed` writes them where the vocabulary row would have gone | the batch's `embd`, which replaces the token lookup |
+| expansion | that one pad becomes `nx` x `ny` pads, one a grid cell (`Engine::apply_images`) | the batch's image chunk, `n_tokens()` of them |
+| the rows | `Model::set_vision`, and `std_embed` writes them where the vocabulary row would have gone (for Qwen4, `hc_embed` into every stream) | the batch's `embd`, which replaces the token lookup |
 | the planes of a picture token | `[t, h, w, 0]` with `t = pos_0`, `h = pos_0 + i / nx`, `w = pos_0 + i % nx` | `mtmd_image_tokens_get_decoder_pos`, `mtmd.cpp:5083` (MROPE: `t = pos_0`, `x = pos_0 + i % nx`, `y = pos_0 + i / nx`) |
-| which rope pairs take which plane | `rope.dimension_sections` (`[11, 11, 10, 0]` in this file) read into `Hparams::rope_sections`: pairs 0..11 the first plane, 11..22 the second, 22..32 the third; the fourth gets no pairs | the server's batch maps `y -> section 1, x -> section 2` (`server-context.cpp:1020`, `mtmd.cpp:5129`) |
+| which rope pairs take which plane | `rope.dimension_sections` (`[11, 11, 10, 0]` in this file) read into `Hparams::rope_sections` and dealt out over the pairs in turn (`ops.rs::rope_row_interleaved`): pair `i` takes plane `i % 3` (temporal, height, width) until that plane's section has run out, and what is left over takes the fourth. Here that is 11, 11 and 10 pairs, and none for the fourth | the rope type `LLAMA_ROPE_TYPE_IMROPE` of `qwen3vl`, `qwen35`, `qwen35moe` and `qwen4exp` (`llama-model.cpp:4001`) and its rule in `ggml_mrope_cache_init` (`ggml-cpu/ops.cpp:6387`), both at `7f6ead1`; the server's batch maps `y -> section 1, x -> section 2` (`server-context.cpp:1020`, `mtmd.cpp:5129`) |
 | the position after a picture | `pos_0 + max(nx, ny)`, not one past its last pad | `mtmd_image_tokens_get_n_pos`, `mtmd.cpp:5153` |
 
 `nx` and `ny` are the grid after the merger, not the patch grid: the rows the merger writes and the placeholders that
 carry them are one and the same count.
+
+## Which plane each rope pair takes
+
+`t` is the temporal plane, `h` the height, `w` the width and `-` a pair that none of the three takes (see below). The unit tests in `layers/ops.rs` hold both
+rows against llama.cpp's rule pair by pair.
+
+| sections | pairs 0, 1, 2, ... |
+|---|---|
+| `[11, 11, 10, 0]`, 32 pairs: Qwen3.5, Qwen3.6, Qwen4 | `thw thw thw thw thw thw thw thw thw thw th` |
+| `[24, 20, 20, 0]`, 64 pairs: Qwen3 VL | `thw` 20 times, then `t--t` |
+
+Builds up to 0.1.17 laid the sections one after another (11 pairs of `t`, then 11 of `h`, then 10 of `w`), which gives 10
+of the 32 pairs and 21 of the 64 the plane the model was trained with. Only a picture's rows were wrong, since a word's
+planes are all equal.
+
+**Qwen3 VL's pairs 61 and 62.** Height and width run out after 20 pairs each, so these two are the fourth plane's.
+Qwen's own code writes height and width over a table that starts out all temporal, so the pairs they leave turn by the
+temporal position, for a picture's rows and for words (transformers 5.17.0, `modeling_qwen3_vl.py`,
+`recomposition_frequencies`). ToRc does the same, and its text keeps the bits it always had. llama.cpp keeps that plane at
+0 for a picture's rows (`mtmd.cpp:2720` at `b662635`) and for words too, whose position goes in as `[p, p, p, 0]`
+(`llama-batch.cpp:200-216`): there the two pairs never turn. `TORC_QWEN3VL_ROPE=llama.cpp` gives that. The angles are
+small: with a base of 5e6, a word at position 10,000 turns them by 0.004 and 0.003 radians.
 
 ## Checked against the reference, and what genuinely differs
 
@@ -224,5 +245,5 @@ Three things a reader would reasonably expect to differ, checked at llama.cpp `4
   two agree exactly; elsewhere this can cost up to one block row per side more than the reference would.
 
 A prompt without a picture touches none of it. `set_vision` stays empty, `pos4` stays `None`, and `attn_block_core`
-calls `rope_row` exactly as it did; `rope_row_sections` over four equal planes gives that table bit for bit, which the
+calls `rope_row` exactly as it did; `rope_row_interleaved` over four equal planes gives that table bit for bit, which the
 test in `layers/ops.rs` pins down.

@@ -371,6 +371,8 @@ impl Gemma {
             AttnEngine::create(h.n_head as u32, h.swa.n_head_kv as u32, h.swa.head_dim as u32, Some(1.0), h.window)?;
         #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
         let pure = if pure_npu() { Some(crate::npu_gemma::GemmaNpu::load(&w, &h, n_ctx as usize)?) } else { None };
+        #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
+        crate::npu::PURE.store(pure.is_some(), std::sync::atomic::Ordering::Relaxed);
         // Q4_0 by default: fewer bytes a token than the file's Q6_K
         let head = match crate::switches::get("TORC_HEAD").as_deref() {
             Some("file") => None,

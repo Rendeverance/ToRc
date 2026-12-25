@@ -34,7 +34,8 @@ struct Engine {
     tok: crate::tok::Tokenizer,
     nv: usize,
     stops: Vec<u32>,
-    /// the tokens the model's state has read, in order
+    /// the tokens the model's state has read, in order. Here and in the lists below (mark, sysmark, saved), which a new
+    /// prompt is compared with, a picture's pads stand as its digest (cache_ids)
     seen: Vec<u32>,
     name: String,
     reason_start: Option<u32>,
@@ -61,13 +62,17 @@ struct Engine {
     sysmark: Option<(Vec<u32>, crate::Mark)>,
     /// how many of the last prompt's tokens were not read again (usage: prompt_tokens_details.cached_tokens)
     kept: usize,
-    /// the vision tower, when TORC_MMPROJ names a projector file: it turns a request's picture into the rows that
+    /// the vision head, when TORC_MMPROJ names a projector file: it turns a request's picture into the rows that
     /// stand where the prompt's `<|image_pad|>` tokens would otherwise be read
-    tower: Option<Arc<crate::vision::mmproj::Tower>>,
-    /// `<|vision_start|>`, `<|image_pad|>`, `<|vision_end|>` as token ids, when this vocabulary has all three
+    tower: Option<Arc<dyn crate::vision::Head>>,
+    /// the head's three picture tokens (`<|vision_start|>`, `<|image_pad|>`, `<|vision_end|>`) as token ids, when this
+    /// vocabulary has all three
     marks: Option<[u32; 3]>,
     /// the pictures of the request being served, decoded, in the order the prompt's markers appear in
     pictures: Vec<Vec<u8>>,
+    /// the tower's rows for the pictures read last, by their file's hash, the newest last: a chat sends all of its
+    /// pictures again with every turn, and each costs the tower seconds. At most PICS_KEPT bytes
+    pics: Vec<([u8; 32], crate::vision::encoder::Encoded)>,
     /// the tokens of the states saved on disk (markfile::index): system prompts, and chats that were left for another
     saved: Vec<Vec<u32>>,
     /// how many requests the current sequence has had (1 for a one-shot request; 2 or more for a chat past its first
@@ -633,9 +638,12 @@ impl Engine {
         let mut bt: Vec<u32> = self.tok.bos().into_iter().chain(self.tok.encode(base, true)?).collect();
         // the base is what carries the prompt's picture markers, and expanding it keeps the prompt-cache marks and the
         // segment lengths below pointing at the same tokens they always did
-        self.apply_images(&mut bt)?;
+        // (kt: the same tokens with each picture's pads as its digest, which is what the caches below keep and compare)
+        let kt = self.apply_images(&mut bt)?;
         let mut ids = bt.clone();
         ids.extend(self.tok.encode(opener, true)?);
+        let mut key = kt.clone();
+        key.extend_from_slice(&ids[bt.len()..]);
         let nd = self.tok.take_dropped();
         if nd > 0 {
             // a vocabulary-sliced model: the prompt is read without these characters, and the log says so rather than
@@ -649,22 +657,22 @@ impl Engine {
             return Err(crate::chat::serve::too_long(ids.len(), self.ctx));
         }
         let max = max.min(self.ctx - ids.len());
-        let st = self.system_tokens(base, &bt);
+        let st = self.system_tokens(base, &kt);
         // its characters were counted above
         let _ = self.tok.take_dropped();
         // an empty `seen` (a new server, or after an error) is read from zero below: the states are cleared first (an
         // error leaves this machine's DeltaNet layers mid-prompt) and the system prompt's mark is taken
         // from here on the request changes the model's state, so an error after this point resets it (see run)
         self.touched = true;
-        let seen_ok = !self.seen.is_empty() && ids.len() > self.seen.len() && ids[..self.seen.len()] == self.seen[..];
-        let mark_ok = self.mark.as_ref().is_some_and(|(mt, _)| bt.len() >= mt.len() && bt[..mt.len()] == mt[..]);
+        let seen_ok = !self.seen.is_empty() && key.len() > self.seen.len() && key[..self.seen.len()] == self.seen[..];
+        let mark_ok = self.mark.as_ref().is_some_and(|(mt, _)| kt.len() >= mt.len() && kt[..mt.len()] == mt[..]);
         // the longest saved state this prompt begins with. It is preferred over the system prompt's mark in RAM when it
         // saves more than a second of reading (a chat coming back)
         let best_disk =
-            self.saved.iter().filter(|t| t.len() < bt.len() && bt[..t.len()] == t[..]).map(|t| t.len()).max();
+            self.saved.iter().filter(|t| t.len() < kt.len() && kt[..t.len()] == t[..]).map(|t| t.len()).max();
         let sys_ok = self.sysmark.as_ref().is_some_and(|(smt, _)| {
-            bt.len() > smt.len()
-                && bt[..smt.len()] == smt[..]
+            kt.len() > smt.len()
+                && kt[..smt.len()] == smt[..]
                 && self.seen.len() >= smt.len()
                 && self.seen[..smt.len()] == smt[..]
                 && best_disk.is_none_or(|d| d <= smt.len() + 512)
@@ -700,7 +708,7 @@ impl Engine {
             self.sysmark = None;
             // the longest state saved on disk (markfile, on both machines) that the prompt begins with; otherwise the
             // prompt is read, and its system prompt's state is saved below
-            match self.load_saved(&bt) {
+            match self.load_saved(&kt) {
                 Some(c) => {
                     if st.as_ref() == Some(&c) {
                         self.sysmark = Some((c.clone(), self.m.try_save_mark(1)?));
@@ -753,14 +761,11 @@ impl Engine {
         let sys = sys_at.filter(|&s| s > start && s < cut).unwrap_or(start);
         let segs: &[(usize, usize)] =
             if sys > start { &[(start, sys), (sys, cut), (cut, last)] } else { &[(start, cut), (cut, last)] };
-        // a long stretch read through a pipeline worker goes in chunks of TORC_CHECKPOINT tokens (default 16384), with
-        // the sequence's state saved before each one (on both machines, mark slot 2). If the link breaks mid-prompt,
-        // the server reconnects with the worker keeping its state (reconnect_resume), goes back to the start of the
-        // chunk and reads it again, up to 3 times a chunk, instead of failing the prompt. 0 reads it in one piece.
-        // Each checkpoint drains the pipeline (the worker finishes while this machine waits, then waits while this one
-        // starts again), which cost a 16K prompt 10 to 14% at the earlier default of 4096 (two Snapdragon X with the
-        // NPU, Qwen4 GSQ: 394 tokens/s against 433 at block 512 and 450 at 1024 without it), so a chunk is
-        // now 16384: a dropped link re-reads more, a prompt that long reads faster
+        // a long stretch read through a pipeline worker has the sequence's state saved every TORC_CHECKPOINT tokens
+        // (default 16384) on both machines (mark slot CK_SLOT). If the link breaks mid-prompt, the server reconnects
+        // with the worker keeping its state (reconnect_resume), goes back to the last checkpoint both machines took and
+        // reads on from there, up to 3 times from the same checkpoint, instead of failing the prompt. 0 takes none. The
+        // checkpoints go inside the read (Model::ck_at), so the pipeline keeps running through them
         let ckn = crate::switches::num::<usize>("TORC_CHECKPOINT").unwrap_or(16384);
         // a checkpoint is also taken at the start of each piped stretch of TORC_CHECKPOINT_MIN tokens or more (default
         // 512), and the last one is kept across stretches. A drop while the system prompt or a turn's last stretch is
@@ -774,18 +779,23 @@ impl Engine {
         // the first prompt row whose MTP keys and values are still to fill
         let mut mtp_from = start;
         for &(a, b) in segs {
-            let ck = if ckn > 0 && self.m.piped() && b - a > ckn { ckn } else { b - a };
-            let (mut p, mut tries) = (a, 0);
+            let piped_ck = ckn > 0 && self.m.piped();
+            // the tries from the checkpoint at tries_at (a newer checkpoint starts them again)
+            let (mut p, mut tries, mut tries_at) = (a, 0, usize::MAX);
             while p < b || a == b {
-                // going back to before this stretch (to an earlier stretch's checkpoint): catch up in full-size chunks
-                let q = (p + if p < a { ck.max(ckn) } else { ck }).min(b);
+                // the rest of the stretch in one read (after a drop, from an earlier stretch's checkpoint too)
+                let q = b;
                 let mut fail = None;
-                if ck < b - a || (ckn > 0 && self.m.piped() && b - a >= ck_min && p == a) {
-                    match self.m.try_save_mark(2) {
+                // at the start of a long stretch the pipeline is empty anyway, so a checkpoint there costs no overlap
+                if piped_ck && p == a && b - a >= ck_min.min(ckn) {
+                    match self.m.try_save_mark(crate::CK_SLOT) {
                         Ok(mk) => good = Some((p, mk)),
                         Err(e) => fail = Some(e),
                     }
                 }
+                // and one every ckn tokens from p, inside the read
+                let marks: Vec<usize> =
+                    if piped_ck { (1..).map(|k| p + k * ckn).take_while(|&m| m < q).collect() } else { Vec::new() };
                 // read in blocks, overlapped across the two machines when piped (prefill_blocks_at). The base's last
                 // stretch before a pull brings the worker's states back with its last block (Model::stream_pull)
                 self.m.stream_pull =
@@ -805,6 +815,12 @@ impl Engine {
                 let bs = match *LONG {
                     Some((b, n)) if total >= n => b,
                     Some(_) => self.block,
+                    // two machines with the halves overlapped (Model::overlap_on): each half's experts get half the
+                    // block's tokens, and a prompt long enough to pay one long block of hand-over reads faster in
+                    // blocks of 2048. It comes before torc-tune's long block, which is raced without the overlap
+                    None if self.m.piped() && total >= OVERLAP_LONG.1 && crate::Model::overlap_on() => {
+                        OVERLAP_LONG.0.max(self.block)
+                    }
                     None => match crate::tune::long_block(self.block) {
                         Some((b, n)) if total >= n => b,
                         _ => self.block,
@@ -838,11 +854,17 @@ impl Engine {
                         }
                         let base = p0;
                         self.m.may_yield = true;
+                        self.m.ck_done.clear();
+                        self.m.ck_at = marks.iter().copied().filter(|&m| m > p0).collect();
                         r = self.m.prefill_blocks_at(&ids[p0..q], p0 as u32, bs, false, &mut |bi, _| {
                             let p1 = (base + (bi + 1) * bs).min(q);
                             progress(p1, p1 - (base + bi * bs))
                         });
                         self.m.may_yield = false;
+                        // the checkpoints the worker acknowledged, oldest first
+                        for ck in self.m.ck_done.drain(..) {
+                            good = Some(ck);
+                        }
                         if r.is_err() {
                             break;
                         }
@@ -875,7 +897,7 @@ impl Engine {
                 };
                 self.m.stream_pull = false;
                 match r {
-                    // a chunk was read, so the tries count from zero again (a long prompt may meet several drops)
+                    // the stretch was read
                     Ok(()) => {
                         p = q;
                         tries = 0;
@@ -894,17 +916,20 @@ impl Engine {
                         // that fails, the next request starts from zero instead
                         let kept = !drafting || self.mtp_fill_to(&ids, start, gone_at).is_ok();
                         let _ = self.m.take_hidden_log();
-                        self.seen = if kept { ids[..gone_at].to_vec() } else { Vec::new() };
+                        self.seen = if kept { key[..gone_at].to_vec() } else { Vec::new() };
                         return Err(e);
                     }
-                    Err(e) if good.is_some() && tries < 3 => {
-                        tries += 1;
+                    Err(e) if good.as_ref().is_some_and(|g| g.0 != tries_at || tries < 3) => {
                         let (gp, mk) = good.as_ref().unwrap();
+                        if *gp != tries_at {
+                            (tries, tries_at) = (0, *gp);
+                        }
+                        tries += 1;
                         p = *gp;
                         eprintln!("torc-server: {e}; reconnecting, the prompt goes on from {p} (try {tries} of 3)");
                         self.metric(json!({"event": "resumed", "reply": rn, "at": p, "try": tries}));
                         crate::pipe::reconnect_resume()?;
-                        self.m.try_load_mark(mk, 2)?;
+                        self.m.try_load_mark(mk, crate::CK_SLOT)?;
                         self.m.truncate_hidden_log(p as u32);
                     }
                     Err(e) => return Err(e),
@@ -914,18 +939,18 @@ impl Engine {
                 }
             }
             if b == sys && sys > start {
-                self.sysmark = Some((ids[..sys].to_vec(), self.m.try_save_mark(1)?));
+                self.sysmark = Some((key[..sys].to_vec(), self.m.try_save_mark(1)?));
                 // already on disk (read again after its state was dropped from RAM), so it is not written again
-                if !self.saved.iter().any(|x| x[..] == ids[..sys]) {
+                if !self.saved.iter().any(|x| x[..] == key[..sys]) {
                     mtp_from = self.mtp_fill_to(&ids, start, sys)?;
                     let t = std::time::Instant::now();
-                    match self.m.mark_save(&ids[..sys]) {
+                    match self.m.mark_save(&key[..sys]) {
                         Ok(()) => {
                             eprintln!(
                                 "torc-server: system prompt ({sys} tokens) saved in {:.2} s",
                                 t.elapsed().as_secs_f64()
                             );
-                            self.note_saved(&ids[..sys]);
+                            self.note_saved(&key[..sys]);
                         }
                         Err(e) => eprintln!("torc-server: saving the system prompt's state: {e}"),
                     }
@@ -938,7 +963,7 @@ impl Engine {
                 {
                     eprintln!("torc-server: {e}");
                 }
-                self.mark = Some((bt.clone(), self.m.try_save_mark(0)?));
+                self.mark = Some((kt.clone(), self.m.try_save_mark(0)?));
             }
         }
         let mut one = vec![0.0f32; self.nv];
@@ -948,7 +973,7 @@ impl Engine {
         } else {
             self.m.decode(ids[last], last as u32, &mut one)?;
         }
-        self.seen.extend_from_slice(&ids[self.seen.len()..]);
+        self.seen.extend_from_slice(&key[self.seen.len()..]);
         // the MTP block's keys and values over the prompt are part of reading it (pipelined speculation takes the
         // prompt's rows itself)
         let mut mtp_tail =
@@ -1031,9 +1056,12 @@ impl Engine {
                         _ => std::borrow::Cow::Borrowed(s),
                     };
                     if !shown.is_empty() && !emit(inside, &shown) {
-                        // the client has gone (a Stop button closes the connection): end here as at a stop token,
+                        // the client has gone (a Stop button closes the connection), or the text has reached one of
+                        // the request's stop sequences (serve::Stops): end here as at a stop token,
                         // with t not yet run, so the pipe, the drafts and `seen` close as they do after a stop
-                        eprintln!("torc-server: reply {rn}: the client closed the connection; stopped");
+                        eprintln!(
+                            "torc-server: reply {rn}: stopped (the client closed the connection, or a stop sequence)"
+                        );
                         reason = "stop";
                         break;
                     }
@@ -1206,6 +1234,9 @@ fn chat() -> Chat {
     CHAT.get().copied().unwrap_or(Chat::Qwen)
 }
 
+/// The overlapped pair's long-prompt block and the prompt length it starts at (prefill).
+const OVERLAP_LONG: (usize, usize) = (2048, 3000);
+
 /// The markers this family's prompt format writes that its vocabularies keep as added tokens, not control tokens:
 /// broken in user and tool text along with the control tokens (Tokenizer::defuse). GLM's <arg_key>/<arg_value> and
 /// <|observation|>, and LFM2's call tags, are among them.
@@ -1233,7 +1264,8 @@ impl Engine {
     /// coordinates from there, the fourth plane stays 0 (this model's rope sections give it no pairs). The position
     /// after the picture is where the grid's longer side ends, `pos_0 + max(nx, ny)`, not one past the last pad, which
     /// is what the reference implementation advances by, and what the text after a picture is trained to expect.
-    fn apply_images(&mut self, ids: &mut Vec<u32>) -> format::Result<()> {
+    /// Returns the tokens as the prompt caches keep them, each picture's pads replaced by its digest (cache_ids).
+    fn apply_images(&mut self, ids: &mut Vec<u32>) -> format::Result<Vec<u32>> {
         // every prompt starts from no picture at all: the rows and planes of the last request's picture must not still
         // be there for a text-only one, whose positions would otherwise pick them up again
         self.m.set_vision(Vec::new(), Vec::new(), Vec::new()).map_err(|e| bad_request(e.0))?;
@@ -1243,7 +1275,7 @@ impl Engine {
         let (Some([vs, pad, ve]), Some(tower)) = (self.marks, self.tower.as_ref()) else {
             // a picture in a request this server cannot read, or markers from a vocabulary without them
             return if self.pictures.is_empty() {
-                Ok(())
+                Ok(ids.clone())
             } else {
                 Err(bad_request(format!(
                     "this request carries {} picture(s); this server has no vision tower \
@@ -1253,16 +1285,25 @@ impl Engine {
             };
         };
         let marked = ids.windows(3).filter(|w| *w == [vs, pad, ve]).count();
-        if marked == 0 {
-            return Ok(());
-        }
+        // before anything is left out: a picture in a tool's answer, or in the prompt format of a family that writes no
+        // markers, has no place in the prompt
         if marked != self.pictures.len() {
             return Err(bad_request(format!(
                 "the prompt marks {marked} picture(s) and the request carries {}",
                 self.pictures.len()
             )));
         }
+        if marked == 0 {
+            return Ok(ids.clone());
+        }
+        // before the tower's seconds are spent on it
+        self.m.takes_pictures(tower.deepstack()).map_err(|e| bad_request(e.0))?;
+        let seen_by = seen_by(self.m.h.hc > 0, self.m.h.rope_interleaved);
         let mut rows: Vec<(u32, Vec<f32>)> = Vec::new();
+        // where each picture's pads start, how many they are, and its digest
+        let mut digests: Vec<(usize, usize, [u8; 32])> = Vec::new();
+        // this request's pictures so far (keep_picture)
+        let mut seen: Vec<[u8; 32]> = Vec::new();
         // the deepstack planes, collected per projector rather than per picture: plane `k` is what the model adds
         // after its layer `k`, whatever image the rows came from
         let mut deep: Vec<Vec<(u32, Vec<f32>)>> = Vec::new();
@@ -1280,7 +1321,15 @@ impl Engine {
                 // the bytes are decoded and resized before the tower's own counters start, and that costs a
                 // noticeable second on a large picture: the page is told a picture is being read from here
                 crate::status::vision_picture(at, self.pictures.len());
-                let enc = match tower.picture(pic) {
+                let hash = *blake3::hash(pic).as_bytes();
+                let known = self.pics.iter().position(|(h, _)| *h == hash).map(|i| self.pics.remove(i).1);
+                let read = match known {
+                    Some(e) => Ok(e),
+                    // nobody waits for the answer any more: the tower's seconds are saved
+                    None if crate::chat::serve::client_gone() => Err("the client has gone".to_string()),
+                    None => tower.read(pic),
+                };
+                let enc = match read {
                     Ok(e) => e,
                     // the tower's pass over this picture failed and the request with it: the page goes back to no
                     // picture now, rather than holding a stalled tower next to a request that already got its 400
@@ -1293,11 +1342,17 @@ impl Engine {
                 // `pos` is the m-rope position the picture starts at and `row` the prompt row its first
                 // `<|image_pad|>` sits on: one picture costs the prompt nx*ny rows and only max(nx, ny) positions, so
                 // from the second picture on the two have fallen apart, and the tower's rows go by `row`.
-                let (start, row) = (pos, out.len() as u32);
-                for i in 0..(nx * ny) {
-                    out.push(pad);
-                    planes.push([start, start + (i / nx) as u32, start + (i % nx) as u32, 0]);
+                let row = out.len() as u32;
+                let (cells, next) = tower.place(nx, ny, pos);
+                if cells.len() != nx * ny || enc.emb.len() != nx * ny * tower.width() {
+                    crate::status::vision_end();
+                    return Err(bad_request("the vision head's rows do not fill its own grid".into()));
                 }
+                out.resize(out.len() + nx * ny, pad);
+                planes.extend(cells);
+                let used: &[Vec<f32>] = if deep_on { &enc.deep } else { &[] };
+                digests.push((row as usize, nx * ny, picture_digest(nx, ny, &enc.emb, used, seen_by)));
+                keep_picture(&mut self.pics, &mut seen, hash, &enc);
                 rows.push((row, enc.emb));
                 // TORC_VIT_DEEPSTACK=0 keeps the planes out of the language model, so the same picture can be
                 // answered from the merger's rows alone: what the two answers differ by is what the projectors add
@@ -1309,7 +1364,7 @@ impl Engine {
                         deep[pi].push((row, plane));
                     }
                 }
-                pos = start + nx.max(ny) as u32;
+                pos = next;
                 out.push(ve);
                 planes.push([pos; 4]);
                 pos += 1;
@@ -1322,9 +1377,10 @@ impl Engine {
             }
         }
         crate::status::vision_end();
+        let key = cache_ids(&out, &digests);
         *ids = out;
         self.m.set_vision(rows, deep, planes).map_err(|e| bad_request(e.0))?;
-        Ok(())
+        Ok(key)
     }
 
     fn prompt_of(&self, c: &api::Chat) -> String {
@@ -1386,7 +1442,7 @@ impl Engine {
         };
         // a reply whose call didn't read as one ended as text, not as a call
         let finish = if finish == "tool_calls" && calls.is_empty() { "stop" } else { finish };
-        Ok(Reply { prompt, output, reasoning, finish, calls })
+        Ok(Reply { prompt, output, reasoning, finish, stop: None, calls })
     }
 }
 
@@ -1414,8 +1470,8 @@ impl Serve for Engine {
                 .iter()
                 .filter_map(|b| crate::vision::pixel::decode(b).ok())
                 .map(|img| {
-                    let (tw, th) = crate::vision::fit(&tower.hp, img.w, img.h);
-                    crate::vision::tokens_for(tower, tw, th)
+                    let (nx, ny) = tower.grid(img.w, img.h);
+                    nx * ny
                 })
                 .sum(),
             // the pictures cannot be read: they would fail the request, and their markers are already in `base`
@@ -1457,51 +1513,75 @@ impl Serve for Engine {
 
 /// Loads a Qwen-family file for torc-server: the worker pool is up already, `ctx` is the context length and `name`
 /// the name it is served under (the file's own when None).
+/// The most the tower's rows for past pictures may take (Engine::pics): eight pictures of 1,024 tokens at a width of
+/// 2,048.
+const PICS_KEPT: usize = 64 << 20;
+
+/// Keeps a picture's rows as the newest, and drops the oldest ones past PICS_KEPT, but none of this request's own
+/// (`seen`): a chat sends its pictures in the same order every turn, so dropping the oldest of a chat that holds more
+/// than fits would leave none of them for the next turn. There the new one is not kept.
+fn keep_picture(
+    kept: &mut Vec<([u8; 32], crate::vision::encoder::Encoded)>,
+    seen: &mut Vec<[u8; 32]>,
+    hash: [u8; 32],
+    e: &crate::vision::encoder::Encoded,
+) {
+    let size = |e: &crate::vision::encoder::Encoded| 4 * (e.emb.len() + e.deep.iter().map(Vec::len).sum::<usize>());
+    seen.push(hash);
+    let mine: usize = kept.iter().filter(|(h, _)| seen.contains(h)).map(|(_, e)| size(e)).sum();
+    if mine + size(e) > PICS_KEPT {
+        return;
+    }
+    let mut all: usize = kept.iter().map(|(_, e)| size(e)).sum::<usize>() + size(e);
+    while all > PICS_KEPT
+        && let Some(i) = kept.iter().position(|(h, _)| !seen.contains(h))
+    {
+        all -= size(&kept.remove(i).1);
+    }
+    kept.push((hash, e.clone()));
+}
+
 /// The tower TORC_MMPROJ names, and the three vision markers as single token ids. A named file that cannot be read is
 /// a line in the log and no tower: the server still answers text, and a picture comes back as the refusal below
 /// rather than a failed start.
 fn vision_and_marks(
     tok: &crate::tok::Tokenizer,
+    d_model: usize,
     n_deepstack: usize,
-) -> (Option<crate::vision::mmproj::Tower>, Option<[u32; 3]>) {
-    let marks = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
-        .iter()
-        .map(|s| tok.find(s))
-        .collect::<Option<Vec<u32>>>()
-        .filter(|v| v.len() == 3)
-        .map(|v| [v[0], v[1], v[2]]);
+) -> (Option<Arc<dyn crate::vision::Head>>, Option<[u32; 3]>) {
     let Some(p) = crate::switches::get("TORC_MMPROJ").filter(|p| !p.is_empty()) else {
-        return (None, marks);
+        return (None, None);
     };
-    match crate::vision::mmproj::Mmproj::load(&p) {
-        Ok(mp) => {
-            let hp = &mp.tower.hp;
+    match crate::vision::head::open(&p) {
+        Ok(head) => {
+            // rows of another width would be cut up into rows of this one, and answered from
+            if head.width() != d_model {
+                eprintln!(
+                    "torc-server: TORC_MMPROJ={p} does not go with this model: the tower writes rows of {}, the model \
+                     reads rows of {d_model}",
+                    head.width()
+                );
+                return (None, None);
+            }
             // a tower that projects from three blocks only serves a model with three layers that take one. Pairing
             // them wrongly would answer from the picture's first plane alone: plausible output, wrong model.
-            if hp.deepstack.len() != n_deepstack {
+            if head.deepstack() != n_deepstack {
                 eprintln!(
                     "torc-server: TORC_MMPROJ={p} does not go with this model: the tower projects from {} block(s), \
                      the model has {} layer(s) that take one",
-                    hp.deepstack.len(),
+                    head.deepstack(),
                     n_deepstack
                 );
-                return (None, marks);
+                return (None, None);
             }
-            let deep = if hp.deepstack.is_empty() {
-                String::new()
-            } else {
-                let blocks: Vec<String> = hp.deepstack.iter().map(|b| b.to_string()).collect();
-                format!(", deepstack at block(s) {}", blocks.join(", "))
-            };
-            eprintln!(
-                "torc-server: vision tower {} ({} layers, {} features, patch {}, merge {}{deep})",
-                mp.info.path, hp.n_layer, hp.n_embd, hp.patch, hp.merge
-            );
-            (Some(mp.tower), marks)
+            eprintln!("torc-server: vision tower {p} ({})", head.about());
+            let [a, b, c] = head.markers().map(|s| tok.find(s));
+            let marks = a.zip(b).zip(c).map(|((a, b), c)| [a, b, c]);
+            (Some(Arc::from(head)), marks)
         }
         Err(e) => {
             eprintln!("torc-server: TORC_MMPROJ={p} could not be read: {e}");
-            (None, marks)
+            (None, None)
         }
     }
 }
@@ -1512,6 +1592,9 @@ fn take_pictures(msgs: &[Value]) -> Result<Vec<Vec<u8>>, String> {
     images_of(msgs)
         .iter()
         .map(|u| {
+            if u.is_empty() {
+                return Err("a picture has to carry its bytes: base64, or a data: URL".to_string());
+            }
             if u.starts_with("http://") || u.starts_with("https://") {
                 return Err("a picture has to arrive as a data: URL: the server does not fetch addresses".to_string());
             }
@@ -1519,6 +1602,57 @@ fn take_pictures(msgs: &[Value]) -> Result<Vec<Vec<u8>>, String> {
                 .ok_or_else(|| "a picture's base64 could not be read".to_string())
         })
         .collect()
+}
+
+/// A picture's digest for the prompt caches: its grid, the rows the tower gave and the deepstack planes that are used,
+/// which is all the language model reads of it. So one file read by two projectors, or with another tower setting, is
+/// two pictures here. The tower's bits are the same at any thread count, so the same picture sent again (the next turn
+/// of its chat) has the same digest. `seen_by` names how the model reads it, where that has changed (empty: it has
+/// not), so that a state saved before the change is not taken up after it.
+fn picture_digest(nx: usize, ny: usize, emb: &[f32], deep: &[Vec<f32>], seen_by: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(seen_by);
+    for v in [nx, ny, deep.len()] {
+        h.update(&(v as u64).to_le_bytes());
+    }
+    let mut b: Vec<u8> = Vec::new();
+    for rows in std::iter::once(emb).chain(deep.iter().map(|p| p.as_slice())) {
+        h.update(&(rows.len() as u64).to_le_bytes());
+        for c in rows.chunks(4096) {
+            b.clear();
+            b.extend(c.iter().flat_map(|v| v.to_le_bytes()));
+            h.update(&b);
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
+/// How a model reads a picture, for picture_digest: a new name each time that changes, so a state an older build saved
+/// on disk is not taken for one this build would make. Prompts without a picture have no digest, and their saved states
+/// stay good.
+fn seen_by(hc: bool, interleaved: bool) -> &'static [u8] {
+    match (hc, interleaved) {
+        (true, _) => b"hc 1",
+        (false, true) => b"interleaved 1",
+        (false, false) => b"",
+    }
+}
+
+/// A prompt's tokens as the prompt caches compare them, in memory and on disk (markfile's .tok files and keys). A
+/// picture is one `<|image_pad|>` repeated, whatever it shows, so two pictures of one size give the same tokens: here
+/// each of its pads (`pics`: the first one's row, how many, the digest) is a piece of its digest instead, eight pieces
+/// over and over, with the top bit set, which no token of a vocabulary has. A state after a picture is then only taken
+/// up by a prompt with that picture in that place. A state saved after a picture before this was done has the pads
+/// themselves in its .tok, so no prompt begins with it and it is never read; one without a picture reads as before.
+fn cache_ids(ids: &[u32], pics: &[(usize, usize, [u8; 32])]) -> Vec<u32> {
+    let mut v = ids.to_vec();
+    for (row, n, digest) in pics {
+        for (i, id) in v[*row..*row + *n].iter_mut().enumerate() {
+            let at = i % 8 * 4;
+            *id = u32::from_le_bytes(digest[at..at + 4].try_into().unwrap()) | (1 << 31);
+        }
+    }
+    v
 }
 
 pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
@@ -1588,6 +1722,7 @@ pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n: usize) -> Vec
             tower: lead.tower.clone(),
             marks: lead.marks,
             pictures: Vec::new(),
+            pics: Vec::new(),
             saved: Vec::new(),
             turns: 0,
             touched: false,
@@ -1684,7 +1819,7 @@ fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
     // TORC_MMPROJ=<a vision projector file> gives the server a vision tower. A request that carries a picture then
     // runs through it, and the rows replace the embeddings of the prompt's image placeholders (Engine::apply_images);
     // a request with a picture without the switch is refused rather than answered from the text alone.
-    let (tower, marks) = vision_and_marks(&tok, m.h.n_deepstack);
+    let (tower, marks) = vision_and_marks(&tok, m.h.d_model as usize, m.h.n_deepstack);
     let metrics = crate::switches::get("TORC_METRICS")
         .filter(|p| !p.is_empty())
         .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
@@ -1707,9 +1842,10 @@ fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
         mark: None,
         sysmark: None,
         kept: 0,
-        tower: tower.map(Arc::new),
+        tower,
         marks,
         pictures: Vec::new(),
+        pics: Vec::new(),
         saved: Vec::new(),
         turns: 0,
         touched: false,
@@ -1737,7 +1873,13 @@ fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
         "torc-server: MTP drafts {}",
         if e.mtp_d > 0 { format!("on (up to {} a pass, planned)", e.mtp_d) } else { "off".to_string() }
     );
-    if !crate::switches::given("TORC_BLOCK_LONG")
+    if !crate::switches::given("TORC_BLOCK_LONG") && e.m.piped() && crate::Model::overlap_on() {
+        eprintln!(
+            "torc-server: prompts of {} tokens or more are read in blocks of {} (two boxes, overlapped halves)",
+            OVERLAP_LONG.1,
+            OVERLAP_LONG.0.max(e.block)
+        );
+    } else if !crate::switches::given("TORC_BLOCK_LONG")
         && let Some((b, n)) = crate::tune::long_block(e.block)
     {
         eprintln!(
@@ -1806,5 +1948,99 @@ mod readers {
             tc.feed(s, &mut calls);
             tc.finish(&mut calls);
         }
+    }
+}
+
+// The prompt caches tell pictures apart: a picture's tokens are the same for every picture of its size, so what they
+// compare has its digest in their place.
+#[cfg(test)]
+mod pictures {
+    use super::{PICS_KEPT, cache_ids, keep_picture, picture_digest, seen_by};
+
+    const PAD: u32 = 151655;
+
+    /// A prompt with one 4 x 3 picture between its words, and where the picture's pads are.
+    fn prompt() -> (Vec<u32>, usize, usize) {
+        let mut ids = vec![151644, 872, 198, 151652];
+        let (row, n) = (ids.len(), 12);
+        ids.extend(std::iter::repeat_n(PAD, n));
+        ids.extend([151653, 74785, 419, 151645, 198]);
+        (ids, row, n)
+    }
+
+    #[test]
+    fn another_picture_of_the_same_size_is_another_prompt() {
+        let (ids, row, n) = prompt();
+        let a: Vec<f32> = (0..n * 8).map(|i| i as f32).collect();
+        let mut b = a.clone();
+        b[n * 8 - 1] += 0.5;
+        let ka = cache_ids(&ids, &[(row, n, picture_digest(4, 3, &a, &[], b""))]);
+        let kb = cache_ids(&ids, &[(row, n, picture_digest(4, 3, &b, &[], b""))]);
+        // the test the caches make: does this prompt begin with the kept one
+        assert!(!kb.starts_with(&ka), "picture B would be answered from the state after picture A");
+        assert!(ka[..row] == kb[..row] && ka[row] != kb[row], "they part at the picture's first pad");
+        // the same picture again, with the next turn after it: the kept state is taken up
+        let mut next = ids.clone();
+        next.extend([151644, 872, 198]);
+        assert!(cache_ids(&next, &[(row, n, picture_digest(4, 3, &a, &[], b""))]).starts_with(&ka));
+        // the words are untouched, and nothing of a picture is a token of a vocabulary (a state saved with the pads
+        // themselves is never the beginning of a prompt)
+        assert!(ka[..row] == ids[..row] && ka[row + n..] == ids[row + n..] && ka.len() == ids.len());
+        assert!(ka[row..row + n].iter().all(|&t| t >= 1 << 31));
+        assert!(!ka.starts_with(&ids[..row + n]));
+        // a prompt of words alone is compared as it always was
+        assert_eq!(cache_ids(&ids[..row], &[]), ids[..row]);
+    }
+
+    #[test]
+    fn a_chat_with_more_pictures_than_fit_keeps_the_first_ones() {
+        // four to the limit; six a turn, three turns, as a chat sends them
+        let e = |_| crate::vision::encoder::Encoded { nx: 1, ny: 1, emb: vec![0.0; PICS_KEPT / 16], deep: Vec::new() };
+        let mut kept = vec![([99u8; 32], e(0))]; // another chat's
+        for turn in 0..3 {
+            let (mut seen, mut hits) = (Vec::new(), 0);
+            for p in 0..6u8 {
+                let hash = [p; 32];
+                let known = kept.iter().position(|(h, _)| *h == hash).map(|i| kept.remove(i).1);
+                hits += known.is_some() as usize;
+                keep_picture(&mut kept, &mut seen, hash, &known.unwrap_or_else(|| e(0)));
+            }
+            assert_eq!(hits, if turn == 0 { 0 } else { 4 });
+            assert_eq!(kept.iter().map(|(h, _)| h[0]).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn a_picture_is_its_grid_its_rows_and_its_deepstack_planes() {
+        let e = [1.0f32, 2.0, 3.0, 4.0];
+        let d = picture_digest(2, 1, &e, &[], b"");
+        assert_eq!(d, picture_digest(2, 1, &e, &[], b""));
+        assert_ne!(d, picture_digest(1, 2, &e, &[], b""), "the same rows on another grid have other positions");
+        assert_ne!(d, picture_digest(2, 1, &e, &[vec![0.0; 4]], b""), "with a deepstack plane");
+        assert_ne!(
+            picture_digest(2, 1, &e, &[vec![0.0; 4]], b""),
+            picture_digest(2, 1, &e, &[vec![0.0; 3], vec![0.0; 1]], b""),
+            "the planes' ends count"
+        );
+        assert_ne!(d, picture_digest(2, 1, &e, &[], b"hc 1"), "a model that reads it another way");
+    }
+
+    /// Builds up to 0.1.17 digested every picture without a name (b""). No pass whose reading has changed since may
+    /// give that digest, nor another pass's, so none begins from a state saved by one of them.
+    #[test]
+    fn a_state_saved_before_the_reading_changed_is_not_taken_up() {
+        let (ids, row, n) = prompt();
+        let e: Vec<f32> = (0..n * 8).map(|i| i as f32).collect();
+        let kept = |by: &[u8]| cache_ids(&ids, &[(row, n, picture_digest(4, 3, &e, &[], by))]);
+        let old = kept(b"");
+        let (hc, std) = (kept(seen_by(true, true)), kept(seen_by(false, true)));
+        for (new, what) in [(&hc, "the hyper-connection pass"), (&std, "the standard pass")] {
+            assert!(!new.starts_with(&old), "{what} would go on from a state of an older build");
+            assert!(!new.starts_with(&old[..row + 1]), "{what}: not even one row of the picture");
+            // what stands before the picture is words, and a state saved there is as good as it was
+            assert!(new.starts_with(&old[..row]));
+        }
+        assert_ne!(hc, std);
+        assert_eq!(kept(seen_by(false, false)), old, "a pass that reads it as before keeps its states");
     }
 }

@@ -17,19 +17,21 @@ async function start() {
   torc.on('delta', onDelta);
   torc.on('tooluse', onToolUse);
   torc.on('ask', onAsk);
+  torc.on('close', closing);
   torc.on('joblog', (text) => {
     if (S.onJobLine) S.onJobLine(text);
   });
   torc.on('log', (text) => {
     S.log.push(text);
     if (S.log.length > 2000) S.log.splice(0, S.log.length - 2000);
+    if (S.loading) S.loadLog.push(text);
+    noteLine(text);
   });
   // the engine has stopped by itself
   torc.on('state', () => {
-    S.loaded = null;
-    S.vision = false;
-    S.asWorker = false;
-    setStatus('The engine stopped. Settings has its log', false);
+    Object.assign(S, { loaded: null, vision: false, asWorker: false, notices: [] });
+    const said = lastLine(S.log);
+    setStatus(`The engine stopped. Settings has its log${said ? `, which ends: ${said}` : ''}`, false);
     render();
   });
 
@@ -57,10 +59,20 @@ async function start() {
   };
   showThinking();
   $('input').onkeydown = (event) => {
-    if (event.key !== 'Enter' || event.shiftKey) return;
+    // Enter that ends a word in an input method (Japanese, Chinese) belongs to it, and sends nothing
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
     event.preventDefault();
     send();
   };
+  $('input').oninput = fitInput;
+  window.addEventListener('resize', fitInput);
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || event.isComposing || !$('sheet').firstChild) return;
+    // leaving a box saves what was typed in it; a longer text (a primer) takes a second press, so none is lost to one
+    const at = document.activeElement;
+    at.blur();
+    if (at.tagName !== 'TEXTAREA') closeSheet();
+  });
   for (const b of document.querySelectorAll('#view button')) {
     b.onclick = () => {
       S.view = b.dataset.v;
@@ -77,6 +89,7 @@ async function start() {
   setStatus('Idle', false);
   render();
   refreshServers();
+  updateOnStart();
 }
 
 start();

@@ -16,21 +16,29 @@ pub struct Preflight {
     pub layers: u32,
     /// the machine's installed memory, where it is known
     pub ram: Option<u64>,
+    /// what the load's fit test counts of the file (the file less its n-gram table), and the most it allows on this
+    /// machine (weights::fit_need)
+    pub need: u64,
+    pub room: Option<u64>,
 }
 
 impl Preflight {
     /// One line on how the model fits this machine's memory.
     pub fn memory_note(&self) -> String {
         let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+        // the load's own rule, so that this line says what the load will do
         match self.ram {
-            Some(r) if self.file_bytes + (4u64 << 30) <= r => {
+            Some(r) if self.room.is_some_and(|m| self.need <= m) => {
                 format!("{:.1} GB, fits in this machine's {:.0} GB of memory", gb(self.file_bytes), gb(r))
             }
             Some(r) => format!(
-                "{:.1} GB, more than this machine's {:.0} GB of memory holds with room to spare: the experts that \
-                 don't fit are read from the disk as they are needed, which is slower (EXPERT-CACHE.md)",
+                "{:.1} GB, and {:.1} GB of it would have to stay in memory, where this machine ({:.0} GB) has room for \
+                 {:.1} GB now: the experts that don't fit are read from the disk as they are needed, which is slower \
+                 (EXPERT-CACHE.md)",
                 gb(self.file_bytes),
-                gb(r)
+                gb(self.need),
+                gb(r),
+                gb(self.room.unwrap_or(0))
             ),
             None => format!("{:.1} GB", gb(self.file_bytes)),
         }
@@ -58,7 +66,7 @@ pub fn check(f: &File) -> Result<Preflight> {
     // a drafter is not a model: it has no token_embd and no output of its own, so it loads as a drafter and saying so
     // beats the "isn't one ToRc runs yet" message, which would tell the reader the file is unsupported
     if arch == "dflash" {
-        return err("its architecture is dflash: a drafter, not a model — pass it as dflash=<file> to a Ling 3.0 run");
+        return err("its architecture is dflash: a drafter, not a model - pass it as dflash=<file> to a Ling 3.0 run");
     }
     if !models::ARCHS.contains(&arch.as_str()) {
         let named = if arch.is_empty() { "unnamed" } else { arch.as_str() };
@@ -91,7 +99,8 @@ pub fn check(f: &File) -> Result<Preflight> {
              dense{which}"
         ));
     }
-    Ok(Preflight { arch, file_bytes: f.header.file_bytes, layers, ram: crate::weights::total_phys() })
+    let (need, room) = crate::weights::fit_need(f);
+    Ok(Preflight { arch, file_bytes: f.header.file_bytes, layers, ram: crate::weights::total_phys(), need, room })
 }
 
 #[cfg(test)]

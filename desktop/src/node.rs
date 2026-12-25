@@ -97,6 +97,8 @@ impl Shell {
         #[cfg(windows)]
         let ok = crate::jobs::quiet(Command::new("powershell").args([
             "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
             "-Command",
             &format!(
                 "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",

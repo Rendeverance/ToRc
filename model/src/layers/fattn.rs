@@ -166,7 +166,7 @@ fn fast_fits(kv: &KvCache, hd: usize) -> bool {
 }
 
 /// The gate of the packed fast scores (fast::scores_packed, ARM): the fast scores apply, this is an i8mm
-/// processor, and TORC_ATTN_SMMLA is not 0. The sums — and so the bits — are the fast scores' bits.
+/// processor, and TORC_ATTN_SMMLA is not 0. The sums - and so the bits - are the fast scores' bits.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn smmla_gate(kv: &KvCache, hd: usize) -> bool {
     static OK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
@@ -469,8 +469,8 @@ mod fast {
                             std::mem::transmute::<int8x16_t, int64x2_t>(b),
                         );
                         // SAFETY: vst2q_s64 is ST2 of two 8-byte elements: it writes the first register's two 64-bit
-                        // elements interleaved with the second's (v0[0..8], v1[0..8], v0[8..16], v1[8..16]) — the
-                        // matrix order above — and inside out. The intrinsic, not hand asm: ST2 needs its two source
+                        // elements interleaved with the second's (v0[0..8], v1[0..8], v0[8..16], v1[8..16]) - the
+                        // matrix order above - and inside out. The intrinsic, not hand asm: ST2 needs its two source
                         // registers consecutive, which the assembler is given no guarantee about for two free vregs.
                         vst2q_s64(p0, int64x2x2_t(a, b));
                         d += 16;
@@ -684,7 +684,7 @@ mod fast {
     }
 
     /// The scores of `scores` by the i8mm matrices (arm::dots_packed): the same quantize, the same split
-    /// hi/lo, and the same integer sums — taken eight slots x eight positions x eight dims at a time off a
+    /// hi/lo, and the same integer sums - taken eight slots x eight positions x eight dims at a time off a
     /// page packed by pack_page, instead of sixteen numbers to a dot. The bits are the same (the test
     /// `packed_are_fast`), and so is every dependence a slot has: only its own query and keys.
     ///
@@ -826,35 +826,13 @@ fn gather_on() -> bool {
     *ON
 }
 
-/// The gather for a prompt block's tokens too (Fattn::item): on unless TORC_QSA_GATHER_BLOCK=0 (or the gather is off).
+/// The gather for a prompt block's tokens too (Fattn::item): on with the gather (gather_on).
 #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
 fn gather_block_on() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| !crate::switches::is("TORC_QSA_GATHER_BLOCK", "0"));
     #[cfg(test)]
-    if TEST_DENSE.load(Ordering::Relaxed) {
-        return false;
-    }
-    *ON
-}
-
-/// The gather's list path (Fattn::item, ARM): on unless TORC_QSA_LIST=0, which keeps a call a run of positions.
-#[cfg(target_arch = "aarch64")]
-fn list_on() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_QSA_LIST", "0"));
-    *ON
-}
-
-/// A selected prompt block an item per (token, KV head) over all its pages (Fattn::run_block_ex, ARM): on unless
-/// TORC_QSA_TOKEN=0.
-#[cfg(target_arch = "aarch64")]
-fn token_on() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !crate::switches::is("TORC_QSA_TOKEN", "0"));
-    #[cfg(test)]
-    if TEST_DENSE.load(Ordering::Relaxed) {
-        return false;
-    }
-    *ON
+    return !TEST_DENSE.load(Ordering::Relaxed);
+    #[cfg(not(test))]
+    true
 }
 
 /// TORC_ATTN_Q8=1 (ARM with dotprod; off by default): a token with a QSA selection over a sixteen-bit cache attends
@@ -1209,10 +1187,9 @@ impl Fattn {
         // head) over all of the token's pages, its partials in the thread's own scratch and combined at once. The
         // pages go through item() and the rows through combine() as below, in the same order, so the bits are the
         // same; what goes is the block's partial store (pages x tokens x heads x head_dim numbers, hundreds of MB at a
-        // long context) written to memory and read back. TORC_QSA_TOKEN=0 keeps the two stages
+        // long context) written to memory and read back
         #[cfg(target_arch = "aarch64")]
         if let Some(se) = sel
-            && token_on()
             && n * nkv >= 4 * threads
             && !kv.ring
             && self.window == 0
@@ -1220,7 +1197,6 @@ impl Fattn {
             && kv.k32.is_empty()
             && gather_on()
             && gather_block_on()
-            && list_on()
             && se.nv[..n].iter().all(|&v| v != u32::MAX)
         {
             let op = SyncPtr::new(out);
@@ -1590,7 +1566,7 @@ impl Fattn {
                     || (j1 > first + 1 && gather_block_on() && (first..j1).all(|t| se.nv[t] != u32::MAX))
             });
         // ARM i8mm: with the fast scores and enough slots for the pack to pay (it serves every batch of this
-        // item), the page goes to matrix order once and the scores run through fast::scores_packed — the same
+        // item), the page goes to matrix order once and the scores run through fast::scores_packed - the same
         // integer sums, so the same bits, eight slots x eight positions x eight dims to the instruction
         #[cfg(target_arch = "aarch64")]
         let sm = !gather && smmla_gate(kv, hd) && slot_count >= smmla_min();
@@ -1723,7 +1699,7 @@ impl Fattn {
         // bits are the same. A decode token (below the f32-copy size) goes this way, and so does a prompt block's item
         // when every one of its tokens has a selection (each token then on its own, its heads together): a token's
         // partial does not depend on its batch or on the page copy (the header), so the block's bits are the ones it
-        // had dense. TORC_QSA_GATHER=0 turns both off, TORC_QSA_GATHER_BLOCK=0 the prompt part only
+        // had dense. TORC_QSA_GATHER=0 turns both off
         #[cfg(any(
             target_arch = "aarch64",
             all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")
@@ -1740,9 +1716,8 @@ impl Fattn {
             // not a call a run. A position's score is its own row's dot (exact, or TORC_ATTN_FAST's integer sum), the
             // weights' lanes are the positions' offsets mod 8 added in position order (a masked position weighs +0,
             // which adds nothing), and the values chain the positions in position order: the same bits.
-            // TORC_QSA_LIST=0 keeps the runs
             #[cfg(target_arch = "aarch64")]
-            if ex.is_none() && self.window == 0 && kv.k32.is_empty() && list_on() {
+            if ex.is_none() && self.window == 0 && kv.k32.is_empty() {
                 macro_rules! list_body {
                     ($E:ty, $kb:expr, $vb:expr) => {{
                         let mut at = crate::scratch::buf::<u16>("fattn.gat", PAGE);
@@ -2603,9 +2578,6 @@ mod neon {
         assert!(sc.len() >= NS * PAGE && nt <= PAGE && qs.iter().all(|q| q.len() >= hd));
         let (at, ks) = (base * hd, &kv.k_scale[base..base + nt]);
         let qp = qs.map(|q| q.as_ptr());
-        // TORC_ATTN_ROWS2=1: two positions a pass through scores_rows2, with the slots four at a time
-        // (8 slots as two halves of 4). Each (position, slot) uses the same lanes and order, so the bits are the same
-        static ROWS2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_ATTN_ROWS2"));
         // SAFETY: rows base..base + nt of the cache, hd numbers each, and the query rows are in bounds (checked)
         unsafe {
             if !kv.k32.is_empty() {
@@ -2614,14 +2586,7 @@ mod neon {
             } else if kv.k16.is_empty() {
                 assert!(kv.k.len() >= at + nt * hd);
                 let k = kv.k.as_ptr().add(at);
-                if *ROWS2 && NS.is_multiple_of(4) {
-                    for h in 0..NS / 4 {
-                        let q4: [*const f32; 4] = std::array::from_fn(|s| qp[4 * h + s]);
-                        scores_rows2::<4, i8>(k, ks, nt, hd, scale, q4, sc.as_mut_ptr().add(4 * h * PAGE));
-                    }
-                } else {
-                    scores_rows::<NS, i8>(k, ks, nt, hd, scale, qp, sc.as_mut_ptr());
-                }
+                scores_rows::<NS, i8>(k, ks, nt, hd, scale, qp, sc.as_mut_ptr());
             } else {
                 assert!(kv.k16.len() >= at + nt * hd);
                 scores_rows::<NS, i16>(kv.k16.as_ptr().add(at), ks, nt, hd, scale, qp, sc.as_mut_ptr());
@@ -4112,7 +4077,7 @@ mod tests {
     }
 
     /// The packed i8mm scores take the same bits the dot fast scores do: every head width and page size
-    /// (the padding pairs and the odd last position among them), every batch size — a slot's bits do not
+    /// (the padding pairs and the odd last position among them), every batch size - a slot's bits do not
     /// depend on the batch, here as everywhere. ARM only.
     #[cfg(target_arch = "aarch64")]
     #[test]

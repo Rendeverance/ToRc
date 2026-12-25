@@ -105,7 +105,7 @@ fn chatml4(msgs: &[Value]) -> String {
                 }
                 s += &format!("<|im_start|>assistant\n{body}<|im_end|>\n");
             }
-            "tool" => s += &format!("<|im_start|>tool\n{}\n<|im_end|>\n", text_of(m)),
+            "tool" => s += &format!("<|im_start|>tool\n{}\n<|im_end|>\n", text_of_pics(m)),
             r => s += &format!("<|im_start|>{r}\n{}<|im_end|>\n", text_of_pics(m)),
         }
     }
@@ -144,7 +144,7 @@ fn chatml(msgs: &[Value], mut i: usize) -> String {
         let m = &msgs[i];
         let role = m["role"].as_str().unwrap_or("user");
         if role == "tool" {
-            s += &format!("<|im_start|>user\n{}<|im_end|>\n", tool_answers(msgs, &mut i));
+            s += &format!("<|im_start|>user\n{}<|im_end|>\n", tool_answers(msgs, &mut i, text_of_pics));
             continue;
         }
         let mut body = text_of_pics(m);
@@ -217,6 +217,7 @@ mod tests {
     use super::*;
     use crate::chat::format::fixtures::{chat, plain, tools, typed_tools, want};
     use crate::serve::tool_calls;
+    use serde_json::json;
 
     // The prompt text, pinned byte for byte. A slip in a template doesn't crash: the model just answers worse.
     #[test]
@@ -267,6 +268,20 @@ mod tests {
             ),
             "tools"
         );
+    }
+
+    /// A picture in a tool's answer has its marker in the prompt, in both families' formats: the server refuses a
+    /// request whose pictures and markers do not match.
+    #[test]
+    fn a_picture_in_a_tools_answer_is_marked() {
+        let pic = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
+        let msgs = vec![
+            json!({"role": "user", "content": "Take a screenshot"}),
+            json!({"role": "tool", "content": [{"type": "text", "text": "Here:"}, pic]}),
+        ];
+        let mark = crate::chat::format::VISION_MARK;
+        assert_eq!(prompt4(&msgs, &[], true, None).matches(mark).count(), 1);
+        assert_eq!(chatml(&msgs, 0).matches(mark).count(), 1);
     }
 
     #[test]

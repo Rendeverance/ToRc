@@ -7,12 +7,12 @@
 use crate::attn::{AttnEngine, AttnLayer, KvCache, attn_token};
 use crate::hparams::Hparams;
 use crate::moe::{Mat, MoeLayer, Scratch, moe_token};
-use crate::ops::{rms_norm, rope_row};
+use crate::ops::rms_norm;
+use crate::picture::{Pictures, Planes};
 use crate::rec::{RecLayer, RecState, rec_token};
 use crate::weights::Weights;
 use format::{BlockKind, Result, err};
 use kernels::{Q8, Q8m, Q8s, QK, ops as kops};
-use std::io::Write;
 
 // a layer's mixer lives as long as the model, one per layer: its size doesn't matter, and boxing it would add a
 // pointer chase on every token
@@ -108,13 +108,19 @@ pub struct Model {
     /// the same spans again, one list per deepstack projector: what Qwen3 VL adds to the picture's rows after each of
     /// its first layers (empty for every other model, and for a tower whose file names no projector)
     vision_deep: Vec<Vec<(u32, Vec<f32>)>>,
+    /// nothing reads the end of the next pass: no logits are asked for and nobody keeps its hidden rows, so its last
+    /// layer stops after its mixer. Set by blind_pass, taken by the pass
+    blind: bool,
     /// The m-rope planes of the current pass, one `[temporal, height, width, spare]` per position, as long as the pass.
     /// None is the usual case: one position per token, and attention takes rope_row's plain table.
     pos4: Option<Vec<[u32; 4]>>,
-    /// With planes set, the rope position of a token past them is its own position plus this (rope_pos): a picture
+    /// With planes set, the rope position of a token past them is its own position plus this (Planes::at): a picture
     /// advances the positions by its grid's longer side, not by its token count, so the reply and every later turn
     /// carry on from the last plane rather than from the token count. 0 without planes.
     pos_shift: i64,
+    /// a pipeline worker: the planes that came with the request it is running (set_planes), one a row of its block.
+    /// None on a main machine, and for a request of words
+    sent_planes: Option<Vec<[u32; 4]>>,
     /// the pipeline worker's layers were pulled back here (pull_states), so passes run on this machine alone
     pipe_off: bool,
     /// the next prefill_blocks_at is the prompt's last stretch before a pull: its last block brings the worker's layer
@@ -134,6 +140,11 @@ pub struct Model {
     pub verify_secs: f64,
     /// The blocks the last prefill_blocks_at read: all of them, unless yield_to ended it early
     pub blocks_read: usize,
+    /// Checkpoints inside the next piped prefill_blocks_at (a server's long prompt, TORC_CHECKPOINT): at the end of the
+    /// block that reaches each of these positions both machines save their sequence state, without the pipeline
+    /// stopping. Each save the worker has acknowledged lands in ck_done as (position, mark)
+    pub ck_at: Vec<usize>,
+    pub ck_done: Vec<(usize, Mark)>,
     /// this sequence's split (0 until it is chosen). It is fixed from the sequence's first pass until the next
     /// clear_states, since each machine holds the state of its own layers (the saved split that a prompt rewrites
     /// steers the next sequence)
@@ -164,6 +175,9 @@ pub struct Mark {
     piped: bool,
     id: u32,
 }
+
+/// The worker's mark slot of a long prompt's checkpoints (pipe::MARK_SLOTS).
+pub const CK_SLOT: usize = 2;
 
 /// One sequence's state held outside the model, for a server with several slots (TORC_SLOTS): what seq_swap exchanges
 /// with the state the model holds. It is everything state_bytes says a sequence carries (each layer's keys and values
@@ -237,9 +251,14 @@ impl Model {
         // (pipe::own_layers), which needs to know the model pipelines and whether the file is a shard
         crate::pipe::set_piped();
         crate::pipe::set_shard(path);
+        // and the shape its learned split is kept under (a file that does not parse is refused by the load itself)
+        if let Ok(h) = format::read::Model::open(path).and_then(|f| Hparams::from_file(&f)) {
+            crate::pipe::set_shape(h.n_layer, h.d_model, h.hc);
+        }
         let w = Weights::load(path)?;
         say("weights");
         let h = Hparams::from_file(&w.file)?;
+        crate::tune::set_experts(h.n_expert as usize);
         crate::tune::set_arch(&h.arch);
         crate::tune::set_resident(w.cache.is_none());
         crate::tune::set_reads_block();
@@ -250,7 +269,6 @@ impl Model {
         if crate::attn::kv_switch()?.is_some() && h.mla.is_some() {
             return Err(format::Error("TORC_KV: not for multi-head latent attention (deepseek2)".into()));
         }
-        crate::pipe::set_shape(h.n_layer, h.d_model, h.hc);
         crate::pipe::set_ident(
             &w.file.header.model_id,
             w.file.header.file_bytes,
@@ -367,6 +385,8 @@ impl Model {
             vision_deep: Vec::new(),
             pos4: None,
             pos_shift: 0,
+            sent_planes: None,
+            blind: false,
             pipe_off: false,
             stream_pull: false,
             yield_to: None,
@@ -374,6 +394,8 @@ impl Model {
             later: false,
             verify_secs: 0.0,
             blocks_read: 0,
+            ck_at: Vec::new(),
+            ck_done: Vec::new(),
             psplit: std::cell::Cell::new(0),
             half_t0: None,
             half_topk: crate::switches::num("TORC_PIPE_TOPK").unwrap_or(0),
@@ -441,7 +463,7 @@ impl Model {
         let r = (|| {
             crate::pipe::control_later(s, crate::pipe::OP_BEGIN)?;
             let t0 = std::time::Instant::now();
-            self.hc_embed(tokens)?;
+            self.hc_embed(tokens, pos0)?;
             self.hc_layers(tokens, pos0, 0, s)?;
             self.verify_secs = t0.elapsed().as_secs_f64();
             // each row's top K back where the sampler needs no more (half_topk, as for a single token)
@@ -527,7 +549,7 @@ impl Model {
         if pos >= self.n_ctx {
             return err("position past the context");
         }
-        self.hc_embed(&[token])?;
+        self.hc_embed(&[token], pos)?;
         let s = self.split();
         self.hc_layers(&[token], pos, 0, s)?;
         Ok(self.hcm.as_ref().unwrap().res[..self.hc_width()].to_vec())
@@ -686,8 +708,9 @@ impl Model {
     /// all held at once.
     pub fn mtp_fill(&mut self, tokens: &[u32], hid: &[f32], pos0: u32) -> Result<()> {
         let d = self.hidden_width();
-        let Model { mtp, mtp_hc, w, h, eng, .. } = self;
+        let Model { mtp, mtp_hc, w, h, eng, vision_rows, pos4, pos_shift, .. } = self;
         if let Some(b) = mtp_hc.as_mut() {
+            let pic = Pictures::new(vision_rows, pos4.as_deref(), *pos_shift);
             if hid.len() != tokens.len() * d {
                 return err("mtp fill: hidden rows do not match the tokens");
             }
@@ -695,7 +718,7 @@ impl Model {
             let skip = b.tail_skip(pos0, tokens.len());
             for (k, ch) in tokens[skip..].chunks(512).enumerate() {
                 let j = skip + k * 512;
-                b.fill(w, h, eng, ch, &hid[j * d..(j + ch.len()) * d], pos0 + j as u32)?;
+                b.fill(w, h, eng, ch, &hid[j * d..(j + ch.len()) * d], pos0 + j as u32, pic)?;
             }
             return Ok(());
         }
@@ -730,9 +753,10 @@ impl Model {
         let _w = crate::pool::Width::decode();
         // with a pipeline worker, the main hidden rows (for qwen4exp, the streams before the head's mixer) come back
         // with the logits (pipe.rs WANT_HIDDEN), so the MTP block runs here either way
-        let Model { mtp, mtp_hc, w, h, eng, .. } = self;
+        let Model { mtp, mtp_hc, w, h, eng, vision_rows, pos4, pos_shift, .. } = self;
         if let Some(b) = mtp_hc.as_mut() {
-            return b.forward(w, h, eng, tokens, hid, pos0, logits);
+            let pic = Pictures::new(vision_rows, pos4.as_deref(), *pos_shift);
+            return b.forward(w, h, eng, tokens, hid, pos0, pic, logits);
         }
         match mtp.as_mut() {
             Some(b) => b.forward(w, h, eng, tokens, hid, pos0, logits),
@@ -796,7 +820,10 @@ impl Model {
         kops::dequantize(emb.t.ty, &emb.data[token as usize * rb..(token as usize + 1) * rb], &mut x);
         let half = (h.n_rot / 2) as usize;
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
-        rope_row(&mut cs, &mut sn, self.rope_pos(pos), h.n_rot, h.rope_base);
+        // with a picture in the prompt its planes say where the token is: past them for a reply, and still inside them
+        // for the prompt's last token in a chat format that opens the reply with nothing
+        let plane = self.pos4.as_deref().map(|p| Planes::new(p, self.pos_shift).at(pos as usize));
+        crate::attn::rope_table(&h, &mut cs, &mut sn, pos, plane);
         let mut xn = vec![0.0f32; dm];
         let mut xq = Q8::new(dm / QK);
         let trace = crate::switches::get("TORC_TRACE").is_some_and(|v| v != "0");
@@ -915,7 +942,9 @@ impl Model {
             let hlog = logits.is_empty() && self.hidden_log.is_some();
             let want = if logits.is_empty() { 0 } else { 2 }
                 | if hlog || !logits.is_empty() { crate::pipe::WANT_HIDDEN } else { 0 };
-            let rq = crate::pipe::request(s, pos0, tokens, want, &self.px[..n * self.stream_width()]);
+            let planes = self.worker_planes(s, pos0, n)?;
+            let rows = &self.px[..n * self.stream_width()];
+            let rq = crate::pipe::request_at(s, pos0, tokens, want, planes.as_deref(), rows);
             let mut st = cl.lock().unwrap_or_else(|p| p.into_inner());
             st.send(rq).map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))?;
             if logits.is_empty() && !hlog {
@@ -934,6 +963,7 @@ impl Model {
             }
             return Ok(());
         }
+        self.blind_pass(logits.is_empty() && self.hidden_log.is_none());
         self.std_layers_counted(pos0, n, 0, nl)?;
         if logits.is_empty() && self.hidden_log.is_some() {
             self.std_hidden(n);
@@ -949,6 +979,13 @@ impl Model {
             log.extend_from_slice(&self.hidden[..n * dm]);
         }
         Ok(())
+    }
+
+    /// Says that nothing reads the end of the pass that follows (`yes`: no logits asked for, no hidden rows kept). Its
+    /// last layer then runs its mixer, whose cache or state the next tokens need, and not its experts, which feed only
+    /// the head and the draft block. Not when a tensor trace or a drafter's capture wants the whole layer.
+    fn blind_pass(&mut self, yes: bool) {
+        self.blind = yes && self.dcap.is_none() && crate::switches::get("TORC_TRACE").is_none();
     }
 
     /// The out-normed rows of n residual rows, into `hidden`, without the vocabulary product (log_hidden).
@@ -1024,6 +1061,32 @@ impl Model {
         }
     }
 
+    /// The rope planes of the block pos0..pos0 + n: the prompt's own, and past them (the reply, a verify block) one
+    /// position a token, moved by pos_shift. None for a prompt without a picture.
+    fn block_planes(&self, pos0: u32, n: usize) -> Option<Vec<[u32; 4]>> {
+        self.pos4.as_deref().map(|p| Planes::new(p, self.pos_shift).block(pos0, n))
+    }
+
+    /// The planes a block's request to the worker carries (pipe.rs, protocol 16), whose layers start at `s`. They are
+    /// all the worker needs of a picture: its rows went into the residual rows here, at the embedding, and so have the
+    /// deepstack planes as long as every layer that adds one runs here.
+    fn worker_planes(&self, s: usize, pos0: u32, n: usize) -> Result<Option<Vec<[u32; 4]>>> {
+        if self.vision_deep.len() > s {
+            return err(deepstack_split(self.vision_deep.len(), s));
+        }
+        Ok(self.block_planes(pos0, n))
+    }
+
+    /// A pipeline worker: the planes of the request it runs next, None for one of words, so a request never reads the
+    /// planes of the one before it.
+    pub fn set_planes(&mut self, planes: Option<Vec<[u32; 4]>>) -> Result<()> {
+        if planes.is_some() && (self.hcm.is_some() || self.h.mla.is_some()) {
+            return err("bad pipeline request: a picture's planes, for a model that takes none over two machines");
+        }
+        self.sent_planes = planes;
+        Ok(())
+    }
+
     /// Layers l0..l1 for n rows at positions pos0.., on the residual rows (px), through the block paths (the same bits
     /// as the token paths).
     fn std_layers(&mut self, pos0: u32, n: usize, l0: usize, l1: usize) -> Result<()> {
@@ -1055,17 +1118,12 @@ impl Model {
         let h = self.h.clone();
         let dm = h.d_model as usize;
         let nb = dm / QK;
-        // the block's rope planes, taken out so the layer loop can hold self.layers mutably; put back below
-        let pos4 = std::mem::take(&mut self.pos4);
+        // the deepstack planes, taken out so the layer loop can hold self.layers mutably; put back below
         let deep = std::mem::take(&mut self.vision_deep);
-        // this block's planes: the prompt's own, and past them (the reply, a verify block) one plane per token at
-        // rope_pos's position. None for every text run, as before
-        let shift = self.pos_shift;
-        let block_planes: Option<Vec<[u32; 4]>> = pos4.as_ref().map(|p| {
-            (pos0..pos0 + n as u32)
-                .map(|q| p.get(q as usize).copied().unwrap_or([(q as i64 + shift) as u32; 4]))
-                .collect()
-        });
+        // this block's rope planes: on a pipeline worker the ones that came with it, else this machine's own. None for
+        // every text run
+        let block_planes = self.sent_planes.take().or_else(|| self.block_planes(pos0, n));
+        let blind = std::mem::take(&mut self.blind);
         let mut x = std::mem::take(&mut self.px);
         let mut xn = vec![0.0f32; n * dm];
         let mut xq = Q8::new(n * nb);
@@ -1119,6 +1177,10 @@ impl Model {
             if trace == 2 {
                 crate::ops::trace_state(1000 + l, &x[(n - 1) * dm..n * dm]);
             }
+            if blind && l + 1 == l1 {
+                r = after(ly);
+                break;
+            }
             norm_all(&mut xn, xq.view_mut(), &x, &ly.ffn_norm);
             lap(&mut p.norm, &mut tm);
             r = crate::moe::moe_tokens(&self.w, &ly.moe, &xn, xq.view(), &mut x, n);
@@ -1129,8 +1191,8 @@ impl Model {
             if trace > 0 {
                 crate::ops::trace_state(l, &x[(n - 1) * dm..n * dm]);
             }
-            // Qwen3 VL: the deepstack projectors join the residual stream after the layer of their number — plane 1
-            // after layer 0, plane 2 after layer 1, and so on — at the picture's rows only. A text row never gets
+            // Qwen3 VL: the deepstack projectors join the residual stream after the layer of their number - plane 1
+            // after layer 0, plane 2 after layer 1, and so on - at the picture's rows only. A text row never gets
             // one, which is what the model was trained with, and the trace above stays the layer's own output.
             if let Some(spans) = deep.get(l) {
                 Self::add_deepstack(spans, &mut x, pos0, n, dm);
@@ -1141,7 +1203,6 @@ impl Model {
             }
         }
         self.px = x;
-        self.pos4 = pos4;
         self.vision_deep = deep;
         self.prof = p;
         r
@@ -1168,12 +1229,33 @@ impl Model {
         Ok(())
     }
 
+    /// Whether a picture can go through this model as it is run now, with `deep` deepstack planes from its tower: an
+    /// error says why not. Asked before the tower runs, and again by set_vision. The hyper-connection pass has cases it
+    /// refuses (picture::refusal), latent attention (mla.rs) reads no rope planes at all, and a model of words has no
+    /// sections to put them on.
+    pub fn takes_pictures(&self, deep: usize) -> Result<()> {
+        if self.h.mla.is_some() {
+            return err("this model's attention does not take a picture's positions yet");
+        }
+        // every pair would be on the spare plane, so all of a picture's rows would stand at position 0
+        if self.h.rope_sections == [0; 4] {
+            return err("this model file has no rope.dimension_sections, so it cannot say where a picture's parts are");
+        }
+        // the worker itself, not pipe(): a sequence pulled back to this machine goes through it again after a clear
+        let piped = crate::pipe::client().is_some();
+        if self.hcm.is_none() {
+            // the split can still move with the sequence, so worker_planes looks again
+            return if piped && deep > self.split() { err(deepstack_split(deep, self.split())) } else { Ok(()) };
+        }
+        crate::picture::refusal(piped, deep, &self.h.rope_sections, self.h.n_rot).map_or(Ok(()), err)
+    }
+
     /// The tower's embedding rows for the images in the next prompt, and the m-rope planes of its tokens. Each span in
     /// `rows` starts at the absolute position of that image's first `<|image_pad|>` and is `rows.len() / d_model` rows
     /// deep; `planes` gives `[temporal, height, width, spare]` for every token of the prompt. Rows and planes are
     /// numbered differently: a picture costs the prompt `nx * ny` rows and only `max(nx, ny)` positions, so a second
     /// picture's rows stand past where its positions are. Both empty is a text-only prompt, and no path in the pass
-    /// reads them. A position past `planes` (the generated answer) carries on from the last plane (rope_pos), as the
+    /// reads them. A position past `planes` (the generated answer) carries on from the last plane (Planes::at), as the
     /// reference does: the picture advanced the positions by its grid's longer side, so the token count is ahead of
     /// the rope position by the rest of the grid.
     pub fn set_vision(
@@ -1207,6 +1289,9 @@ impl Model {
         if (planes.len() as u32) < cover {
             return err("the rope planes stop before the last image row");
         }
+        if !rows.is_empty() {
+            self.takes_pictures(deep.len())?;
+        }
         self.vision_rows = rows;
         // the last plane is a text token's (the picture's end marker at least), all four equal: the next position
         // after it is that plus one
@@ -1214,15 +1299,6 @@ impl Model {
         self.vision_deep = deep;
         self.pos4 = if planes.is_empty() { None } else { Some(planes) };
         Ok(())
-    }
-
-    /// The rope position of token position `p`: `p` itself without planes, or past them `p` plus pos_shift (the
-    /// reply after a picture). Inside the planes the planes give it, and the single-token path is never there.
-    fn rope_pos(&self, p: u32) -> u32 {
-        match &self.pos4 {
-            Some(v) if p as usize >= v.len() => (p as i64 + self.pos_shift) as u32,
-            _ => p,
-        }
     }
 
     /// A prompt in blocks of `block` from position 0, with each block's logits (every row's when `rows` is set, else
@@ -1238,6 +1314,21 @@ impl Model {
         self.prefill_blocks_at(tokens, 0, block, rows, f)
     }
 
+    /// After block `b`'s reply in a piped read: if a checkpoint was sent behind that block (`wait`), reads the worker's
+    /// empty reply to its OP_SAVE and records the checkpoint as taken (ck_done).
+    fn ck_reply(
+        &mut self,
+        rs: &mut crate::pipe::Conn,
+        wait: &mut Option<(usize, usize, Mark)>,
+        b: usize,
+    ) -> Result<()> {
+        if let Some((_, at, mk)) = wait.take_if(|w| w.0 == b) {
+            crate::pipe::recv(rs, &mut [])?;
+            self.ck_done.push((at, mk));
+        }
+        Ok(())
+    }
+
     /// prefill_blocks from position pos0 (for a server reading only what is new past the kept state).
     pub fn prefill_blocks_at(
         &mut self,
@@ -1249,6 +1340,8 @@ impl Model {
     ) -> Result<()> {
         let nv = self.n_vocab()?;
         let chunks: Vec<&[u32]> = tokens.chunks(block.max(1)).collect();
+        // the checkpoints asked for are this call's only, piped or not (a later call never sees them)
+        let mut ck_at = std::mem::take(&mut self.ck_at);
         // the worker's time from here on belongs to this prompt (not to the last reply's decode passes), for balancing
         // the split
         crate::pipe::worker_time_reset();
@@ -1270,7 +1363,6 @@ impl Model {
         }
         let io = |e: std::io::Error| format::Error(format!("two boxes (pipeline): {e}"));
         let mut rs = cl.lock().unwrap_or_else(|p| p.into_inner());
-        let mut ws = rs.try_clone().map_err(io)?;
         let s = self.split();
         let d = self.stream_width();
         // log_hidden: the worker's rows come back too (a server's prompt, for the MTP block's rows over it) - with
@@ -1292,6 +1384,17 @@ impl Model {
             && pos0 as usize + tokens.len() <= self.n_ctx as usize;
         let last_b = chunks.len().saturating_sub(1);
         let mut hrow = Vec::new();
+        // the checkpoints asked for inside this read (ck_at): the first block reaching one, unless it is the last
+        // block, goes to the worker with an OP_SAVE right behind it, and this machine's state is copied as it stands
+        // after its half of that block. The worker runs its requests in order, so it saves after its half of the same
+        // block, and its empty reply comes right after that block's own. One save waits for its reply at a time, and
+        // the worker keeps a slot's last two marks by id, so a save not yet acknowledged never costs the last one that
+        // was
+        let p_end = pos0 as usize + tokens.len();
+        ck_at.retain(|&p| p > pos0 as usize && p < p_end);
+        ck_at.sort_unstable();
+        // the save waiting for its reply: (block, position, this machine's mark)
+        let mut ck_wait: Option<(usize, usize, Mark)> = None;
         // TORC_SLOT_SLICE (ms, default 1000): the least reading a piped prompt does before it gives way to a waiting
         // slot. Each hand-over empties the two machines' overlap (the last block's reply is read first), so giving way
         // after every block halves a long prompt's reading while another chat is active
@@ -1300,14 +1403,9 @@ impl Model {
         let t_call = std::time::Instant::now();
         // the blocks sent to the worker (fewer than chunks.len() when yield_to ended the read early)
         let mut sent = 0usize;
-        let r = std::thread::scope(|sc| -> Result<()> {
-            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-            let sender = sc.spawn(move || -> std::io::Result<()> {
-                for b in rx {
-                    ws.write_all(&b)?;
-                }
-                ws.flush()
-            });
+        let mut read = || -> Result<()> {
+            // dropped by an error below, it shuts the connection rather than wait for a write that may never end
+            let out = crate::pipe::Writer::new(&rs).map_err(io)?;
             let mut lg = Vec::new();
             let mut ours = 0.0f64;
             for (b, ch) in chunks.iter().enumerate() {
@@ -1322,7 +1420,7 @@ impl Model {
                 let pos = pos0 + (b * block) as u32;
                 let t = std::time::Instant::now();
                 let st: &[f32] = if self.hcm.is_some() {
-                    self.hc_embed(ch)?;
+                    self.hc_embed(ch, pos)?;
                     self.hc_layers(ch, pos, 0, s)?;
                     &self.hcm.as_ref().unwrap().res
                 } else {
@@ -1332,11 +1430,22 @@ impl Model {
                 };
                 ours += t.elapsed().as_secs_f64();
                 let w = if stream && b == last_b { want | crate::pipe::WANT_STATES } else { want };
-                let rq = crate::pipe::request(s, pos, ch, w, &st[..ch.len() * d]);
-                if tx.send(rs.seal(rq)).is_err() {
+                let planes = self.worker_planes(s, pos, ch.len())?;
+                let rq = crate::pipe::request_at(s, pos, ch, w, planes.as_deref(), &st[..ch.len() * d]);
+                if !out.send(rs.seal(rq)) {
                     break;
                 }
                 sent = b + 1;
+                let at = pos as usize + ch.len();
+                if b < last_b && ck_wait.is_none() && ck_at.first().is_some_and(|&p| p <= at) {
+                    ck_at.retain(|&p| p > at);
+                    let id = crate::pipe::next_mark_id();
+                    let op = crate::pipe::OP_SAVE | crate::pipe::mark_bits(CK_SLOT, id);
+                    ck_wait = Some((b, at, Mark { split: s, rec: self.save_rec(), piped: true, id }));
+                    if !out.send(rs.seal(crate::pipe::request(s, 0, &[], op, &[]))) {
+                        break;
+                    }
+                }
                 if b > 0 {
                     lg.resize(if rows { chunks[b - 1].len() * nv } else { 0 }, 0.0);
                     if hlog {
@@ -1346,10 +1455,10 @@ impl Model {
                     } else {
                         crate::pipe::recv(&mut rs, &mut lg)?;
                     }
+                    self.ck_reply(&mut rs, &mut ck_wait, b - 1)?;
                     f(b - 1, &lg);
                 }
             }
-            drop(tx);
             // the state frames come only with the prompt's real last block
             let streamed = stream && sent == chunks.len();
             if sent > 0 {
@@ -1381,6 +1490,7 @@ impl Model {
                 } else {
                     crate::pipe::recv(&mut rs, &mut lg)?;
                 }
+                self.ck_reply(&mut rs, &mut ck_wait, sent - 1)?;
                 if streamed {
                     let (nl, npos) = (self.layers.len(), pos0 as usize + tokens.len());
                     if self.set_layer_states(s, nl, npos, &sb)? != sb.len() {
@@ -1399,8 +1509,9 @@ impl Model {
             if sent == chunks.len() && chunks.len() >= 4 {
                 crate::pipe::save_split(self.layers.len(), s, ours);
             }
-            sender.join().unwrap().map_err(io)
-        });
+            out.finish().map_err(io)
+        };
+        let r = read();
         self.blocks_read = sent;
         if sent < chunks.len() {
             // the rest of the prompt is still to come: its last stretch keeps the pull's request
@@ -1421,7 +1532,7 @@ impl Model {
             return err("position past the context");
         }
         let nl = self.layers.len();
-        self.hc_embed(tokens)?;
+        self.hc_embed(tokens, pos0)?;
         // two machines as a layer pipeline (pipe.rs): this machine's layers, then the worker's and its head
         if let Some(cl) = self.pipe() {
             let s = self.split();
@@ -1461,6 +1572,7 @@ impl Model {
             crate::pipe::trip_add(t0.elapsed().as_micros() as u64);
             return r;
         }
+        self.blind_pass(logits.is_empty() && self.mtp_hc.is_none() && self.hidden_log.is_none());
         self.hc_layers(tokens, pos0, 0, nl)?;
         // the MTP head needs the residual streams of every token, taken before the final mixer
         if self.mtp_hc.is_some() {
@@ -1613,12 +1725,13 @@ impl Model {
         if self.hcm.is_some() { self.hc_width() } else { self.h.d_model as usize }
     }
 
-    /// The streams of n tokens start as their embeddings (hc copies of each).
-    fn hc_embed(&mut self, tokens: &[u32]) -> Result<()> {
+    /// The streams of n tokens at positions pos0.. start as their embeddings (hc copies of each), and a picture's rows
+    /// as the tower's.
+    fn hc_embed(&mut self, tokens: &[u32], pos0: u32) -> Result<()> {
         let (dm, hc) = (self.h.d_model as usize, self.h.hc as usize);
         let d = hc * dm;
         let n = tokens.len();
-        let Model { w, hcm, .. } = self;
+        let Model { w, hcm, vision_rows, .. } = self;
         let hm = hcm.as_mut().unwrap();
         let emb = w.need("token_embd.weight")?;
         let rb = emb.row_bytes();
@@ -1633,6 +1746,7 @@ impl Model {
                 hm.res[t * d + s * dm..t * d + (s + 1) * dm].copy_from_slice(&x);
             }
         }
+        Pictures::new(vision_rows, None, 0).paste(pos0, n, dm, hc, &mut hm.res);
         Ok(())
     }
 
@@ -2045,6 +2159,7 @@ impl Model {
                 self.n_ctx
             ));
         }
+        crate::pipe::check_held(l0);
         // the control requests (no tokens): a verify block begins, or keeps its first `kept` tokens
         if n == 0 && want & crate::pipe::OP_PULL != 0 {
             // bits 16..: the end layer (0 for the last), see Model::shift_split
@@ -2111,6 +2226,7 @@ impl Model {
             // the other architectures: the residual rows, this machine's layers, then every row's logits (only the last
             // for want 1)
             self.px = res;
+            self.blind_pass(want & (3 | crate::pipe::WANT_HIDDEN) == 0);
             if want & crate::pipe::WANT_STATES != 0 {
                 // each layer's state goes out as it is done (pipe::WANT_STATES)
                 let (hd, npos) = (self.h.head_dim as usize, pos0 as usize + n);
@@ -2140,6 +2256,7 @@ impl Model {
             return Ok(lg);
         }
         self.hcm.as_mut().unwrap().res = res;
+        self.blind_pass(want & (3 | crate::pipe::WANT_HIDDEN) == 0);
         self.hc_layers(tokens, pos0, l0, nl)?;
         let mode = want & 3;
         // WANT_HIDDEN: every row's streams before the head's mixer (the main machine's MTP block drafts from them)
@@ -2202,21 +2319,38 @@ impl Model {
         Ok(lg)
     }
 
+    /// Whether a block's two halves overlap on the NPU and the CPU (npu::overlap, hc_layers): not when the NPU did not
+    /// come up, or has stopped for good.
+    pub fn overlap_on() -> bool {
+        crate::npu::overlap() && crate::npu::usable()
+    }
+
     /// Layers l0..l1 for n tokens at positions pos0.., on the streams (hcm.res).
     fn hc_layers(&mut self, tokens: &[u32], pos0: u32, l0: usize, l1: usize) -> Result<()> {
+        let blind = std::mem::take(&mut self.blind);
+        // the overlap: the NPU runs one half's layer while the CPU runs the other half's experts (hc_layers_pipe)
+        if tokens.len() >= 128 && crate::switches::get("TORC_TRACE").is_none() && Self::overlap_on() {
+            return self.hc_layers_pipe(tokens, pos0, l0, l1, blind);
+        }
         let h = self.h.clone();
         let (dm, hc) = (h.d_model as usize, h.hc as usize);
         let (d, nb) = (hc * dm, dm / QK);
         let n = tokens.len();
-        let Model { w, layers, eng, scratch, hcm, prof, .. } = self;
+        let Model { w, layers, eng, scratch, hcm, prof, vision_rows, pos4, pos_shift, .. } = self;
         let hm = hcm.as_mut().unwrap();
+        // the prompt's pictures: their rope planes, and what the n-gram layer hashes in their rows (nothing of either
+        // for a prompt of words)
+        let pic = Pictures::new(vision_rows, pos4.as_deref(), *pos_shift);
+        let planes = pic.planes;
+        let block_planes = planes.filter(|_| n > 1).map(|p| p.block(pos0, n));
+        let hashed = hm.ng.as_ref().map(|g| pic.hashed(tokens, pos0, dm, g.picture));
         let mut x = vec![0.0f32; n * dm];
         let mut xn = vec![0.0f32; n * dm];
         let mut xq = Q8::new(n * nb);
         let half = (h.n_rot / 2) as usize;
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
         if n == 1 {
-            rope_row(&mut cs, &mut sn, pos0, h.n_rot, h.rope_base);
+            crate::attn::rope_table(&h, &mut cs, &mut sn, pos0, planes.map(|p| p.at(pos0 as usize)));
         }
         use std::time::Instant;
         let mut tm = Instant::now();
@@ -2228,18 +2362,34 @@ impl Model {
         let mut p = *prof;
         let trace = crate::switches::get("TORC_TRACE").is_some_and(|v| v != "0");
         let (ahead_rank, ahead_reads) = read_ahead();
+        // a written token's mixers in one sweep each (hc::mix_token), which also adds the block before's output (x) to
+        // the streams: `owed` while that is still to do
+        let sweep = n == 1 && crate::hc::sweep_on();
+        let mut owed = false;
         for l in l0..l1 {
             let (head, tail) = layers.split_at_mut(l + 1);
             let ly = &mut head[l];
             // the next layer, if this machine runs it (a pipeline's main machine does not read the worker's experts)
             let next = tail.first().filter(|_| l + 1 < l1);
             if let Some(ng) = hm.ng.as_mut().filter(|g| g.layer as usize == l) {
-                ng.apply(w, &h, tokens, pos0 as usize, &mut hm.res)?;
+                if std::mem::take(&mut owed) {
+                    crate::hc::combine(&h, &mut hm.res, &x, &hm.bufs.inj, n);
+                }
+                ng.apply(w, &h, hashed.as_deref().unwrap_or(tokens), pos0 as usize, &mut hm.res)?;
             }
             let lh = ly.hc.as_ref().unwrap();
-            for part in 0..2 {
-                crate::hc::hc_mix(w, &h, &lh.mix[part], &hm.res, 0, n, &mut xn, &mut hm.bufs);
-                crate::hc::prep(dm, &mut xn, xq.view_mut(), n);
+            for part in 0..if blind && l + 1 == l1 { 1 } else { 2 } {
+                if sweep {
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        let prev = std::mem::take(&mut owed).then_some(&x[..]);
+                        let mx = &lh.mix[part];
+                        crate::hc::mix_token(w, &h, mx, &mut hm.res[..d], prev, &mut xn, xq.view_mut(), &mut hm.bufs);
+                    }
+                } else {
+                    crate::hc::hc_mix(w, &h, &lh.mix[part], &hm.res, 0, n, &mut xn, &mut hm.bufs);
+                    crate::hc::prep(dm, &mut xn, xq.view_mut(), n);
+                }
                 x.fill(0.0);
                 lap(&mut p.norm, &mut tm);
                 if part == 1 {
@@ -2279,17 +2429,22 @@ impl Model {
                         }
                         Mixer::Attn(a, kv) => {
                             // the indexer (QSA) runs on the layer's input, then the attention reads its picks
-                            crate::attn::qsa_prepare(w, &h, a, kv, &xn, n, pos0);
+                            crate::attn::qsa_prepare(w, &h, a, kv, &xn, n, pos0, planes);
                             if n == 1 {
                                 attn_token(w, &h, a, eng, kv, pos0, &cs, &sn, xq.view(), &mut x)?;
                             } else {
-                                crate::attn::attn_block(w, &h, a, eng, kv, pos0, None, &xn, xq.view(), &mut x, n)?;
+                                let pos4 = block_planes.as_deref();
+                                crate::attn::attn_block(w, &h, a, eng, kv, pos0, pos4, &xn, xq.view(), &mut x, n)?;
                             }
                             lap(&mut p.attn, &mut tm);
                         }
                     }
                 }
-                crate::hc::combine(&h, &mut hm.res, &x, &hm.bufs.inj, n);
+                if sweep && !trace {
+                    owed = true;
+                } else {
+                    crate::hc::combine(&h, &mut hm.res, &x, &hm.bufs.inj, n);
+                }
                 lap(&mut p.norm, &mut tm);
             }
             if trace {
@@ -2297,7 +2452,729 @@ impl Model {
                 crate::ops::trace_state(l, &hm.res[(n - 1) * d..n * d]);
             }
         }
+        if owed {
+            crate::hc::combine(&h, &mut hm.res, &x, &hm.bufs.inj, n);
+            lap(&mut p.norm, &mut tm);
+        }
         *prof = p;
+        Ok(())
+    }
+
+    /// hc_layers with the block's two halves A (rows 0..m) and B (m..n) overlapped (TORC_NPU_PIPE). At a DeltaNet
+    /// layer l: A's mixer goes to the NPU while the CPU runs B's experts of the layer before; then B's mixer goes to
+    /// the NPU while the CPU runs A's experts of layer l; B's experts of l are left for the next layer. Every step a
+    /// half takes is the one hc_layers takes, in the same order for that half, and B's mixer at layer l runs after
+    /// A's (the recurrent state and the KV cache see A's rows first), so the values are the NPU layer path's
+    /// (TORC_NPU_LAYER=rec). What needs the NPU's products (the mixes) is done before a layer graph is started, since
+    /// the NPU takes no other work while one runs; the experts' shared expert and router then run on the CPU. An
+    /// attention layer (and the n-gram layer) first finishes B's pending experts, then runs both halves as hc_layers
+    /// does. `blind`: the last layer's experts feed nothing (blind_pass), so neither half runs them.
+    fn hc_layers_pipe(&mut self, tokens: &[u32], pos0: u32, l0: usize, l1: usize, blind: bool) -> Result<()> {
+        let mut lap = crate::Laps::start(&PIPE_NS);
+        let h = self.h.clone();
+        let (dm, hc) = (h.d_model as usize, h.hc as usize);
+        let (d, nb) = (hc * dm, dm / QK);
+        let n = tokens.len();
+        let m = n / 2 / 16 * 16;
+        let rows = [(0usize, m), (m, n)];
+        let Model { w, layers, eng, scratch: _, hcm, prof, vision_rows, pos4, pos_shift, .. } = self;
+        let hm = hcm.as_mut().unwrap();
+        // the prompt's pictures, as in hc_layers: the block's rope planes, and what the n-gram layer hashes
+        let pic = Pictures::new(vision_rows, pos4.as_deref(), *pos_shift);
+        let planes = pic.planes;
+        let block_planes = planes.map(|p| p.block(pos0, n));
+        let hashed = hm.ng.as_ref().map(|g| pic.hashed(tokens, pos0, dm, g.picture));
+        use crate::npu::Rows;
+        struct Half {
+            /// the half's rows of the streams: hm.res's own, or the shared memory's (npu::arena)
+            res: Rows<f32>,
+            x: Vec<f32>,
+            xn: Rows<f32>,
+            xq: Q8,
+            bufs: crate::hc::HcBufs,
+            /// TORC_NPU_LAYER=moe: the router logits and shared expert output the layer graph made for the experts,
+            /// and whether the current mix has them
+            logits: Rows<f32>,
+            shared: Rows<f32>,
+            pre: bool,
+            /// in the shared memory, where a layer graph writes the next res and xn: it reads the one and writes the
+            /// other, so what the CPU's path starts from is still there when it fails
+            next: Option<(Rows<f32>, Rows<f32>)>,
+        }
+        let ne = layers.iter().map(|ly| w.layer_experts(ly.moe.group).n_expert as usize).max().unwrap_or(0);
+        let (hd, nh, nkv) = (h.head_dim as usize, h.n_head as usize, h.n_head_kv as usize);
+        let far = (pos0 as usize + n).div_ceil(256) * 256;
+        // with memory shared with the NPU (npu::arena), its layer graphs read and write these rows in place
+        let mut arena = if crate::npu::layer_on("hcl") {
+            use crate::npu::arena_bytes as b;
+            let half = |k: usize| 2 * b::<f32>(k * d) + 3 * b::<f32>(k * dm) + b::<f32>(k * ne);
+            let att = 2 * b::<f32>((n - m) * nh * hd) + 2 * b::<u16>(far * nkv * hd) + b::<u16>((n - m) * far);
+            // (attention past TORC_NPU_ATT_SPAN is the CPU's, so its cells and mask need no room)
+            let att = if far > 32768 { 0 } else { att };
+            crate::npu::arena(half(m) + half(n - m) + att)
+        } else {
+            None
+        };
+        let shared = arena.is_some();
+        let (mut qb, mut gb) = (Rows::<f32>::own(0), Rows::<f32>::own(0));
+        let (mut kf, mut vf, mut amask) = (Rows::<u16>::own(0), Rows::<u16>::own(0), Rows::<u16>::own(0));
+        let res_at = hm.res.as_mut_ptr();
+        let mut mk = |(r0, r1): (usize, usize)| {
+            let k = r1 - r0;
+            let (x, xq, bufs) = (vec![0.0; k * dm], Q8::new(k * nb), Default::default());
+            let Some(a) = &mut arena else {
+                // SAFETY: the half's rows of hm.res, which stays where it is; whole blocks use it (whole_out,
+                // whole_in) only between the halves' steps
+                let res = unsafe { Rows::of(res_at.add(r0 * d), k * d) };
+                let (xn, logits, shared) = (Rows::own(k * dm), Rows::own(k * ne), Rows::own(k * dm));
+                return Half { res, x, xn, xq, bufs, logits, shared, pre: false, next: None };
+            };
+            let (res, xn, logits, shared) = (a.rows(k * d), a.rows(k * dm), a.rows(k * ne), a.rows(k * dm));
+            let next = Some((a.rows(k * d), a.rows(k * dm)));
+            Half { res, x, xn, xq, bufs, logits, shared, pre: false, next }
+        };
+        let mut hs = [mk(rows[0]), mk(rows[1])];
+        if let Some(a) = arena.as_mut().filter(|_| far <= 32768) {
+            (qb, gb) = (a.rows((n - m) * nh * hd), a.rows((n - m) * nh * hd));
+            (kf, vf) = (a.rows(far * nkv * hd), a.rows(far * nkv * hd));
+            amask = a.rows((n - m) * far);
+        }
+        // the streams between hm.res, where a step over the whole block uses them, and the halves' own rows
+        let whole_out = |hm: &mut crate::hc::HcModel, hs: &[Half; 2]| {
+            if shared {
+                hs.iter().zip(rows).for_each(|(hf, (r0, r1))| copy_rows(&hf.res, &mut hm.res[r0 * d..r1 * d]));
+            }
+        };
+        let whole_in = |hm: &crate::hc::HcModel, hs: &mut [Half; 2]| {
+            if shared {
+                hs.iter_mut().zip(rows).for_each(|(hf, (r0, r1))| copy_rows(&hm.res[r0 * d..r1 * d], &mut hf.res));
+            }
+        };
+        whole_in(hm, &mut hs);
+        // after a layer graph of half k: its new streams and mix are the half's when it was computed. When the NPU is
+        // out of use, both halves leave the shared memory (an NPU that never answered may still write there)
+        let after = |hs: &mut [Half; 2], k: usize, done: bool| {
+            if done && let Half { res, xn, next: Some((r, x)), .. } = &mut hs[k] {
+                std::mem::swap(res, r);
+                std::mem::swap(xn, x);
+            }
+            if !done && shared && !crate::npu::usable() {
+                for hf in hs.iter_mut() {
+                    for r in [&mut hf.res, &mut hf.xn, &mut hf.logits, &mut hf.shared] {
+                        r.detach();
+                    }
+                    hf.next = None;
+                }
+            }
+        };
+        let (mut x, mut xn, mut xq) = (vec![0.0f32; n * dm], vec![0.0f32; n * dm], Q8::new(n * nb));
+        let t0 = std::time::Instant::now();
+        // a half's mix for part `part` of layer `l`: its rows of the streams into its xn (and xq)
+        let mix = |layers: &[Layer], hs: &mut [Half; 2], k: usize, l: usize, part: usize| {
+            let (r0, r1) = rows[k];
+            let lh = layers[l].hc.as_ref().unwrap();
+            let hf = &mut hs[k];
+            crate::hc::hc_mix(w, &h, &lh.mix[part], &hf.res, 0, r1 - r0, &mut hf.xn, &mut hf.bufs);
+            crate::hc::prep(dm, &mut hf.xn, hf.xq.view_mut(), r1 - r0);
+            hf.x.fill(0.0);
+            hf.pre = false;
+        };
+        // a half's experts of layer l (its mix for part 1 done), then their combine into its streams
+        let experts = |layers: &[Layer], hs: &mut [Half; 2], k: usize, l: usize| -> Result<()> {
+            let (r0, r1) = rows[k];
+            let hf = &mut hs[k];
+            if hf.pre {
+                let pre = crate::moe::MoePre { logits: Some(&hf.logits), shared: Some(&hf.shared), routes: None };
+                crate::moe::moe_tokens_pre(w, &layers[l].moe, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0, &pre)?;
+            } else {
+                crate::moe::moe_tokens(w, &layers[l].moe, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0)?;
+            }
+            crate::hc::combine(&h, &mut hf.res, &hf.x, &hf.bufs.inj, r1 - r0);
+            Ok(())
+        };
+        let combine = |hs: &mut [Half; 2], k: usize| {
+            let ((r0, r1), hf) = (rows[k], &mut hs[k]);
+            crate::hc::combine(&h, &mut hf.res, &hf.x, &hf.bufs.inj, r1 - r0);
+        };
+        // TORC_NPU_LAYER=hot (with moe): the other half's hot experts go with this half's layer graph. Before the
+        // begin, the other half's routes from its logits; its pairs on hot experts (groups of at least hot_min tokens)
+        // are staged for the graph, and the CPU runs the rest (cold); after the finish their rows are added to its
+        // output
+        struct HotPlan {
+            cold: Vec<Vec<(usize, f32)>>,
+            hot: Vec<Vec<(usize, f32)>>,
+            /// (tokens, their weights, first staging row, rows)
+            groups: Vec<(Vec<usize>, Vec<f32>, usize, usize)>,
+            hx: Vec<f32>,
+            hy: Vec<f32>,
+        }
+        // not with an expert cache: the cached road routes for itself and takes no routes given to it
+        // (moe_tokens_inner), so the CPU would run every expert and the hot rows would be added a second time
+        let hot_in = w.cache.is_none()
+            && crate::npu::layer_on("hcl")
+            && crate::npu::layer_on("moe")
+            && crate::npu::layer_on("hot");
+        let hot_plan = |layers: &[Layer], hs: &[Half; 2], j: usize, lj: usize| -> Option<HotPlan> {
+            let hf = &hs[j];
+            if !hot_in || !hf.pre {
+                return None;
+            }
+            let nj = rows[j].1 - rows[j].0;
+            let ly = &layers[lj].moe;
+            let hot = crate::npu::hot(ly.layer, nj);
+            if hot.is_empty() {
+                return None;
+            }
+            let routes = crate::moe::routes_from_logits(w, ly, &hf.logits, nj);
+            let (hot_min, pad_min) = crate::moe::hot_limits();
+            let at: std::collections::HashMap<usize, usize> =
+                hot.iter().enumerate().map(|(i, &(e, _))| (e, i)).collect();
+            let mut users: Vec<(Vec<usize>, Vec<f32>)> = vec![(Vec::new(), Vec::new()); hot.len()];
+            for (t, r) in routes.iter().enumerate() {
+                for &(e, wt) in r {
+                    if let Some(&i) = at.get(&e) {
+                        users[i].0.push(t);
+                        users[i].1.push(wt);
+                    }
+                }
+            }
+            let mut take = vec![false; hot.len()];
+            let mut groups = Vec::new();
+            let mut ids = Vec::new();
+            let mut nrows = 0;
+            for (i, (toks, wts)) in users.into_iter().enumerate() {
+                if toks.len() >= hot_min.max(1) && groups.len() < 64 {
+                    let pad = toks.len().div_ceil(32).max(pad_min / 32) * 32;
+                    take[i] = true;
+                    ids.push(hot[i].1);
+                    groups.push((toks, wts, nrows, pad));
+                    nrows += pad;
+                }
+            }
+            if groups.is_empty() {
+                return None;
+            }
+            let (mut cold, mut hotr) = (vec![Vec::new(); nj], vec![Vec::new(); nj]);
+            for (t, r) in routes.into_iter().enumerate() {
+                for (e, wt) in r {
+                    if at.get(&e).is_some_and(|&i| take[i]) {
+                        hotr[t].push((e, wt));
+                    } else {
+                        cold[t].push((e, wt));
+                    }
+                }
+            }
+            let mut hx = vec![0.0f32; nrows * dm];
+            let mut hy = vec![0.0f32; nrows * dm];
+            for (toks, _, r0, _) in &groups {
+                for (i, &t) in toks.iter().enumerate() {
+                    hx[(r0 + i) * dm..(r0 + i + 1) * dm].copy_from_slice(&hf.xn[t * dm..(t + 1) * dm]);
+                }
+            }
+            let ffns: Vec<crate::npu::Ffn> = groups
+                .iter()
+                .zip(&ids)
+                .map(|((_, _, r0, pad), &ids)| crate::npu::Ffn {
+                    ids,
+                    x: hx[r0 * dm..].as_ptr(),
+                    n: *pad,
+                    y: hy[r0 * dm..].as_mut_ptr(),
+                })
+                .collect();
+            // SAFETY: hx and hy live in the plan (their heap buffers do not move with it) until its finish
+            if !unsafe { crate::npu::stage_ffns(&ffns, dm) } {
+                return None;
+            }
+            Some(HotPlan { cold, hot: hotr, groups, hx, hy })
+        };
+        // the other half's experts on the CPU: its cold routes with a plan, else all of them; no combine yet
+        let other_cpu =
+            |layers: &[Layer], hs: &mut [Half; 2], j: usize, lj: usize, plan: Option<&HotPlan>| -> Result<()> {
+                let (r0, r1) = rows[j];
+                let hf = &mut hs[j];
+                let ly = &layers[lj].moe;
+                match plan {
+                    Some(p) => {
+                        let pre = crate::moe::MoePre { logits: None, shared: Some(&hf.shared), routes: Some(&p.cold) };
+                        crate::moe::moe_tokens_pre(w, ly, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0, &pre)
+                    }
+                    None if hf.pre => {
+                        let pre =
+                            crate::moe::MoePre { logits: Some(&hf.logits), shared: Some(&hf.shared), routes: None };
+                        crate::moe::moe_tokens_pre(w, ly, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0, &pre)
+                    }
+                    None => crate::moe::moe_tokens(w, ly, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0),
+                }
+            };
+        // after the graph: the plan's hot rows into the other half's output (or, when the graph did not run, its hot
+        // pairs on the CPU), then its combine
+        let other_end = |layers: &[Layer],
+                         hs: &mut [Half; 2],
+                         j: usize,
+                         lj: usize,
+                         plan: Option<&HotPlan>,
+                         npu_ok: bool|
+         -> Result<()> {
+            if let Some(p) = plan {
+                let (r0, r1) = rows[j];
+                let hf = &mut hs[j];
+                if npu_ok {
+                    for (toks, wts, g0, _) in &p.groups {
+                        for (i, (&t, &wt)) in toks.iter().zip(wts).enumerate() {
+                            let src = &p.hy[(g0 + i) * dm..(g0 + i + 1) * dm];
+                            kernels::ops::axpy_f32(&mut hf.x[t * dm..(t + 1) * dm], wt, src);
+                        }
+                    }
+                } else {
+                    // the shared expert is in already: a zero one here
+                    let zero = vec![0.0f32; (r1 - r0) * dm];
+                    let pre = crate::moe::MoePre { logits: None, shared: Some(&zero), routes: Some(&p.hot) };
+                    crate::moe::moe_tokens_pre(w, &layers[lj].moe, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0, &pre)?;
+                }
+                let _ = &p.hx;
+            }
+            combine(hs, j);
+            Ok(())
+        };
+        // TORC_NPU_LAYER=hcl: a DeltaNet layer's graph holds its two mixes too, so the CPU only runs experts
+        let hcl = crate::npu::layer_on("hcl");
+        // TORC_NPU_LAYER=moe (with hcl): the graph also makes the router logits and the shared expert for the experts
+        let moe_on = hcl && crate::npu::layer_on("moe");
+        // TORC_NPU_LAYER=att (with hcl): an attention layer's back half runs on the NPU per half (att_begin), its front
+        // (mixer, indexer, q / k / v, cache rows) on the CPU. Once the NPU has refused one, the block's other attention
+        // layers do not ask it again; the next block does, so that no block depends on the ones read before it
+        let mut att_refused = false;
+        let att_on = hcl && crate::npu::layer_on("att");
+        // TORC_NPU_ATT_SPAN=n (default 32768, 0 for no limit): an attention layer whose block reaches past n cells runs
+        // on the CPU. The graph attends over every cell, so its cost a token grows with the context, and the CPU
+        // attends over each row's picks only
+        static ATT_SPAN: std::sync::LazyLock<usize> =
+            std::sync::LazyLock::new(|| match crate::switches::num::<usize>("TORC_NPU_ATT_SPAN") {
+                Some(0) => usize::MAX,
+                Some(n) => n,
+                None => 32768,
+            });
+        // the cells a half that ends at row r reads, and whether the block is past the limit from its first half on
+        let span_to = |r: usize| (pos0 as usize + r).div_ceil(256) * 256;
+        let att_far = span_to(m) > *ATT_SPAN;
+        // the layer whose part 1 (experts) B still owes, and whether its mix is made (xn, xq, inj ready, x zero)
+        let mut owed: Option<(usize, bool)> = None;
+        for l in l0..l1 {
+            let is_rec = matches!(layers[l].mixer, Mixer::Rec(..));
+            // (its experts are left out for both halves)
+            let unread = blind && l + 1 == l1;
+            let ng_here = hm.ng.as_ref().is_some_and(|g| g.layer as usize == l);
+            let att_parts =
+                (att_on && !ng_here && matches!(layers[l].mixer, Mixer::Attn(..)) && !att_refused && !att_far)
+                    .then(|| layers[l].hc.as_ref().unwrap().mix[1].npu_parts(w))
+                    .flatten();
+            {
+                // said once a run: whether the attention layer graphs are in play
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if att_on
+                    && matches!(layers[l].mixer, Mixer::Attn(..))
+                    && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    eprintln!(
+                        "npu: attention layer graphs {} (first at layer {l})",
+                        match att_parts {
+                            Some(_) => "on",
+                            None if att_far => "off for a block this far in (TORC_NPU_ATT_SPAN)",
+                            None => "off: no mixer parts",
+                        }
+                    );
+                }
+            }
+            if let Some((p1, norm1)) = att_parts {
+                let mut layer_ok = true;
+                let mut cells_to = 0usize;
+                for k in 0..2 {
+                    let (r0, r1) = rows[k];
+                    let nk = r1 - r0;
+                    let p0k = pos0 + r0 as u32;
+                    // B's owed mix when no layer graph made it, before anything reads B's rows
+                    if k == 0
+                        && let Some((lo, false)) = owed
+                    {
+                        mix(layers, &mut hs, 1, lo, 1);
+                        owed = Some((lo, true));
+                    }
+                    // the CPU's front: the half's first mix, the indexer's picks, q / gate / K / V (K, V into the
+                    // cache)
+                    mix(layers, &mut hs, k, l, 0);
+                    let ml = layers[l].moe.layer;
+                    let adr = |name: &str| w.layer(ml, name).map_or(0, |t| t.data.as_ptr() as usize);
+                    let (router, shared) = if moe_on {
+                        (
+                            adr("ffn_gate_inp.weight"),
+                            [adr("ffn_gate_shexp.weight"), adr("ffn_up_shexp.weight"), adr("ffn_down_shexp.weight")],
+                        )
+                    } else {
+                        (0, [0; 3])
+                    };
+                    let Mixer::Attn(a, kv) = &mut layers[l].mixer else { unreachable!() };
+                    let o = w.layer(a.l, "attn_output.weight").map_or(0, |t| t.data.as_ptr() as usize);
+                    let pos4 = block_planes.as_deref().map(|p| &p[r0..r1]);
+                    crate::attn::qsa_prepare(w, &h, a, kv, &hs[k].xn, nk, p0k, planes);
+                    qb.resize(nk * nh * hd);
+                    gb.resize(nk * nh * hd);
+                    {
+                        let hf = &hs[k];
+                        crate::attn::attn_front(w, &h, a, kv, p0k, pos4, &hf.xn, hf.xq.view(), &mut qb, &mut gb, nk)?;
+                    }
+                    lap.lap(5);
+                    let end = p0k as usize + nk;
+                    let span = span_to(r1);
+                    // the cache as f16 for the graph: half A converts cells 0..end, half B only the cells A's rows
+                    // added (the same layer's cache one front later; att_begin copied A's buffers before it returned).
+                    // The cells past end are zero, as a cleared buffer's
+                    let from = if k == 1 { cells_to } else { 0 };
+                    kf.resize(span * nkv * hd);
+                    vf.resize(span * nkv * hd);
+                    // (half B can be past the limit where half A is not)
+                    let cells = span <= *ATT_SPAN && crate::attn::cells_f16(&h, kv, from, end, &mut kf, &mut vf);
+                    if cells {
+                        kf[end * nkv * hd..].fill(0);
+                        vf[end * nkv * hd..].fill(0);
+                        cells_to = end;
+                    }
+                    amask.resize(nk * span);
+                    crate::attn::qsa_mask(kv, p0k as usize, nk, span, &mut amask);
+                    lap.lap(6);
+                    let mut with_dense = moe_on && router != 0;
+                    let other =
+                        if k == 0 { owed.map(|(lo, _)| (1usize, lo)) } else { (!unread).then_some((0usize, l)) };
+                    let mut plan = other.filter(|_| cells).and_then(|(j, lj)| hot_plan(layers, &hs, j, lj));
+                    let mut tries = 0;
+                    let started = cells && {
+                        let hf = &mut hs[k];
+                        let (res_out, mixed1) = match &mut hf.next {
+                            Some((r, x)) => (r.as_mut_ptr(), x.as_mut_ptr()),
+                            None => (std::ptr::null_mut(), hf.xn.as_mut_ptr()),
+                        };
+                        let args = crate::npu::AttArgs {
+                            o,
+                            m1: p1,
+                            norm1,
+                            router,
+                            shared,
+                            hd,
+                            nh,
+                            nkv,
+                            dm,
+                            hc,
+                            eps: h.eps,
+                            n: nk,
+                            span,
+                            res: hf.res.as_mut_ptr(),
+                            res_out,
+                            inj0: hf.bufs.inj.as_ptr(),
+                            q: qb.as_ptr(),
+                            gate: gb.as_ptr(),
+                            kf: kf.as_ptr(),
+                            vf: vf.as_ptr(),
+                            mask: amask.as_ptr(),
+                            mixed1,
+                            inj1: hf.bufs.inj.as_mut_ptr(),
+                            logits: hf.logits.as_mut_ptr(),
+                            shared_y: hf.shared.as_mut_ptr(),
+                        };
+                        loop {
+                            tries += 1;
+                            let mut a2 = args;
+                            if !with_dense {
+                                (a2.router, a2.shared) = (0, [0; 3]);
+                            }
+                            // SAFETY: every buffer holds its rows; the half's streams, mix, inject, logits and shared
+                            // rows are not touched until rec_finish below (the other half's experts use other rows)
+                            let ok = unsafe { crate::npu::att_begin(&a2) };
+                            if ok || !with_dense {
+                                break ok;
+                            }
+                            // a refused begin may not have taken the staged groups, and the plan they write into is
+                            // dropped below: none go with the second try
+                            crate::npu::unstage();
+                            with_dense = false;
+                        }
+                    };
+                    crate::npu::unstage();
+                    if !started || tries > 1 {
+                        plan = None;
+                    }
+                    if !started && k == 0 {
+                        // refused: the CPU's path for the whole layer below (A's front is redone with the same bits)
+                        static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !OFF.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!(
+                                "npu: an attention layer left to the CPU (layer {l}, cells {cells}, rows {nk}, span {span})"
+                            );
+                        }
+                        layer_ok = false;
+                        break;
+                    }
+                    // from here to its finish an error waits for the graph, before anything it writes into goes away
+                    let graph = started.then(crate::npu::layer_started);
+                    lap.lap(0);
+                    if k == 0 {
+                        owed = None;
+                    }
+                    if started && let Some((j, lj)) = other {
+                        other_cpu(layers, &mut hs, j, lj, plan.as_ref())?;
+                    }
+                    lap.lap(1);
+                    let done = graph.is_some_and(|g| g.finish());
+                    after(&mut hs, k, done);
+                    lap.lap(2);
+                    if started && let Some((j, lj)) = other {
+                        other_end(layers, &mut hs, j, lj, plan.as_ref(), done)?;
+                    }
+                    if done {
+                        let hf = &mut hs[k];
+                        crate::hc::prep(dm, &mut hf.xn, hf.xq.view_mut(), nk);
+                        hf.x.fill(0.0);
+                        hf.pre = with_dense;
+                    } else {
+                        // this half on the CPU: its attention (from its mix, with the indexer's picks already made),
+                        // the combine and the experts' mix
+                        {
+                            let Mixer::Attn(a, kv) = &mut layers[l].mixer else { unreachable!() };
+                            let hf = &mut hs[k];
+                            hf.x.fill(0.0);
+                            crate::attn::attn_block(w, &h, a, eng, kv, p0k, pos4, &hf.xn, hf.xq.view(), &mut hf.x, nk)?;
+                        }
+                        combine(&mut hs, k);
+                        mix(layers, &mut hs, k, l, 1);
+                        if !started && let Some((j, lj)) = other {
+                            other_cpu(layers, &mut hs, j, lj, None)?;
+                            other_end(layers, &mut hs, j, lj, None, false)?;
+                        }
+                    }
+                    lap.lap(3);
+                }
+                if layer_ok {
+                    owed = Some((l, true));
+                    continue;
+                }
+                att_refused = true;
+            }
+            if (!is_rec || ng_here)
+                && let Some((lo, ready)) = owed.take()
+            {
+                if !ready {
+                    mix(layers, &mut hs, 1, lo, 1);
+                }
+                experts(layers, &mut hs, 1, lo)?;
+            }
+            if hm.ng.as_ref().is_some_and(|g| g.layer as usize == l) {
+                whole_out(hm, &hs);
+                let ng = hm.ng.as_mut().unwrap();
+                ng.apply(w, &h, hashed.as_deref().unwrap_or(tokens), pos0 as usize, &mut hm.res)?;
+                whole_in(hm, &mut hs);
+            }
+            if !is_rec {
+                // TORC_NPU_PIPE_ATT=1 (off by default): an attention layer runs its mixer for both
+                // halves, then A's experts, and owes B's to the next DeltaNet layer, run while A's graph is on the NPU
+                static ATT_OWE: std::sync::LazyLock<bool> =
+                    std::sync::LazyLock::new(|| crate::switches::on("TORC_NPU_PIPE_ATT"));
+                let owe = *ATT_OWE && !ng_here && matches!(layers[l].mixer, Mixer::Attn(..));
+                {
+                    // both halves together, as hc_layers
+                    whole_out(hm, &hs);
+                    let ly = &mut layers[l];
+                    let lh = ly.hc.as_ref().unwrap();
+                    for part in 0..if owe || unread { 1 } else { 2 } {
+                        crate::hc::hc_mix(w, &h, &lh.mix[part], &hm.res, 0, n, &mut xn, &mut hm.bufs);
+                        crate::hc::prep(dm, &mut xn, xq.view_mut(), n);
+                        x.fill(0.0);
+                        if part == 1 {
+                            crate::moe::moe_tokens(w, &ly.moe, &xn, xq.view(), &mut x, n)?;
+                        } else if let Mixer::Attn(a, kv) = &mut ly.mixer {
+                            let pos4 = block_planes.as_deref();
+                            crate::attn::qsa_prepare(w, &h, a, kv, &xn, n, pos0, planes);
+                            crate::attn::attn_block(w, &h, a, eng, kv, pos0, pos4, &xn, xq.view(), &mut x, n)?;
+                        }
+                        crate::hc::combine(&h, &mut hm.res, &x, &hm.bufs.inj, n);
+                    }
+                    whole_in(hm, &mut hs);
+                }
+                if owe && !unread {
+                    mix(layers, &mut hs, 0, l, 1);
+                    experts(layers, &mut hs, 0, l)?;
+                    owed = Some((l, false));
+                }
+                lap.lap(4);
+                continue;
+            }
+            let parts = {
+                let lh = layers[l].hc.as_ref().unwrap();
+                hcl.then(|| lh.mix[0].npu_parts(w).zip(lh.mix[1].npu_parts(w))).flatten()
+            };
+            if let Some((p0, p1)) = parts {
+                // B's owed mix when it was not made by a layer graph (after an attention layer), while the NPU is free
+                if let Some((lo, false)) = owed {
+                    mix(layers, &mut hs, 1, lo, 1);
+                    owed = Some((lo, true));
+                }
+                for k in 0..2 {
+                    let (r0, r1) = rows[k];
+                    let nh = r1 - r0;
+                    // the router's and the shared expert's matrices by their mapped addresses (0: none)
+                    let ml = layers[l].moe.layer;
+                    let adr = |name: &str| w.layer(ml, name).map_or(0, |t| t.data.as_ptr() as usize);
+                    let dense_adr = moe_on.then(|| {
+                        (
+                            adr("ffn_gate_inp.weight"),
+                            [adr("ffn_gate_shexp.weight"), adr("ffn_up_shexp.weight"), adr("ffn_down_shexp.weight")],
+                        )
+                    });
+                    let mut with_dense = dense_adr.is_some();
+                    // the other half's experts meanwhile: B's owed ones while A's graph runs, A's of this layer while
+                    // B's does; with TORC_NPU_LAYER=hot their hot pairs go with this graph
+                    let other =
+                        if k == 0 { owed.map(|(lo, _)| (1usize, lo)) } else { (!unread).then_some((0usize, l)) };
+                    let mut plan = other.and_then(|(j, lj)| hot_plan(layers, &hs, j, lj));
+                    let mut tries = 0;
+                    let started = loop {
+                        tries += 1;
+                        let hf = &mut hs[k];
+                        hf.bufs.inj.resize(nh * hc, 0.0);
+                        let Mixer::Rec(r, st) = &mut layers[l].mixer else { unreachable!() };
+                        let dense = dense_adr
+                            .filter(|_| with_dense)
+                            .map(|(ra, sa)| (ra, &mut hf.logits[..], sa, &mut hf.shared[..]));
+                        let (res_out, mixed1) = match &mut hf.next {
+                            Some((r, x)) => (Some(r.as_mut_ptr()), &mut x[..]),
+                            None => (None, &mut hf.xn[..]),
+                        };
+                        // SAFETY: the half's streams, mix, inject, logits and shared rows are not touched until the
+                        // finish below
+                        let ok = unsafe {
+                            crate::rec::rec_hcl_begin(
+                                w,
+                                &h,
+                                r,
+                                st,
+                                p0,
+                                p1,
+                                &mut hf.res,
+                                res_out,
+                                mixed1,
+                                &mut hf.bufs.inj,
+                                nh,
+                                dense,
+                            )?
+                        };
+                        if ok || !with_dense {
+                            break ok;
+                        }
+                        // the NPU lacks the router or the shared expert: the graph without them, and without the staged
+                        // groups, which that begin may not have taken (the plan they write into is dropped below)
+                        crate::npu::unstage();
+                        with_dense = false;
+                    };
+                    // the staged groups went with the first try's graph, or with none
+                    crate::npu::unstage();
+                    if !started {
+                        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!(
+                                "npu: a DeltaNet layer graph did not start (layer {l}, half {k}, rows {nh}, groups staged {})",
+                                plan.as_ref().map_or(0, |p| p.groups.len())
+                            );
+                        }
+                    }
+                    if !started || tries > 1 {
+                        plan = None;
+                    }
+                    // (as at an attention layer: an error waits for the graph)
+                    let graph = started.then(crate::npu::layer_started);
+                    lap.lap(0);
+                    if k == 0 {
+                        owed = None;
+                    }
+                    if let Some((j, lj)) = other {
+                        other_cpu(layers, &mut hs, j, lj, plan.as_ref())?;
+                    }
+                    lap.lap(1);
+                    let done = graph.is_some_and(crate::rec::rec_npu_finish_hcl);
+                    after(&mut hs, k, done);
+                    lap.lap(2);
+                    if let Some((j, lj)) = other {
+                        other_end(layers, &mut hs, j, lj, plan.as_ref(), done)?;
+                    }
+                    if done {
+                        let hf = &mut hs[k];
+                        crate::hc::prep(dm, &mut hf.xn, hf.xq.view_mut(), nh);
+                        hf.x.fill(0.0);
+                        hf.pre = with_dense;
+                    } else {
+                        // the CPU's steps for this half: its mix, the layer, the combine, the experts' mix
+                        mix(layers, &mut hs, k, l, 0);
+                        {
+                            let Mixer::Rec(r, st) = &mut layers[l].mixer else { unreachable!() };
+                            let hf = &mut hs[k];
+                            crate::rec::rec_block(w, &h, r, st, &hf.xn, hf.xq.view(), &mut hf.x, nh)?;
+                        }
+                        combine(&mut hs, k);
+                        mix(layers, &mut hs, k, l, 1);
+                    }
+                    lap.lap(3);
+                }
+                owed = Some((l, true));
+                continue;
+            }
+            // A's mix for the mixer, and B's for the experts it owes, while the NPU is free
+            mix(layers, &mut hs, 0, l, 0);
+            if let Some((lo, false)) = owed {
+                mix(layers, &mut hs, 1, lo, 1);
+                owed = Some((lo, true));
+            }
+            // A's DeltaNet layer on the NPU, B's owed experts on the CPU meanwhile
+            let started = {
+                let Mixer::Rec(r, st) = &mut layers[l].mixer else { unreachable!() };
+                crate::rec::rec_npu_begin(w, &h, r, st, &hs[0].xn, m)?
+            };
+            if let Some((lo, _)) = owed.take() {
+                experts(layers, &mut hs, 1, lo)?;
+            }
+            {
+                let Mixer::Rec(r, st) = &mut layers[l].mixer else { unreachable!() };
+                let ok = started.is_some_and(|p| crate::rec::rec_npu_finish(p, &mut hs[0].x));
+                if !ok {
+                    let hf = &mut hs[0];
+                    crate::rec::rec_block(w, &h, r, st, &hf.xn, hf.xq.view(), &mut hf.x, m)?;
+                }
+            }
+            combine(&mut hs, 0);
+            // B's mix for the mixer and A's for the experts, then B's DeltaNet layer on the NPU and A's experts
+            mix(layers, &mut hs, 1, l, 0);
+            mix(layers, &mut hs, 0, l, 1);
+            let started = {
+                let Mixer::Rec(r, st) = &mut layers[l].mixer else { unreachable!() };
+                crate::rec::rec_npu_begin(w, &h, r, st, &hs[1].xn, n - m)?
+            };
+            if !unread {
+                experts(layers, &mut hs, 0, l)?;
+            }
+            {
+                let Mixer::Rec(r, st) = &mut layers[l].mixer else { unreachable!() };
+                let ok = started.is_some_and(|p| crate::rec::rec_npu_finish(p, &mut hs[1].x));
+                if !ok {
+                    let hf = &mut hs[1];
+                    crate::rec::rec_block(w, &h, r, st, &hf.xn, hf.xq.view(), &mut hf.x, n - m)?;
+                }
+            }
+            combine(&mut hs, 1);
+            owed = Some((l, false));
+        }
+        if let Some((lo, ready)) = owed.take().filter(|_| !blind) {
+            if !ready {
+                mix(layers, &mut hs, 1, lo, 1);
+            }
+            experts(layers, &mut hs, 1, lo)?;
+        }
+        whole_out(hm, &hs);
+        prof.moe += t0.elapsed().as_secs_f64();
         Ok(())
     }
 
@@ -2331,9 +3208,17 @@ impl Model {
         let tm = std::time::Instant::now();
         {
             let first = if all { 0 } else { n - 1 };
-            crate::hc::hc_mix(w, &h, &hm.head, &hm.res, first, n, &mut xn, &mut hm.bufs);
-            for j in first..n {
-                kops::q8k_quantize_gg(&xn[j * dm..(j + 1) * dm], xq.sub_mut(j * nb..(j + 1) * nb));
+            if n == 1 && crate::hc::sweep_on() {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let res = &mut hm.res[..h.hc as usize * dm];
+                    crate::hc::mix_token(w, &h, &hm.head, res, None, &mut xn, xq.view_mut(), &mut hm.bufs);
+                }
+            } else {
+                crate::hc::hc_mix(w, &h, &hm.head, &hm.res, first, n, &mut xn, &mut hm.bufs);
+                for j in first..n {
+                    kops::q8k_quantize_gg(&xn[j * dm..(j + 1) * dm], xq.sub_mut(j * nb..(j + 1) * nb));
+                }
             }
             let out = w.head()?;
             if n - first == 1 {
@@ -2345,6 +3230,14 @@ impl Model {
         }
         Ok(())
     }
+}
+
+/// Why a picture with `deep` deepstack planes cannot be read at the split `s`: the planes stay on the main machine.
+fn deepstack_split(deep: usize, s: usize) -> String {
+    format!(
+        "a picture's deepstack planes join after the first {deep} layers, and this machine runs only {s}: set \
+         TORC_PIPE_SPLIT to {deep} or more"
+    )
 }
 
 /// TORC_HEAD_SPLIT=f (0 < f < 1; off by default): with the worker's layers pulled back, the fraction f
@@ -2387,6 +3280,9 @@ impl crate::pipe::Worker for Model {
     fn head_rows(&self, xq: Q8s, r0: usize, r1: usize) -> Result<Vec<f32>> {
         Model::head_rows(self, xq, r0, r1)
     }
+    fn set_planes(&mut self, planes: Option<Vec<[u32; 4]>>) -> Result<()> {
+        Model::set_planes(self, planes)
+    }
     fn hc_back(
         &mut self,
         tokens: &[u32],
@@ -2414,3 +3310,22 @@ impl crate::pipe::Worker for Model {
         }
     }
 }
+
+/// `from` copied to `to`, over the pool.
+fn copy_rows(from: &[f32], to: &mut [f32]) {
+    const PIECE: usize = 64 << 10;
+    let (n, tp) = (from.len(), crate::pool::SyncPtr::new(&mut to[..from.len()]));
+    crate::pool::par_for(n.div_ceil(PIECE), &|i| {
+        let a = i * PIECE;
+        let k = PIECE.min(n - a);
+        // SAFETY: item i owns its piece
+        unsafe { tp.slice(a, k) }.copy_from_slice(&from[a..a + k]);
+    });
+}
+
+/// The time spent in each step of hc_layers_pipe (TORC_PROF=1; torc-run prints them as "npu pipe"): starting a layer
+/// graph, the other half's experts meanwhile, waiting for the graph, the half's prep (or its CPU steps), and an
+/// attention layer (both halves).
+pub static PIPE_NS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+pub const PIPE_PHASES: [&str; 7] =
+    ["start", "other experts", "wait", "prep", "attention layer", "att front", "att cells+mask"];

@@ -78,8 +78,9 @@ pub fn rope_row(cs: &mut [f32], sn: &mut [f32], pos: u32, n_rot: u32, base: f32)
 
 /// The RoPE table for a token whose position has four planes (temporal, height, width, spare): pair `i` of the n_rot/2
 /// pairs takes the plane its section names, so sections {11, 11, 10, 0} puts pairs 0..11 on plane 0, 11..22 on plane 1
-/// and 22..32 on plane 2. Every other expression is rope_row's, so four equal planes give the same bits, and a text run
-/// over this path and a text run over rope_row cannot differ.
+/// and 22..32 on plane 2. This is Qwen2 VL's layout (llama.cpp's MROPE); every model with a picture here so far is
+/// trained with the other one, rope_row_interleaved. Every other expression is rope_row's, so four equal planes give
+/// the same bits, and a text run over this path and a text run over rope_row cannot differ.
 pub fn rope_row_sections(cs: &mut [f32], sn: &mut [f32], pos: [u32; 4], n_rot: u32, base: f32, sections: &[u32; 4]) {
     // where each plane's pairs end: pair i is on the first plane whose edge is above i
     let mut edge = [0u32; 4];
@@ -98,6 +99,30 @@ pub fn rope_row_sections(cs: &mut [f32], sn: &mut [f32], pos: [u32; 4], n_rot: u
         } else {
             3
         };
+        let theta = pos[p] as f32 * base.powf(-2.0 * i as f32 / n_rot as f32);
+        cs[i] = theta.cos();
+        sn[i] = theta.sin();
+    }
+}
+
+/// The plane of pair `i` when the sections are interleaved: pairs go temporal, height, width in turn, each until its
+/// section has run out, and what is left over is the spare plane's.
+fn interleaved_plane(i: u32, sections: &[u32; 4]) -> usize {
+    let p = (i % 3) as usize;
+    if i < 3 * sections[p] { p } else { 3 }
+}
+
+/// Whether interleaving gives every pair one of the three planes a picture sets, none the spare one.
+pub fn interleaves(sections: &[u32; 4], n_rot: u32) -> bool {
+    (0..n_rot / 2).all(|i| interleaved_plane(i, sections) < 3)
+}
+
+/// rope_row_sections for a model trained with the sections interleaved over the pairs (t, h, w, t, h, w, ..) instead of
+/// laid one after another: llama.cpp's IMROPE. Here too four equal planes give rope_row's bits. What the pairs left
+/// over take is the caller's fourth position (attn::rope_table).
+pub fn rope_row_interleaved(cs: &mut [f32], sn: &mut [f32], pos: [u32; 4], n_rot: u32, base: f32, sections: &[u32; 4]) {
+    for i in 0..(n_rot / 2) as usize {
+        let p = interleaved_plane(i as u32, sections);
         let theta = pos[p] as f32 * base.powf(-2.0 * i as f32 / n_rot as f32);
         cs[i] = theta.cos();
         sn[i] = theta.sin();
@@ -204,6 +229,74 @@ mod tests {
             assert_eq!(b[i], theta.cos(), "pair {i} takes the wrong plane");
             assert_eq!(sb[i], theta.sin(), "pair {i} takes the wrong plane");
         }
+    }
+
+    /// The interleaved layout: equal planes give rope_row's bits, and with {11, 11, 10, 0} pair i takes plane i % 3 (32
+    /// pairs: 11 temporal, 11 height, 10 width, none spare). Sections that run out early leave the spare plane pairs.
+    #[test]
+    fn an_interleaved_rope_deals_the_pairs_out_in_turn() {
+        let (n_rot, base, sec) = (64u32, 1e7f32, [11u32, 11, 10, 0]);
+        let (mut a, mut b, mut sa, mut sb) = (vec![0.0f32; 32], vec![0.0f32; 32], vec![0.0f32; 32], vec![0.0f32; 32]);
+        for pos in [0u32, 1, 7, 4096, 131072] {
+            rope_row(&mut a, &mut sa, pos, n_rot, base);
+            rope_row_interleaved(&mut b, &mut sb, [pos; 4], n_rot, base, &sec);
+            assert_eq!(a, b, "cos at position {pos}");
+            assert_eq!(sa, sb, "sin at position {pos}");
+        }
+        let pos = [5u32, 9, 13, 0];
+        rope_row_interleaved(&mut b, &mut sb, pos, n_rot, base, &sec);
+        for i in 0..32usize {
+            let theta = pos[i % 3] as f32 * base.powf(-2.0 * i as f32 / n_rot as f32);
+            assert_eq!((b[i], sb[i]), (theta.cos(), theta.sin()), "pair {i} takes the wrong plane");
+        }
+        assert!(interleaves(&sec, n_rot));
+        assert!(!interleaves(&[0; 4], n_rot));
+        let spare: Vec<u32> = (0..64).filter(|&i| interleaved_plane(i, &[24, 20, 20, 0]) == 3).collect();
+        assert_eq!(spare, [61, 62]);
+    }
+
+    /// llama.cpp's rule for pair `i`, branch for branch (ggml-cpu/ops.cpp, ggml_mrope_cache_init with is_imrope); 3 is
+    /// its fourth position, theta_e.
+    fn llama_cpp_plane(i: u32, s: &[u32; 4]) -> usize {
+        let sector = i % s.iter().sum::<u32>();
+        if sector % 3 == 1 && sector < 3 * s[1] {
+            1
+        } else if sector % 3 == 2 && sector < 3 * s[2] {
+            2
+        } else if sector.is_multiple_of(3) && sector < 3 * s[0] {
+            0
+        } else {
+            3
+        }
+    }
+
+    /// The plane of every pair, by llama.cpp's rule and written out (t: temporal, h: height, w: width, -: the spare),
+    /// for the sections the models that read pictures declare. Each pair keeps its own frequency whatever its plane.
+    fn pairs_are(sections: [u32; 4], n_rot: u32, want: &str) {
+        let (pos, base) = ([5u32, 9, 13, 0], 1e7f32);
+        let half = (n_rot / 2) as usize;
+        assert_eq!(want.len(), half);
+        let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
+        rope_row_interleaved(&mut cs, &mut sn, pos, n_rot, base, &sections);
+        let (mut c, mut s) = (vec![0.0f32; half], vec![0.0f32; half]);
+        for (i, name) in want.chars().enumerate() {
+            let plane = "thw-".find(name).unwrap();
+            assert_eq!(llama_cpp_plane(i as u32, &sections), plane, "pair {i}: not what llama.cpp gives");
+            rope_row(&mut c, &mut s, pos[plane], n_rot, base);
+            assert_eq!((cs[i], sn[i]), (c[i], s[i]), "pair {i} takes the wrong plane");
+        }
+    }
+
+    /// Qwen3.5, Qwen3.6 and Qwen4: 32 pairs, dealt out in turn to the end.
+    #[test]
+    fn qwen35_pairs_are_llama_cpps() {
+        pairs_are([11, 11, 10, 0], 64, "thwthwthwthwthwthwthwthwthwthwth");
+    }
+
+    /// Qwen3 VL: 64 pairs. Height and width run out after 20 each, so pairs 61 and 62 are the spare plane's.
+    #[test]
+    fn qwen3vl_pairs_are_llama_cpps() {
+        pairs_are([24, 20, 20, 0], 128, &("thw".repeat(20) + "t--t"));
     }
 
     /// top_k against selecting from every pair and sorting: the same pairs in the same order, with k on both sides of

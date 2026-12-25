@@ -10,42 +10,43 @@ vary. [RESULTS.md](RESULTS.md) explains how to measure your own machine and cont
 All values were measured through `torc-server`, warm (the first request, which may be slower, thrown away), with the
 server's own timings, 128-token replies (1,024 at 32k and up, except on the laptop) and the texts in `tools/bench/`.
 Each figure is the median of several warm requests (the 128k figures are single requests). NPU rows are from the
-second session on, once the NPU has its usage file. llama.cpp is shown on the CPU only, as a
+second session on, once the NPU has its usage file (Qwen4 has needed none since 0.1.18: its first session is as fast). llama.cpp is shown on the CPU only, as a
 like-for-like comparison: ToRc does not put experts on the GPU yet (it is on the roadmap), and its GPU tier is
 configured to take a share of a long prompt's attention only. The two-machine tables for the Snapdragons are ToRc only,
 since llama.cpp's RPC is not a directly comparable setup. Write speed will depend on how predictable the reply is:
 code, prose and so on will produce different speeds.
 
-Modes (0.1.16): a **CPU** row is the default, bit-exact mode (the same answers as 0.1.15 bit for bit), not fast mode.
+Modes: a **CPU** row is the default, bit-exact mode (the same answers as the release before it, bit for bit), not fast
+mode.
 A **fast mode** row has `TORC_CPU_FAST=1` (the Fast mode switch on the app's Load screen): on ARM, Qwen4's attention
 and indexer score in 8-bit integers and its mixers read their input at 8 bits, a rounding-level change (on x86 only
 the indexer changes). An **NPU** row has the NPU on, which
 is not bit-exact either: against Qwen's own BF16 weights on a 4,096-token text the GSQ file measures a KL divergence
-of 0.372 on the CPU, 0.378 with the NPU on and 0.382 in fast mode (one text, one file). Qwen4 files write with their
+of 0.372 on the CPU, 0.382 with the NPU on and 0.382 in fast mode (one text, one file). Qwen4 files write with their
 own draft block on (it checks every drafted token, so the default mode's replies are the same text as without it).
 A **drafts off** row has `TORC_MTP=0`: the prompt reads a little faster, because the draft block no longer reads it
 too, and the reply writes slower.
 
 The **Version** column is the ToRc release each row was measured with. Rows from an earlier release have not been
-measured again since; the models at the top of this page were measured with 0.1.16. A llama.cpp row gives the date
+measured again since; most Snapdragon rows of the Qwen4 files were measured with 0.1.18. A llama.cpp row gives the date
 it was measured instead. A cell with "-" is a size that was not measured for that row.
 
 ## Qwen4-35B-A3B GSQ-RCO (IQ3_XXS)
 
-ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF (experts IQ2_XXS, IQ3_XXS and IQ3_S, attention K and V in BF16), converted with
+ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF (experts mostly IQ3_S and IQ2_S, attention K and V in BF16), converted with
 `torc convert-gguf`. Tuned with Auto-tune.
 
 **One Snapdragon X mini PC: X1-26-100 (8 Oryon cores), 32 GB, Hexagon NPU, Adreno X1-45**
 
 | | short | 1k | 4k | 8k | 16k | 32k | Version |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| CPU | 99.7 / 25.7 | 103 / 30.9 | 98.1 / 32.5 | 94.7 / 28.8 | 91.0 / 33.9 | 86.5 / 24.1 | ToRc 0.1.16 |
+| CPU + NPU | 382 / 27.6 | 436 / 33.8 | 485 / 32.4 | 462 / 29.7 | 420 / 33.1 | 344 / 26.9 | ToRc 0.1.18 |
+| CPU | 112 / 26.2 | 113 / 31.0 | 106 / 35.7 | 102 / 27.8 | 98.4 / 31.3 | 91.0 / 24.0 | ToRc 0.1.18 |
 | CPU, drafts off | 102 / 25.2 | 104 / 25.2 | 99.3 / 24.3 | 96.4 / 24.1 | 93.2 / 23.8 | 87.9 / 22.7 | ToRc 0.1.16 |
-| CPU, fast mode | 109 / 26.5 | 113 / 29.5 | 110 / 37.5 | 109 / 29.2 | 108 / 33.3 | 108 / 24.1 | ToRc 0.1.16 |
-| CPU + NPU | 223 / 24.7 | 248 / 32.0 | 250 / 28.2 | 234 / 27.2 | 249 / 30.7 | 244 / 24.5 | ToRc 0.1.16 |
-| CPU + NPU, drafts off | 246 / 24.7 | 262 / 24.9 | 263 / 22.3 | 237 / 23.0 | 255 / 22.6 | 247 / 22.5 | ToRc 0.1.16 |
-| CPU + NPU, fast mode | 223 / 26.2 | 240 / 35.5 | 247 / 33.5 | 230 / 26.5 | 246 / 34.7 | 242 / 27.5 | ToRc 0.1.16 |
+| CPU, fast mode | 123 / 29.0 | 126 / 37.7 | 122 / 40.2 | 122 / 32.0 | 120 / 32.3 | 119 / 26.9 | ToRc 0.1.18 |
 | llama.cpp (CPU, 8 threads) | 49.8 / 20.7 | 50.0 / 20.4 | 48.9 / 19.0 | 47.2 / 18.1 | 44.5 / 17.0 | 39.9 / 16.9 | llama.cpp, 11 Dec |
+
+With the NPU a 64k prompt reads at 314 and writes at 24.5 (ToRc 0.1.18, two runs).
 
 **Two Snapdragon X mini PCs over USB4: the same, 32 GB each**
 
@@ -53,9 +54,7 @@ ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF (experts IQ2_XXS, IQ3_XXS and IQ3_S, attentio
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | CPU | 131 / 31.2 | 153 / 43.1 | 170 / 40.0 | 168 / 37.9 | 165 / 38.8 | 156 / 30.4 | ToRc 0.1.16 |
 | CPU, fast mode | 143 / 34.5 | 172 / 40.4 | 191 / 41.5 | 194 / 37.5 | 194 / 39.9 | 193 / 32.4 | ToRc 0.1.16 |
-| CPU + NPU | 264 / 34.1 | 266 / 37.7 | 397 / 40.1 | 391 / 38.7 | 423 / 29.9 | 414 / 32.7 | ToRc 0.1.16 |
-| CPU + NPU, fast mode | 243 / 22.4 | 252 / 21.2 | 375 / 39.6 | 394 / 37.3 | 384 / 25.4 | 415 / 31.8 | ToRc 0.1.16 |
-| CPU + NPU, drafts off | 266 / 25.1 | 314 / 24.7 | 405 / 23.2 | 400 / 23.6 | 428 / 23.5 | 406 / 22.5 | ToRc 0.1.16 |
+| CPU + NPU | 383 / 41.0 | 458 / 45.0 | 635 / 41.4 | 714 / 37.4 | 718 / 40.7 | 627 / 32.0 | ToRc 0.1.18 |
 | CPU, drafts off | 130 / 24.8 | 162 / 25.2 | 173 / 24.2 | 169 / 24.3 | 167 / 22.1 | 158 / 23.1 | ToRc 0.1.16 |
 
 Two conversations at once on the pair (`TORC_SLOTS=2`, two 512-token code replies at the same time), tokens per
@@ -63,10 +62,20 @@ second written between them. By the clock (1,024 tokens over the time both took)
 56.5 with the NPU on. Each conversation's own speed added together: 61.1, 67.0 and 59.8. Medians of two runs, ToRc
 0.1.16. The same test on 0.1.15, the same day: 51.0 by the clock, 51.4 added together.
 
+**Laptop: Snapdragon X2 Elite X2E-88-100 (12 + 6 cores), 32 GB, Hexagon NPU**
+
+On mains, Windows' power mode at Best performance, five runs a size with the NPU and two without. ToRc uses the 12 faster cores.
+
+| | short | 1k | 4k | 8k | 16k | 32k | Version |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU + NPU | 522 / 37.4 | 620 / 48.6 | 762 / 46.8 | 682 / 38.8 | 619 / 38.1 | 564 / 27.9 | ToRc 0.1.18 |
+| CPU | 144 / 30.0 | 148 / 43.1 | 140 / 39.8 | - | 131 / 40.6 | - | ToRc 0.1.18 |
+
 **Workstation: Core i9-13900K (8P + 16E), 96 GB DDR5-6000**
 
 | | short | 1k | 4k | 8k | 16k | 32k | Version |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU, 16 threads | - | 125 / 31.2 | 126 / 29.7 | - | 119 / 20.4 | - | ToRc 0.1.18 |
 | CPU, 16 threads | 112 / 22.6 | 120 / 29.0 | 117 / 29.5 | 113 / 24.1 | 108 / 22.5 | 102 / 20.4 | ToRc 0.1.16 |
 | llama.cpp (CPU, 16 threads) | 97.8 / 20.4 | 99.1 / 20.1 | 97.4 / 19.2 | 92.6 / 18.5 | 85.8 / 18.1 | 74.5 / 17.7 | llama.cpp, 11 Dec |
 
@@ -87,19 +96,29 @@ already the best it found, the rows are the same as untuned).
 
 | | short | 1k | 4k | 8k | 16k | 32k | Version |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| CPU | 92.1 / 25.0 | 93.7 / 24.9 | 88.9 / 23.8 | 86.9 / 23.7 | 83.6 / 23.3 | 79.8 / 22.7 | ToRc 0.1.16 |
-| CPU, fast mode | 95.4 / 25.2 | 97.7 / 25.3 | 94.9 / 22.6 | 94.5 / 23.3 | 93.5 / 23.1 | 92.6 / 22.6 | ToRc 0.1.16 |
-| CPU + NPU | 180 / 24.9 | 185 / 24.8 | 178 / 23.1 | 176 / 23.0 | 172 / 22.1 | 168 / 22.4 | ToRc 0.1.16 |
+| CPU + NPU | 430 / 23.2 | 488 / 23.3 | 537 / 21.6 | 511 / 21.2 | 452 / 21.2 | 355 / 20.7 | ToRc 0.1.18 |
+| CPU | 120 / 25.8 | 121 / 25.9 | 114 / 24.7 | 109 / 24.6 | 106 / 24.2 | 99.2 / 23.2 | ToRc 0.1.18 |
+| CPU, fast mode | 126 / 26.5 | 127 / 26.5 | 124 / 24.7 | 123 / 24.4 | 122 / 24.3 | 121 / 23.7 | ToRc 0.1.18 |
 | CPU + GPU (Adreno X1-45) | 90.0 / 24.3 | 91.8 / 24.6 | 86.6 / 24.2 | 84.5 / 23.9 | 80.2 / 23.3 | 75.1 / 21.9 | ToRc 0.1.12 |
-| CPU + NPU + GPU (Adreno X1-45) | 99.4 / 24.8 | 101 / 25.0 | 94.6 / 23.8 | 91.6 / 23.4 | 87.3 / 23.0 | 81.3 / 21.7 | ToRc 0.1.12 |
 | llama.cpp (CPU, 8 threads) | 79.0 / 18.9 | 87.7 / 19.8 | 88.2 / 19.3 | 84.0 / 18.0 | 76.0 / 16.5 | 63.6 / 17.1 | llama.cpp, 6 Dec |
+
+With the NPU a 64k prompt reads at 352 and writes at 22.5 (ToRc 0.1.18, two runs).
 
 **Two Snapdragon X mini PCs over USB4: the same, 32 GB each**
 
 | | short | 1k | 4k | 8k | 16k | 32k | Version |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | CPU | 142 / 22.9 | 156 / 23.0 | 159 / 21.5 | 156 / 21.3 | 147 / 21.1 | 138 / 19.8 | ToRc 0.1.12 |
-| CPU + NPU | 153 / 23.1 | 165 / 22.6 | 174 / 22.2 | 169 / 21.9 | 160 / 21.0 | 149 / 20.2 | ToRc 0.1.12 |
+| CPU + NPU | 316 / 22.8 | 403 / 22.9 | 680 / 21.3 | 770 / 21.0 | 757 / 20.9 | 657 / 20.5 | ToRc 0.1.18 |
+
+**Laptop: Snapdragon X2 Elite X2E-88-100 (12 + 6 cores), 32 GB, Hexagon NPU**
+
+On mains, Windows' power mode at Best performance, five runs a size with the NPU and two without.
+
+| | short | 1k | 4k | 8k | 16k | 32k | Version |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU + NPU | 464 / 25.6 | 567 / 25.5 | 710 / 23.7 | 690 / 24.3 | 655 / 22.5 | 550 / 21.9 | ToRc 0.1.18 |
+| CPU | 127 / 25.7 | 138 / 24.9 | 128 / 24.4 | - | 120 / 24.2 | - | ToRc 0.1.18 |
 
 **Laptop: Ryzen 7 7840HS (8 cores), 32 GB DDR5-5600, Radeon 780M (integrated), RTX 4070 Laptop 8 GB**
 
@@ -126,18 +145,16 @@ The 0.1.16 row was measured at 4k and 16k only. On the same day the released 0.1
 
 ## Qwen4-35B-A3B UD-IQ2_XXS
 
-Unsloth's UD-IQ2_XXS GGUF (two parts, 23.4 GB), converted with `torc convert-gguf`. Tuned with Auto-tune for each
-row (on the CPU it kept the defaults; with the NPU it chose blocks of 256). It needs 0.1.15 or later: 0.1.14 stops at
-the first token on this file.
+Unsloth's UD-IQ2_XXS GGUF (two parts, 23.4 GB), converted with `torc convert-gguf`, at the defaults. It needs 0.1.15 or
+later: 0.1.14 stops at the first token on this file.
 
 **One Snapdragon X mini PC: X1-26-100 (8 Oryon cores), 32 GB, Hexagon NPU, Adreno X1-45**
 
 | | short | 1k | 4k | 8k | 16k | 32k | Version |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| CPU | 85.2 / 29.0 | 86.8 / 31.7 | 83.1 / 32.5 | 80.6 / 28.7 | 77.6 / 25.2 | 74.2 / 23.7 | ToRc 0.1.16 |
+| CPU + NPU | 377 / 25.9 | 432 / 32.1 | 486 / 33.7 | 465 / 27.9 | 422 / 25.1 | 351 / 23.5 | ToRc 0.1.18 |
+| CPU | 98.3 / 24.4 | 100 / 30.8 | 89.7 / 31.7 | 91.0 / 27.3 | 90.1 / 29.0 | 84.9 / 22.5 | ToRc 0.1.18 |
 | CPU, fast mode | 85.3 / 26.2 | 86.9 / 31.0 | 85.1 / 27.4 | 84.8 / 27.8 | 84.3 / 25.7 | 83.6 / 22.4 | ToRc 0.1.16 |
-| CPU + NPU | 226 / 25.1 | 248 / 34.1 | 244 / 32.1 | 224 / 25.5 | 244 / 23.4 | 240 / 23.3 | ToRc 0.1.16 |
-| CPU + NPU, fast mode | 232 / 23.5 | 244 / 30.8 | 244 / 27.3 | 226 / 26.5 | 245 / 23.2 | 240 / 23.4 | ToRc 0.1.16 |
 
 **Workstation: Core i9-13900K (8P + 16E), 96 GB DDR5-6000**
 
@@ -187,7 +204,7 @@ file give no gain in writing, so the plain rows are the ones to compare.
 
 *The R9700 takes a share of attention only; the experts stay on the CPU.
 
-Measured again on 16 Dec 2026 beside the released 0.1.12 on the same setup, 4k and 16k: 0.1.16 reads 47-52 tok/s against
+Beside the released 0.1.12 on the same day and setup, at 4k and 16k, 0.1.16 reads 47-52 tok/s against
 0.1.12's 46-47 and writes 9.1-9.8 against 8.6-9.3, so the 0.1.12 rows above reflect a faster day for this machine.
 
 **Laptop: Ryzen 7 7840HS (8 cores), 32 GB DDR5-5600**
@@ -272,6 +289,8 @@ there is none at 32k. On the 13900K, llama.cpp was measured to 8k only.
 
 | | short | 1k | 4k | 8k | 16k | 32k | 128k | Version |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU + NPU | 331 / 45.0 | 330 / 53.3 | 302 / 48.4 | 243 / 51.7 | 193 / 36.3 | 125 / 26.7 | - | ToRc 0.1.18 |
+| CPU | 205 / 45.8 | 211 / 52.9 | 194 / 47.3 | 168 / 48.0 | 139 / 36.6 | 102 / 26.7 | - | ToRc 0.1.18 |
 | CPU | 169 / 54 | 173 / 63 | 156 / 53 | 134 / 56 | 117 / 38 | 96 / 29 | 39.8 / 12.4 | ToRc 0.1.4 |
 | CPU + NPU | 316 / 52 | 312 / 61.2 | 283 / 57 | 229 / 54.5 | 187 / 45 | 127 / 30 | 43.1 / 12.7 | ToRc 0.1.4 |
 | CPU + GPU (Adreno X1-45) | 181 / 54 | 179 / 60 | 163 / 53 | 151 / 55 | 131 / 44 | 108 / 30 | 45.2 / 12.5 | ToRc 0.1.4 |

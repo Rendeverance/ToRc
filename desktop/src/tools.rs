@@ -9,13 +9,17 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
 
 const PROTOCOL: &str = "2025-06-18";
 pub const CALL_SECONDS: u64 = 120;
+const PING_SECONDS: u64 = 3;
+/// What a call ended by Stop says in the chat, after "error: "
+const STOPPED: &str = "stopped before it finished";
 
 type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>>;
 
@@ -139,11 +143,11 @@ impl Server {
         if let Some(err) = child.stderr.take() {
             let (name, app) = (self.name.clone(), app.clone());
             std::thread::spawn(move || {
-                for line in BufReader::new(err).lines().map_while(Result::ok) {
+                crate::each_line(err, |line| {
                     if !line.trim().is_empty() {
                         let _ = app.emit("torc:log", format!("{name}: {line}\n"));
                     }
-                }
+                });
             });
         }
         self.link = Some(Link::Stdio { child: Arc::new(Mutex::new(child)), stdin, pending });
@@ -156,6 +160,7 @@ impl Server {
             json!({"protocolVersion": PROTOCOL, "capabilities": {},
                 "clientInfo": {"name": "torc", "version": env!("CARGO_PKG_VERSION")}}),
             30,
+            None,
         )?;
         if let Some(Link::Http { protocol, .. }) = &mut self.link {
             *protocol = Some(r["protocolVersion"].as_str().unwrap_or(PROTOCOL).to_string());
@@ -165,7 +170,7 @@ impl Server {
         let mut cursor: Option<String> = None;
         for _ in 0..20 {
             let p = cursor.as_ref().map_or(json!({}), |c| json!({"cursor": c}));
-            let t = self.request("tools/list", p, 30)?;
+            let t = self.request("tools/list", p, 30, None)?;
             tools.extend(t["tools"].as_array().cloned().unwrap_or_default());
             cursor = t["nextCursor"].as_str().map(str::to_string);
             if cursor.is_none() {
@@ -176,17 +181,22 @@ impl Server {
         Ok(())
     }
 
-    pub fn call(&mut self, tool: &str, args: &Value, secs: u64) -> Result<Value, String> {
+    /// Runs a tool. `stop`, once true, ends the wait for it (request).
+    pub fn call(&mut self, tool: &str, args: &Value, secs: u64, stop: Option<&AtomicBool>) -> Result<Value, String> {
         if self.state != "connected" {
             return Err(format!("{} is not connected", self.name));
         }
-        self.request("tools/call", json!({"name": tool, "arguments": args}), secs)
+        self.request("tools/call", json!({"name": tool, "arguments": args}), secs, stop)
     }
 
-    fn request(&mut self, method: &str, params: Value, secs: u64) -> Result<Value, String> {
+    /// One request and its answer. When `stop` turns true meanwhile, the server is told the request is cancelled (MCP's
+    /// own way to have it end the tool), and nothing waits for it any longer; an answer that still comes is dropped.
+    fn request(&mut self, method: &str, params: Value, secs: u64, stop: Option<&AtomicBool>) -> Result<Value, String> {
         let id = self.next;
         self.next += 1;
         let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": id, "reason": "the user pressed Stop"}});
         match self.link.as_mut().ok_or("not open")? {
             Link::Stdio { stdin, pending, .. } => {
                 let (tx, rx) = channel();
@@ -195,16 +205,37 @@ impl Server {
                     pending.lock().unwrap().remove(&id);
                     return Err("the server is not running".into());
                 }
-                match rx.recv_timeout(Duration::from_secs(secs)) {
-                    Ok(r) => r,
-                    Err(_) => {
+                match wait(&rx, secs, stop) {
+                    Wait::Answer(r) => r,
+                    Wait::Late => {
                         pending.lock().unwrap().remove(&id);
                         Err(format!("{method}: timed out"))
+                    }
+                    Wait::Stopped => {
+                        pending.lock().unwrap().remove(&id);
+                        let _ = writeln!(stdin.lock().unwrap(), "{cancel}");
+                        Err(STOPPED.into())
                     }
                 }
             }
             Link::Http { url, session, protocol } => {
-                let (r, sid) = http_post(url, session.as_deref(), protocol.as_deref(), &body, secs)?;
+                // on a thread of its own, which Stop leaves to end by itself
+                let post = |body: Value, secs: u64| {
+                    let (url, session, protocol) = (url.clone(), session.clone(), protocol.clone());
+                    let (tx, rx) = channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(http_post(&url, session.as_deref(), protocol.as_deref(), &body, secs));
+                    });
+                    rx
+                };
+                let (r, sid) = match wait(&post(body, secs), secs + 5, stop) {
+                    Wait::Answer(r) => r?,
+                    Wait::Late => return Err(format!("{method}: timed out")),
+                    Wait::Stopped => {
+                        post(cancel, 10);
+                        return Err(STOPPED.into());
+                    }
+                };
                 if sid.is_some() {
                     *session = sid;
                 }
@@ -231,6 +262,13 @@ impl Server {
         }
     }
 
+    /// Whether a server run from here is still so busy with a call that was stopped that it reads nothing else: it
+    /// answers a ping otherwise, if only to say it knows none. A server reached by its URL is not ours to end.
+    fn stuck(&mut self) -> bool {
+        matches!(self.link, Some(Link::Stdio { .. }))
+            && self.request("ping", json!({}), PING_SECONDS, None).is_err_and(|e| e == "ping: timed out")
+    }
+
     /// Stops the server: stdin closed, half a second to leave, then the whole process tree ended. An HTTP session
     /// is ended with a DELETE that gets two seconds.
     pub fn close(&mut self) {
@@ -255,6 +293,26 @@ impl Server {
         }
         self.state = "disconnected".into();
         self.tools.clear();
+    }
+}
+
+/// How the wait for an answer ended
+enum Wait<T> {
+    Answer(T),
+    Late,
+    Stopped,
+}
+
+/// Waits for an answer for `secs` at most, and no longer than a tenth of a second once `stop` is true.
+fn wait<T>(rx: &Receiver<T>, secs: u64, stop: Option<&AtomicBool>) -> Wait<T> {
+    let t0 = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(r) => return Wait::Answer(r),
+            Err(RecvTimeoutError::Timeout) if stop.is_some_and(|s| s.load(Ordering::SeqCst)) => return Wait::Stopped,
+            Err(RecvTimeoutError::Timeout) if t0.elapsed() < Duration::from_secs(secs) => {}
+            Err(_) => return Wait::Late,
+        }
     }
 }
 
@@ -377,7 +435,7 @@ impl Shell {
         let Some(tf) = servers.iter_mut().find(|sv| sv.name == "toolfunnel" && sv.state == "connected") else {
             return json!({"ok": false, "error": "ToolFunnel is not running"});
         };
-        match tf.call("toolfunnel_run_tool", &json!({"name": name, "args": args}), 60) {
+        match tf.call("toolfunnel_run_tool", &json!({"name": name, "args": args}), 60, None) {
             Ok(r) => {
                 let text = result_text(&r);
                 let bad = r["isError"] == true;
@@ -453,10 +511,38 @@ impl Shell {
         }
         let mut servers = self.servers.lock().unwrap();
         let sv = servers.iter_mut().find(|sv| sv.name == server)?;
-        Some(match sv.call(&tool, args, CALL_SECONDS) {
+        Some(match sv.call(&tool, args, CALL_SECONDS, Some(&self.stopped)) {
             Ok(r) => format!("{}{}", if r["isError"] == true { "error: " } else { "" }, result_text(&r)),
-            Err(e) => format!("error: {e}"),
+            Err(e) => {
+                if e == STOPPED {
+                    // on its own thread: the turn ends now
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        let shell = app.state::<Arc<Shell>>();
+                        shell.after_stop(&app, &server);
+                    });
+                }
+                format!("error: {e}")
+            }
         })
+    }
+
+    /// After a call that Stop ended: a server that took the cancel is left as it is. One that is stuck in the call
+    /// would hold up the next one and go on with this one, so it is ended, with every process it started, and started
+    /// again.
+    fn after_stop(&self, app: &AppHandle, server: &str) {
+        let stuck = {
+            let mut servers = self.servers.lock().unwrap();
+            let Some(sv) = servers.iter_mut().find(|sv| sv.name == server) else { return };
+            let stuck = sv.stuck();
+            if stuck {
+                sv.close();
+            }
+            stuck
+        };
+        if stuck {
+            self.sync(app);
+        }
     }
 
     /// Puts a call in front of the user and waits for their yes or no (or Stop, which is a no).
@@ -615,4 +701,25 @@ fn blocked_setup(server: &str, tool: &str, args: &Value, s: &Value) -> bool {
     }
     let name = args["name"].as_str().unwrap_or("").trim().to_lowercase();
     name.starts_with("tf_") && name != "tf_list" && s["agentSetup"] != true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Wait, wait};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    /// Stop ends the wait for a tool at once, an answer that is there is still taken, and without Stop it ends on time
+    #[test]
+    fn stop_ends_the_wait_for_a_tool() {
+        let stop = AtomicBool::new(true);
+        let (tx, rx) = channel::<u8>();
+        let t0 = Instant::now();
+        assert!(matches!(wait(&rx, 60, Some(&stop)), Wait::Stopped));
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert!(matches!(wait(&rx, 0, None), Wait::Late));
+        tx.send(7).unwrap();
+        assert!(matches!(wait(&rx, 60, Some(&stop)), Wait::Answer(7)));
+    }
 }
