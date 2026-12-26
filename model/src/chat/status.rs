@@ -41,126 +41,250 @@ fn nanos() -> u64 {
     CLOCK.elapsed().as_nanos().max(1) as u64
 }
 
-// A prompt being read: its tokens, how many of them are read, and the nanoseconds the reading has taken. Zero in all
-// three when no prompt is being read, so a monitor sees the end of a reply the same way it sees a server that has no
-// progress to report at all.
-static READ_TOKENS: AtomicUsize = AtomicUsize::new(0);
-static READ_DONE: AtomicUsize = AtomicUsize::new(0);
-static READ_NS: AtomicU64 = AtomicU64::new(0);
-// the rate of the block the engine last reported, held as a float's bits: a rate is a float, and an atomic that has
-// to carry one carries its bits
-static READ_RATE: AtomicU64 = AtomicU64::new(0);
-// when the engine last reported a block, so that the rate above can be shown with its age. A block of `TORC_BLOCK`
-// tokens at a long context takes minutes, and a number that has not moved for five of them is not a live speed
-// unless the page says how old it is
-static READ_RATE_NS: AtomicU64 = AtomicU64::new(0);
-// Where this prompt's first block ended: the tokens read at that point and the nanosecond it was reported. The block
-// that starts a prompt is also the one that pays for the machine coming back to the model - the pages of a mapped
-// file touched for the first time, a worker's graphs set up - and it yields nothing until it is over. An average
-// measured from before it says as much about that setup as about reading, and on a prompt nobody meant to be long
-// (an agent's overhead around two typed letters) that is most of the run. From the first block's end to here, both
-// the tokens and the seconds are measured.
-static READ_FROM_DONE: AtomicUsize = AtomicUsize::new(0);
-static READ_FROM_NS: AtomicU64 = AtomicU64::new(0);
-// the moment the engine last reported `done`. A finished prompt's span has to end on a moment the engine reported,
-// because its reply is written long after the reading stopped and the counters only go back to zero when the reply
-// ends - a span ending on `read_end` itself would quietly include the writing of the answer
-static READ_DONE_NS: AtomicU64 = AtomicU64::new(0);
-// What the reading of the last prompt cost after its first block ended: the tokens and the nanoseconds between the
-// first block's report and the engine's last one. A finished reply's record asks for the pair once, after the
-// counters below have gone back to zero; a prompt read in one block has no span, and 0 tokens says so.
-static LAST_READ_TOKENS: AtomicUsize = AtomicUsize::new(0);
-static LAST_READ_NS: AtomicU64 = AtomicU64::new(0);
-// How far inside the block being read the model has got: the layers of this forward pass that are done, and how many
-// it will run. A block is one pass over the layers, so this is the only progress inside a block that exists at all;
-// it says how far a block still has to go, which a token count cannot, and it is not a rate and never becomes one.
-static READ_LAYER: AtomicUsize = AtomicUsize::new(0);
-static READ_LAYERS: AtomicUsize = AtomicUsize::new(0);
+/// The most slots the live counters can tell apart. TORC_SLOTS past this folds together onto the same counters
+/// (the server still answers for every slot it runs; only these counters have a ceiling), and no real deployment
+/// reaches it: a slot costs a context's keys and values, and the model's memory runs out long before 64 do.
+pub const MAX_SLOTS: usize = 64;
 
-// A picture going through the vision tower. Nothing in the prompt counters moves while it runs: the tokens the
-// picture will become are not in the prompt yet, so a page that only knows those counters shows a request that has
-// been busy for five seconds and has read none of them. The tower is a pass over its own blocks, so it reports the
-// same shape of progress - which picture of how many, the patch rows it is running over, the language-model tokens
-// the picture will cost, and how far through its blocks it has got. All zero when no picture is being read, which is
-// how a page tells "no picture" from "at the tower's first block".
-static VIS_PICS: AtomicUsize = AtomicUsize::new(0);
-static VIS_AT: AtomicUsize = AtomicUsize::new(0);
-static VIS_PATCHES: AtomicUsize = AtomicUsize::new(0);
-static VIS_TOKENS: AtomicUsize = AtomicUsize::new(0);
-static VIS_LAYER: AtomicUsize = AtomicUsize::new(0);
-static VIS_LAYERS: AtomicUsize = AtomicUsize::new(0);
-// when this picture's turn at the tower started. A picture costs seconds and the pass inside it is measured in blocks
-// of its own, so a reader watching a stalled page wants the one number that says how long this has been going.
-static VIS_NS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// The slot this thread's engine work belongs to (set_slot; 0 unless set), the same shape as the pipe's lane:
+    /// a slot's thread names itself once where it starts, and everything it reports from then on belongs to it.
+    static SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// TORC_SLOTS: this thread reports for slot `i` from here on. Each slot's thread calls it once, where it takes its
+/// pipe lane; a thread that never calls it is slot 0, as a server without slots always was.
+pub fn set_slot(i: usize) {
+    SLOT.with(|s| s.set(i.min(MAX_SLOTS - 1)));
+}
+
+/// This thread's slot.
+fn cur() -> usize {
+    SLOT.with(|s| s.get())
+}
+
+/// Everything one slot's engine reports while it works: how far its prompt has been read, how far inside the block
+/// in flight it has got, where its picture is in the tower, and how its reply is going out. Zero in all of it
+/// between that slot's replies, which is how a monitor sees the end of a run - per slot, because with TORC_SLOTS
+/// several replies are in flight at once and one set of counters would mix them.
+struct Counters {
+    // A prompt being read: its tokens, how many of them are read, and the nanoseconds the reading has taken. Zero in
+    // all three when no prompt is being read, so a monitor sees the end of a reply the same way it sees a server
+    // that has no progress to report at all.
+    read_tokens: AtomicUsize,
+    read_done: AtomicUsize,
+    read_ns: AtomicU64,
+    // the rate of the block the engine last reported, held as a float's bits: a rate is a float, and an atomic that
+    // has to carry one carries its bits
+    read_rate: AtomicU64,
+    // when the engine last reported a block, so that the rate above can be shown with its age. A block of `TORC_BLOCK`
+    // tokens at a long context takes minutes, and a number that has not moved for five of them is not a live speed
+    // unless the page says how old it is
+    read_rate_ns: AtomicU64,
+    // Where this prompt's first block ended: the tokens read at that point and the nanosecond it was reported.
+    // The block that starts a prompt is also the one that pays for the machine coming back to the model - the
+    // pages of a mapped
+    // file touched for the first time, a worker's graphs set up - and it yields nothing until it is over. An average
+    // measured from before it says as much about that setup as about reading, and on a prompt nobody meant to be long
+    // (an agent's overhead around two typed letters) that is most of the run. From the first block's end to here, both
+    // the tokens and the seconds are measured.
+    read_from_done: AtomicUsize,
+    read_from_ns: AtomicU64,
+    // the moment the engine last reported `done`. A finished prompt's span has to end on a moment the engine reported,
+    // because its reply is written long after the reading stopped and the counters only go back to zero when the reply
+    // ends - a span ending on `read_end` itself would quietly include the writing of the answer
+    read_done_ns: AtomicU64,
+    // What the reading of the last prompt cost after its first block ended: the tokens and the nanoseconds between the
+    // first block's report and the engine's last one. A finished reply's record asks for the pair once, after the
+    // counters below have gone back to zero; a prompt read in one block has no span, and 0 tokens says so.
+    last_read_tokens: AtomicUsize,
+    last_read_ns: AtomicU64,
+    // How far inside the block being read the model has got: the layers of this forward pass that are done, and
+    // how many it will run. A block is one pass over the layers, so this is the only progress inside a block that
+    // exists at all; it says how far a block still has to go, which a token count cannot, and it is not a rate
+    // and never becomes one.
+    read_layer: AtomicUsize,
+    read_layers: AtomicUsize,
+    // A picture going through the vision tower. Nothing in the prompt counters moves while it runs: the tokens the
+    // picture will become are not in the prompt yet, so a page that only knows those counters shows a request that has
+    // been busy for five seconds and has read none of them. The tower is a pass over its own blocks, so it reports the
+    // same shape of progress. All zero when no picture is being read, which is how a page tells "no picture" from "at
+    // the tower's first block".
+    vis_pics: AtomicUsize,
+    vis_at: AtomicUsize,
+    vis_patches: AtomicUsize,
+    vis_tokens: AtomicUsize,
+    vis_layer: AtomicUsize,
+    vis_layers: AtomicUsize,
+    // when this picture's turn at the tower started
+    vis_ns: AtomicU64,
+    // A reply being written: the nanoseconds since its first token, which with the tokens written since is the same
+    // average the engine prints for itself
+    write_ns: AtomicU64,
+    // the stamps of the tokens written in the last seconds of it (see WRITE_WINDOW_NS), made on first use
+    stamps: OnceLock<Mutex<VecDeque<u64>>>,
+}
+
+impl Counters {
+    const fn new() -> Counters {
+        Counters {
+            read_tokens: AtomicUsize::new(0),
+            read_done: AtomicUsize::new(0),
+            read_ns: AtomicU64::new(0),
+            read_rate: AtomicU64::new(0),
+            read_rate_ns: AtomicU64::new(0),
+            read_from_done: AtomicUsize::new(0),
+            read_from_ns: AtomicU64::new(0),
+            read_done_ns: AtomicU64::new(0),
+            last_read_tokens: AtomicUsize::new(0),
+            last_read_ns: AtomicU64::new(0),
+            read_layer: AtomicUsize::new(0),
+            read_layers: AtomicUsize::new(0),
+            vis_pics: AtomicUsize::new(0),
+            vis_at: AtomicUsize::new(0),
+            vis_patches: AtomicUsize::new(0),
+            vis_tokens: AtomicUsize::new(0),
+            vis_layer: AtomicUsize::new(0),
+            vis_layers: AtomicUsize::new(0),
+            vis_ns: AtomicU64::new(0),
+            write_ns: AtomicU64::new(0),
+            stamps: OnceLock::new(),
+        }
+    }
+
+    /// This slot's stamp window, made on first use.
+    fn stamps(&self) -> &Mutex<VecDeque<u64>> {
+        self.stamps.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)))
+    }
+}
+
+/// One set of counters per slot, made when the process starts. A report without a slot number belongs to `cur()`,
+/// which is this thread's slot; the server asks for a named slot's with the `_at` functions.
+static SLOTS: [Counters; MAX_SLOTS] = [const { Counters::new() }; MAX_SLOTS];
+
+fn counters(i: usize) -> &'static Counters {
+    &SLOTS[i.min(MAX_SLOTS - 1)]
+}
+
+/// The slot the engine is reading for: every read-side report - a picture entering the tower, a prompt beginning,
+/// the tokens or the rate of a block - names its slot, and the newest name is the reader the page's reading tile
+/// follows. Read and write get a pointer each because under TORC_SLOTS the two are usually different
+/// conversations: a writer names itself once per token while a reader names itself once per block, so one shared
+/// "last report" pointer would be the writer's almost always, and the reading tile would sit at zero while the
+/// engine was plainly reading.
+static READER: AtomicUsize = AtomicUsize::new(0);
+
+/// The slot the engine is writing for: the reply whose token was written most recently. The writing tile follows
+/// it, and with one slot it is the same slot the reading tile follows between prompts.
+static WRITER: AtomicUsize = AtomicUsize::new(0);
+
+fn note_reader() {
+    READER.store(cur(), Ordering::Relaxed);
+}
+
+fn note_writer() {
+    WRITER.store(cur(), Ordering::Relaxed);
+}
+
+/// The slot whose prompt is being read, 0 when nothing has run yet.
+pub fn read_slot() -> usize {
+    READER.load(Ordering::Relaxed)
+}
+
+/// The slot whose reply is being written, 0 when nothing has run yet.
+pub fn write_slot() -> usize {
+    WRITER.load(Ordering::Relaxed)
+}
 
 /// A picture is entering the tower: this one of that many. Called before the bytes are decoded, because decoding a
 /// large JPEG and resizing it to the tower's grid is part of what a person waiting for an answer is waiting for.
 pub fn vision_picture(at: usize, of: usize) {
-    VIS_AT.store(at, Ordering::Relaxed);
-    VIS_PICS.store(of, Ordering::Relaxed);
+    note_reader();
+    let c = counters(cur());
+    c.vis_at.store(at, Ordering::Relaxed);
+    c.vis_pics.store(of, Ordering::Relaxed);
     // a second picture in one request starts its own span, and its size is not known until the fit is: the patch and
     // token counts go back to zero rather than keeping the previous picture's, which is the same rule the prompt
     // counters follow when a new prompt starts
-    VIS_PATCHES.store(0, Ordering::Relaxed);
-    VIS_TOKENS.store(0, Ordering::Relaxed);
-    VIS_LAYER.store(0, Ordering::Relaxed);
-    VIS_LAYERS.store(0, Ordering::Relaxed);
-    VIS_NS.store(nanos(), Ordering::Relaxed);
+    c.vis_patches.store(0, Ordering::Relaxed);
+    c.vis_tokens.store(0, Ordering::Relaxed);
+    c.vis_layer.store(0, Ordering::Relaxed);
+    c.vis_layers.store(0, Ordering::Relaxed);
+    c.vis_ns.store(nanos(), Ordering::Relaxed);
 }
 
 /// The tower's pass over this picture is starting: `patches` patch rows, `layers` of its blocks and merger products,
 /// out of which `tokens` language-model tokens will come. Called where those numbers are known, which is inside the
 /// encoder after the picture's grid is fixed, not estimated from the file.
 pub fn vision_begin(patches: usize, tokens: usize, layers: usize) {
-    VIS_PATCHES.store(patches, Ordering::Relaxed);
-    VIS_TOKENS.store(tokens, Ordering::Relaxed);
-    VIS_LAYER.store(0, Ordering::Relaxed);
-    VIS_LAYERS.store(layers, Ordering::Relaxed);
-    if VIS_NS.load(Ordering::Relaxed) == 0 {
-        VIS_NS.store(nanos(), Ordering::Relaxed);
+    let c = counters(cur());
+    c.vis_patches.store(patches, Ordering::Relaxed);
+    c.vis_tokens.store(tokens, Ordering::Relaxed);
+    c.vis_layer.store(0, Ordering::Relaxed);
+    c.vis_layers.store(layers, Ordering::Relaxed);
+    if c.vis_ns.load(Ordering::Relaxed) == 0 {
+        c.vis_ns.store(nanos(), Ordering::Relaxed);
     }
 }
 
 /// One more of the tower's blocks is done. One relaxed store per block of a pass that takes seconds, and nothing in
 /// the pass reads it back, which is what lets it be relaxed at all.
 pub fn vision_layer() {
-    VIS_LAYER.fetch_add(1, Ordering::Relaxed);
+    counters(cur()).vis_layer.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The picture is encoded, or the request is done with pictures. Everything goes back to zero, which is also how a
 /// monitor that watches for a counter dropping learns that the phase ended.
 pub fn vision_end() {
-    for a in [&VIS_PICS, &VIS_AT, &VIS_PATCHES, &VIS_TOKENS, &VIS_LAYER, &VIS_LAYERS] {
+    let c = counters(cur());
+    for a in [&c.vis_pics, &c.vis_at, &c.vis_patches, &c.vis_tokens, &c.vis_layer, &c.vis_layers] {
         a.store(0, Ordering::Relaxed);
     }
-    VIS_NS.store(0, Ordering::Relaxed);
+    c.vis_ns.store(0, Ordering::Relaxed);
 }
 
 /// How far through the tower this picture is: `(blocks done, blocks in the pass)`, `(0, 0)` when no picture is being
 /// read, so a page can tell "no picture" from "at the first block".
 pub fn vision_progress() -> (usize, usize) {
-    let total = VIS_LAYERS.load(Ordering::Relaxed);
+    vision_progress_at(cur())
+}
+
+/// [`vision_progress`], for a named slot.
+pub fn vision_progress_at(slot: usize) -> (usize, usize) {
+    let c = counters(slot);
+    let total = c.vis_layers.load(Ordering::Relaxed);
     if total == 0 {
         return (0, 0);
     }
-    (VIS_LAYER.load(Ordering::Relaxed).min(total), total)
+    (c.vis_layer.load(Ordering::Relaxed).min(total), total)
 }
 
 /// The picture at the tower: `(this one, how many the request carries, patch rows, tokens it will cost)`. Zeros where
 /// the phase has not reached the point that number is known: a picture whose bytes are still being decoded has no grid
 /// yet, and saying so with a zero is what keeps the page from printing a size it did not measure.
 pub fn vision_phase() -> (usize, usize, usize, usize) {
+    vision_phase_at(cur())
+}
+
+/// [`vision_phase`], for a named slot.
+pub fn vision_phase_at(slot: usize) -> (usize, usize, usize, usize) {
+    let c = counters(slot);
     (
-        VIS_AT.load(Ordering::Relaxed),
-        VIS_PICS.load(Ordering::Relaxed),
-        VIS_PATCHES.load(Ordering::Relaxed),
-        VIS_TOKENS.load(Ordering::Relaxed),
+        c.vis_at.load(Ordering::Relaxed),
+        c.vis_pics.load(Ordering::Relaxed),
+        c.vis_patches.load(Ordering::Relaxed),
+        c.vis_tokens.load(Ordering::Relaxed),
     )
 }
 
 /// The seconds this picture has been at the tower, or `None` between pictures.
 pub fn vision_seconds() -> Option<f64> {
-    let at = VIS_NS.load(Ordering::Relaxed);
+    vision_seconds_at(cur())
+}
+
+/// [`vision_seconds`], for a named slot.
+pub fn vision_seconds_at(slot: usize) -> Option<f64> {
+    let at = counters(slot).vis_ns.load(Ordering::Relaxed);
     if at == 0 {
         return None;
     }
@@ -170,20 +294,22 @@ pub fn vision_seconds() -> Option<f64> {
 /// A prompt of `total` tokens has started being read. Call it from the point where the tokens are known, which is
 /// where a format's own progress reporting starts.
 pub fn read_begin(total: usize) {
-    READ_TOKENS.store(total, Ordering::Relaxed);
-    READ_DONE.store(0, Ordering::Relaxed);
-    READ_NS.store(nanos(), Ordering::Relaxed);
-    READ_RATE.store(0, Ordering::Relaxed);
-    READ_RATE_NS.store(0, Ordering::Relaxed);
-    READ_FROM_DONE.store(0, Ordering::Relaxed);
-    READ_FROM_NS.store(0, Ordering::Relaxed);
-    READ_LAYER.store(0, Ordering::Relaxed);
-    READ_LAYERS.store(0, Ordering::Relaxed);
-    READ_DONE_NS.store(0, Ordering::Relaxed);
+    note_reader();
+    let c = counters(cur());
+    c.read_tokens.store(total, Ordering::Relaxed);
+    c.read_done.store(0, Ordering::Relaxed);
+    c.read_ns.store(nanos(), Ordering::Relaxed);
+    c.read_rate.store(0, Ordering::Relaxed);
+    c.read_rate_ns.store(0, Ordering::Relaxed);
+    c.read_from_done.store(0, Ordering::Relaxed);
+    c.read_from_ns.store(0, Ordering::Relaxed);
+    c.read_layer.store(0, Ordering::Relaxed);
+    c.read_layers.store(0, Ordering::Relaxed);
+    c.read_done_ns.store(0, Ordering::Relaxed);
     // the last prompt's span belongs to the last prompt: the record this prompt will leave has its own span or
     // none, and never the previous prompt's
-    LAST_READ_TOKENS.store(0, Ordering::Relaxed);
-    LAST_READ_NS.store(0, Ordering::Relaxed);
+    c.last_read_tokens.store(0, Ordering::Relaxed);
+    c.last_read_ns.store(0, Ordering::Relaxed);
 }
 
 /// The rate the engine measured for the block it has just finished reading, in tokens per second. This is not derived
@@ -196,14 +322,17 @@ pub fn read_begin(total: usize) {
 /// ended, so only one of those may mark where the average after the first block starts. A short prompt whose every
 /// pass is partial then has no such point at all, which is right: there was never a block to read past.
 pub fn read_rate(tokens_per_second: f64, full_pass: bool) {
+    note_reader();
+    READ_BLOCK_SLOT.store(cur(), Ordering::Relaxed);
     let at = nanos();
-    READ_RATE.store(tokens_per_second.to_bits(), Ordering::Relaxed);
-    READ_RATE_NS.store(at, Ordering::Relaxed);
+    let c = counters(cur());
+    c.read_rate.store(tokens_per_second.to_bits(), Ordering::Relaxed);
+    c.read_rate_ns.store(at, Ordering::Relaxed);
     // the first full-pass rate marks where a measurable span can start: `read_done` has just been called for the
     // block that ended, so its tokens and its instant are both the engine's, and nothing before them has to be
-    if full_pass && READ_FROM_NS.load(Ordering::Relaxed) == 0 {
-        READ_FROM_NS.store(at, Ordering::Relaxed);
-        READ_FROM_DONE.store(READ_DONE.load(Ordering::Relaxed), Ordering::Relaxed);
+    if full_pass && c.read_from_ns.load(Ordering::Relaxed) == 0 {
+        c.read_from_ns.store(at, Ordering::Relaxed);
+        c.read_from_done.store(c.read_done.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 }
 
@@ -213,74 +342,95 @@ pub fn read_rate(tokens_per_second: f64, full_pass: bool) {
 /// has taken needs no promise that it only rises, and a number here that disagreed with the same moment's
 /// TORC_METRICS line would be a number nobody could check.
 pub fn read_done(done: usize) {
-    READ_DONE.store(done, Ordering::Relaxed);
-    READ_DONE_NS.store(nanos(), Ordering::Relaxed);
+    note_reader();
+    let c = counters(cur());
+    c.read_done.store(done, Ordering::Relaxed);
+    c.read_done_ns.store(nanos(), Ordering::Relaxed);
 }
 
 /// The prompt is read, or the reply stopped trying. The counters go back to zero, which is also how a monitor that
 /// watches for a counter dropping learns that a task ended.
 pub fn read_end() {
+    let c = counters(cur());
     // once, while the prompt is still standing: the reply's end calls this a second time, and a second time would
     // store the zeroed counters over the span the record is about to ask for
-    let at = READ_FROM_NS.load(Ordering::Relaxed);
+    let at = c.read_from_ns.load(Ordering::Relaxed);
     if at != 0 {
         let (reported, done, from) = (
-            READ_DONE_NS.load(Ordering::Relaxed),
-            READ_DONE.load(Ordering::Relaxed),
-            READ_FROM_DONE.load(Ordering::Relaxed),
+            c.read_done_ns.load(Ordering::Relaxed),
+            c.read_done.load(Ordering::Relaxed),
+            c.read_from_done.load(Ordering::Relaxed),
         );
         // the span ends at the engine's last report, not at this call: between the last block and here the reply
         // was already being written, and its seconds are not the prompt's reading
         let (tokens, ns) = if reported > at && done > from { (done - from, reported - at) } else { (0, 0) };
-        LAST_READ_TOKENS.store(tokens, Ordering::Relaxed);
-        LAST_READ_NS.store(ns, Ordering::Relaxed);
+        c.last_read_tokens.store(tokens, Ordering::Relaxed);
+        c.last_read_ns.store(ns, Ordering::Relaxed);
     }
-    READ_TOKENS.store(0, Ordering::Relaxed);
-    READ_DONE.store(0, Ordering::Relaxed);
-    READ_NS.store(0, Ordering::Relaxed);
-    READ_RATE.store(0, Ordering::Relaxed);
-    READ_RATE_NS.store(0, Ordering::Relaxed);
-    READ_FROM_DONE.store(0, Ordering::Relaxed);
-    READ_FROM_NS.store(0, Ordering::Relaxed);
-    READ_LAYER.store(0, Ordering::Relaxed);
-    READ_LAYERS.store(0, Ordering::Relaxed);
+    c.read_tokens.store(0, Ordering::Relaxed);
+    c.read_done.store(0, Ordering::Relaxed);
+    c.read_ns.store(0, Ordering::Relaxed);
+    c.read_rate.store(0, Ordering::Relaxed);
+    c.read_rate_ns.store(0, Ordering::Relaxed);
+    c.read_from_done.store(0, Ordering::Relaxed);
+    c.read_from_ns.store(0, Ordering::Relaxed);
+    c.read_layer.store(0, Ordering::Relaxed);
+    c.read_layers.store(0, Ordering::Relaxed);
 }
 
 /// A forward pass over one block is starting, and this machine will run `total` of its layers. Called where that pass
 /// is entered, not estimated from the model: a pass over part of the layers (a pipeline worker) reports its own
 /// share, and a reader should not be told the whole model is being read here when it is not.
 pub fn pass_begin(total: usize) {
-    READ_LAYER.store(0, Ordering::Relaxed);
-    READ_LAYERS.store(total, Ordering::Relaxed);
+    let c = counters(cur());
+    c.read_layer.store(0, Ordering::Relaxed);
+    c.read_layers.store(total, Ordering::Relaxed);
 }
 
 /// One more layer of the pass has run. This is called from the layer loop, so it is one relaxed store per layer of a
 /// pass that takes seconds; nothing in the pass reads it back, which is what lets it be relaxed at all.
 pub fn pass_layer() {
-    READ_LAYER.fetch_add(1, Ordering::Relaxed);
+    counters(cur()).read_layer.fetch_add(1, Ordering::Relaxed);
 }
 
 /// How far inside the pass the model is: `(layers done, layers in the pass)`, `(0, 0)` between prompts and before the
 /// first pass of one starts, so a page can tell "not started yet" from "at the first layer".
 pub fn pass_progress() -> (usize, usize) {
-    let total = READ_LAYERS.load(Ordering::Relaxed);
-    if total == 0 || READ_TOKENS.load(Ordering::Relaxed) == 0 {
+    pass_progress_at(cur())
+}
+
+/// [`pass_progress`], for a named slot.
+pub fn pass_progress_at(slot: usize) -> (usize, usize) {
+    let c = counters(slot);
+    let total = c.read_layers.load(Ordering::Relaxed);
+    if total == 0 || c.read_tokens.load(Ordering::Relaxed) == 0 {
         return (0, 0);
     }
-    (READ_LAYER.load(Ordering::Relaxed).min(total), total)
+    (c.read_layer.load(Ordering::Relaxed).min(total), total)
 }
 
 /// The rate of the last-read block, or 0.0 when no prompt is being read.
 pub fn reading_rate() -> f64 {
-    f64::from_bits(READ_RATE.load(Ordering::Relaxed))
+    reading_rate_at(cur())
+}
+
+/// [`reading_rate`], for a named slot.
+pub fn reading_rate_at(slot: usize) -> f64 {
+    f64::from_bits(counters(slot).read_rate.load(Ordering::Relaxed))
 }
 
 /// The seconds since the engine last reported a block, or `None` between prompts. The engine only measures a block
 /// when it has finished one, so at a long context this is the difference between a page showing a rate that stopped
 /// moving minutes ago and one that says the block being read has been going for that long.
 pub fn reading_rate_age() -> Option<f64> {
-    let at = READ_RATE_NS.load(Ordering::Relaxed);
-    if at == 0 || READ_TOKENS.load(Ordering::Relaxed) == 0 {
+    reading_rate_age_at(cur())
+}
+
+/// [`reading_rate_age`], for a named slot.
+pub fn reading_rate_age_at(slot: usize) -> Option<f64> {
+    let c = counters(slot);
+    let at = c.read_rate_ns.load(Ordering::Relaxed);
+    if at == 0 || c.read_tokens.load(Ordering::Relaxed) == 0 {
         return None;
     }
     Some((nanos().saturating_sub(at)) as f64 / 1e9)
@@ -295,11 +445,17 @@ pub fn reading_rate_age() -> Option<f64> {
 /// Zero when a second block has not been reported yet, since until then there is no span between two measurements,
 /// and zero when a prompt read again from a checkpoint has fallen back behind that point.
 pub fn reading_sustained() -> f64 {
-    let (from_ns, end_ns) = (READ_FROM_NS.load(Ordering::Relaxed), READ_DONE_NS.load(Ordering::Relaxed));
+    reading_sustained_at(cur())
+}
+
+/// [`reading_sustained`], for a named slot.
+pub fn reading_sustained_at(slot: usize) -> f64 {
+    let c = counters(slot);
+    let (from_ns, end_ns) = (c.read_from_ns.load(Ordering::Relaxed), c.read_done_ns.load(Ordering::Relaxed));
     let (tokens, done, from_done) = (
-        READ_TOKENS.load(Ordering::Relaxed),
-        READ_DONE.load(Ordering::Relaxed),
-        READ_FROM_DONE.load(Ordering::Relaxed),
+        c.read_tokens.load(Ordering::Relaxed),
+        c.read_done.load(Ordering::Relaxed),
+        c.read_from_done.load(Ordering::Relaxed),
     );
     if tokens == 0 || from_ns == 0 || end_ns <= from_ns || done <= from_done {
         return 0.0;
@@ -312,7 +468,13 @@ pub fn reading_sustained() -> f64 {
 /// second report. The record of a finished reply divides these two rather than the prompt's whole seconds, because
 /// the seconds before the first block ends are the machine coming back to the model, not reading.
 pub fn last_reading_span() -> Option<(usize, f64)> {
-    let (tokens, ns) = (LAST_READ_TOKENS.load(Ordering::Relaxed), LAST_READ_NS.load(Ordering::Relaxed));
+    last_reading_span_at(cur())
+}
+
+/// [`last_reading_span`], for a named slot.
+pub fn last_reading_span_at(slot: usize) -> Option<(usize, f64)> {
+    let c = counters(slot);
+    let (tokens, ns) = (c.last_read_tokens.load(Ordering::Relaxed), c.last_read_ns.load(Ordering::Relaxed));
     if tokens == 0 || ns == 0 {
         return None;
     }
@@ -323,18 +485,19 @@ pub fn last_reading_span() -> Option<(usize, f64)> {
 /// replies. The seconds come with it so that a page can show a rate from one reading rather than having to compare
 /// two of its own polls, which is the difference between the number moving at once and moving after the first block.
 pub fn reading() -> (usize, usize, f64) {
+    reading_at(cur())
+}
+
+/// [`reading`], for a named slot.
+pub fn reading_at(slot: usize) -> (usize, usize, f64) {
+    let c = counters(slot);
     let (tokens, done, ns) =
-        (READ_TOKENS.load(Ordering::Relaxed), READ_DONE.load(Ordering::Relaxed), READ_NS.load(Ordering::Relaxed));
+        (c.read_tokens.load(Ordering::Relaxed), c.read_done.load(Ordering::Relaxed), c.read_ns.load(Ordering::Relaxed));
     if tokens == 0 || ns == 0 {
         return (0, 0, 0.0);
     }
     (tokens, done, (nanos().saturating_sub(ns)) as f64 / 1e9)
 }
-
-// A reply being written: the nanoseconds since its first token, which with the tokens written since is the same
-// average the engine prints for itself. Held here rather than in torc-server's own state because the page divides
-// by it, and a division by a time measured somewhere else in the process is how a rate ends up wrong.
-static WRITE_NS: AtomicU64 = AtomicU64::new(0);
 
 // When a token of the reply in progress was written, the last few seconds of them only. The average above settles onto
 // one number and then barely moves, which is the wrong thing to show a person watching a machine: a reply that slows
@@ -346,11 +509,6 @@ const WRITE_WINDOW_NS: u64 = 3_000_000_000;
 // is still an average, and what a person watching wants is the rate of what the engine has just written. The time
 // window above is the cap, so that a reply which stopped a minute ago is not measured from stamps that old.
 const RECENT_TOKENS: usize = 16;
-
-fn written() -> &'static Mutex<VecDeque<u64>> {
-    static STAMPS: OnceLock<Mutex<VecDeque<u64>>> = OnceLock::new();
-    STAMPS.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)))
-}
 
 /// The rate the tokens in `stamps` were written at, per second: their count minus one over the span between the first
 /// and the last, which is the interval they were actually written in. `None` below two stamps, where there is no span
@@ -372,9 +530,11 @@ fn rate_over(stamps: &[u64]) -> Option<f64> {
 /// compare-and-exchange on an atomic already in this thread's cache, and one push onto a queue that holds three
 /// seconds of tokens - against a forward pass per token, neither is a thing the reply notices.
 pub fn note_token() -> bool {
+    note_writer();
     let now = nanos();
-    let first = WRITE_NS.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed).is_ok();
-    let mut q = written().lock().unwrap();
+    let c = counters(cur());
+    let first = c.write_ns.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    let mut q = c.stamps().lock().unwrap();
     if first {
         q.clear();
     }
@@ -393,8 +553,13 @@ pub fn note_token() -> bool {
 /// few to measure a span from. A caller that wants a number then falls back to the whole-reply average, which is the
 /// number the engine itself prints: both are true, one is current and one is not, and the page says which it shows.
 pub fn writing_rate() -> Option<f64> {
+    writing_rate_at(cur())
+}
+
+/// [`writing_rate`], for a named slot.
+pub fn writing_rate_at(slot: usize) -> Option<f64> {
     let now = nanos();
-    let mut q = written().lock().unwrap();
+    let mut q = counters(slot).stamps().lock().unwrap();
     while let Some(&oldest) = q.front() {
         if now.saturating_sub(oldest) > WRITE_WINDOW_NS {
             q.pop_front();
@@ -405,10 +570,43 @@ pub fn writing_rate() -> Option<f64> {
     rate_over(&q.iter().skip(q.len().saturating_sub(RECENT_TOKENS)).copied().collect::<Vec<_>>())
 }
 
+/// The engine's writing throughput: the rates of the slots that are writing, added together. This is the number the
+/// page's graph draws while several replies are in flight - the tiles follow the active slot, the graph follows the
+/// machine - and with one slot it is the same number as [`writing_rate`]. A slot whose recent tokens are too few to
+/// measure a span from contributes nothing, as it does for its own tile.
+pub fn engine_write_rate() -> f64 {
+    // the + 0.0 turns the empty sum's negative zero into a plain zero: a page or monitor reading `-0.0` should not
+    // have to know that IEEE carries a sign on nothing
+    (0..MAX_SLOTS).filter_map(writing_rate_at).sum::<f64>() + 0.0
+}
+
+// Which slot reported the last finished read block. The engine reads through one slot at a time - the others wait
+// for the turn - so the slot that reported last is the engine's reader while it is still reading, and its rate is
+// the engine's reading speed, not a sum of rates that never ran at once. A slot parked between its blocks keeps its
+// counters but reports nothing, so it cannot be picked over the one that is actually reading.
+static READ_BLOCK_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+/// The engine's reading throughput: the rate of the block being read now, by whichever slot holds the model, or 0.0
+/// when no slot is reading a prompt. The tile's own fallback applies - the last block's rate, or the average since
+/// the first block ended when no block has finished yet.
+pub fn engine_read_rate() -> f64 {
+    let s = READ_BLOCK_SLOT.load(Ordering::Relaxed);
+    if reading_at(s).0 == 0 {
+        return 0.0;
+    }
+    let r = reading_rate_at(s);
+    if r > 0.0 { r } else { reading_sustained_at(s) }
+}
+
 /// The seconds the reply in progress has been writing. `0.0` between replies, so that a rate asked of it is not a
 /// division by a stale interval.
 pub fn writing() -> f64 {
-    let ns = WRITE_NS.load(Ordering::Relaxed);
+    writing_at(cur())
+}
+
+/// [`writing`], for a named slot.
+pub fn writing_at(slot: usize) -> f64 {
+    let ns = counters(slot).write_ns.load(Ordering::Relaxed);
     if ns == 0 {
         return 0.0;
     }
@@ -416,11 +614,13 @@ pub fn writing() -> f64 {
 }
 
 /// The reply is over. As with a prompt, the counter goes back to zero, which is what tells a monitor watching for a
-/// counter to drop that the run ended. The stamps go with it: a rate of three seconds of a reply that has finished
-/// would be attributed to the next one.
+/// counter to drop that the run ended. The slot's stamps go with it: a rate of three seconds of a reply that has
+/// finished would be attributed to the next one. The engine's window is left alone - other slots may still be
+/// writing, and this reply's stamps age out of the engine's rate on their own.
 pub fn write_end() {
-    WRITE_NS.store(0, Ordering::Relaxed);
-    written().lock().unwrap().clear();
+    let c = counters(cur());
+    c.write_ns.store(0, Ordering::Relaxed);
+    c.stamps().lock().unwrap().clear();
 }
 
 /// One reply that went through the server, as the page shows it. The seconds are the model's own measurements, from
@@ -721,6 +921,96 @@ pub fn model_name(path: &str) -> String {
     }
 }
 
+/// RAM and the machine's extra memory in bytes: `[ram_total, ram_used, extra_total, extra_used]` plus what the
+/// extra pair MEANS, or `None` where the platform cannot answer - the page then hides the segment rather than
+/// show a zero it did not measure. "ram_used" is what the platform says is not available, not what is allocated:
+/// on Linux that is total minus MemAvailable (reclaimable cache does not count against it), on Windows total minus
+/// available physical. The extra pair is SWAP on Linux (swap space, total minus free - exact) and COMMIT on
+/// Windows (commit charge against the commit limit - the number that actually runs out and grows the page file;
+/// "commit minus RAM" is NOT the page-file usage there, it counts file-backed mappings that never touch it).
+pub fn mem_stats() -> Option<([u64; 4], &'static str)> {
+    mem_stats_impl()
+}
+
+/// Parse /proc/meminfo (kB figures) into bytes. Used = total - MemAvailable; swap = total - free.
+fn meminfo_stats(text: &str) -> Option<[u64; 4]> {
+    let mut vals: [Option<u64>; 4] = [None, None, None, None];
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let key = match it.next() {
+            Some(k) => k.strip_suffix(':').unwrap_or(k),
+            None => continue,
+        };
+        let val: u64 = match it.next().and_then(|v| v.parse().ok()) {
+            Some(v) => v,
+            None => continue,
+        };
+        let kb = val.saturating_mul(1024);
+        match key {
+            "MemTotal" => vals[0] = Some(kb),
+            "MemAvailable" => vals[1] = Some(kb),
+            "SwapTotal" => vals[2] = Some(kb),
+            "SwapFree" => vals[3] = Some(kb),
+            _ => {}
+        }
+    }
+    let [Some(total), Some(avail), Some(stotal), Some(sfree)] = vals else {
+        return None;
+    };
+    Some([total, total.saturating_sub(avail), stotal, stotal.saturating_sub(sfree)])
+}
+
+#[cfg(target_os = "linux")]
+fn mem_stats_impl() -> Option<([u64; 4], &'static str)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    Some((meminfo_stats(&text)?, "swap"))
+}
+
+#[cfg(windows)]
+fn mem_stats_impl() -> Option<([u64; 4], &'static str)> {
+    #[repr(C)]
+    struct MemStatusEx {
+        length: u32,
+        load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page: u64,
+        avail_page: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemStatusEx) -> i32;
+    }
+    let mut m = MemStatusEx {
+        length: std::mem::size_of::<MemStatusEx>() as u32,
+        load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page: 0,
+        avail_page: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended: 0,
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return None;
+    }
+    let ram_used = m.total_phys.saturating_sub(m.avail_phys);
+    // The commit charge against the commit limit: what Windows actually tracks toward exhaustion, and what
+    // grows the page file. NOT "commit minus RAM" - that counts file-backed mappings (a model's mmap'd
+    // weights) that never touch the page file, and over-reports swap by gigabytes.
+    let commit_used = m.total_page.saturating_sub(m.avail_page);
+    Some(([m.total_phys, ram_used, m.total_page, commit_used], "commit"))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn mem_stats_impl() -> Option<([u64; 4], &'static str)> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1017,6 +1307,63 @@ mod tests {
         read_end();
     }
 
+    /// With TORC_SLOTS each slot's thread reports for itself, as its pipe lane is its own: one slot's prompt reading
+    /// never touches another's counters, the engine's own rates - what the graphs draw - are the reader's rate and
+    /// the writers' rates added together, and one slot ending its reply leaves the others standing.
+    #[test]
+    fn slots_keep_their_own_counters_and_the_engine_sees_them_all() {
+        let _turn = COUNTERS.lock().unwrap();
+        // two slots reading at once: set_slot names this thread's slot, as a slot's thread does where it starts
+        set_slot(1);
+        read_begin(1000);
+        read_done(500);
+        read_rate(40.0, true);
+        set_slot(0);
+        read_begin(2000);
+        read_done(1000);
+        read_rate(20.0, true);
+        assert_eq!(reading_at(1).1, 500, "slot 1 read its own prompt");
+        assert_eq!(reading_at(0).1, 1000, "and slot 0 its own, beside it");
+        assert_eq!(read_slot(), 0, "the last read-side report names the reader");
+        // the engine reads through one slot at a time: the last reader's rate is the engine's reading speed
+        assert!((engine_read_rate() - 20.0).abs() < 1e-9, "the engine's reading is the last reader's rate, not a sum");
+        // writing: two slots' rates add up for the engine's graph, and the writer pointer follows the tokens while
+        // the reader pointer stands - the two roles are different slots, which is the whole point of naming each
+        set_slot(1);
+        assert!(note_token(), "slot 1's first token");
+        assert_eq!(write_slot(), 1, "the token report names the writer");
+        assert_eq!(read_slot(), 0, "and leaves the reader standing");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!note_token());
+        set_slot(0);
+        assert!(note_token(), "slot 0's first token");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!note_token());
+        let r1 = writing_rate_at(1).expect("slot 1's recent tokens span an interval");
+        let r0 = writing_rate_at(0).expect("slot 0's too");
+        let eng = engine_write_rate();
+        assert!(eng > r0 && eng > r1, "the engine's writing rate adds the slots': {eng} over {r0} + {r1}");
+        // one slot ending its reply leaves the other's counters standing
+        set_slot(1);
+        write_end();
+        assert_eq!(writing_at(1), 0.0, "slot 1's reply is over");
+        assert!(writing_at(0) > 0.0, "slot 0 is still writing");
+        assert!(reading_at(0).0 > 0, "and slot 0's prompt counters stand");
+        // a read-side report from the slot that is still reading re-names the reader, and only the reader
+        set_slot(0);
+        read_done(1500);
+        assert_eq!(read_slot(), 0, "the reader follows the read-side reports");
+        assert_eq!(write_slot(), 0, "while the writer stands where the tokens left it");
+        // hand everything back the way it was found: both slots' counters back to zero and this thread back to
+        // slot 0, so no other test inherits a state this one made
+        set_slot(1);
+        read_end();
+        write_end();
+        set_slot(0);
+        read_end();
+        write_end();
+    }
+
     #[test]
     fn a_recent_rate_is_the_span_the_last_tokens_were_written_in() {
         // the arithmetic on a spacing we choose rather than on a clock, because a test that sleeps is a test that
@@ -1123,9 +1470,46 @@ mod tests {
             "vision_layer",
             "vision_layers",
             "vision_seconds",
+            // the parallel-session fields: which slot each role's numbers belong to, and the engine's own rates for
+            // the graphs. A rename on the server side is a blank tile on the page, in every mode.
+            "slot_count",
+            "read_slot",
+            "write_slot",
+            "engine_read_rate",
+            "engine_write_rate",
         ] {
             assert!(PAGE_LF.contains(field), "the page reads {field}, which status_json answers");
         }
+        // the slot tags ride on the badge and the tile headers while a reply is in flight, and only with several
+        // slots: one slot needs no naming, and an idle server names nothing. Each tile carries the tag of its own
+        // role's slot, because under TORC_SLOTS the reader and the writer are usually different conversations
+        assert!(
+            PAGE_LF.contains("const readTag = nSlots > 1 && running"),
+            "the read tag is named only while busy and only with several slots"
+        );
+        assert!(PAGE_LF.contains("const writeTag = nSlots > 1 && running"), "and the write tag with it");
+        assert!(
+            PAGE_LF.contains("\"reading prompt\" + readTag"),
+            "the reading tile's header carries its own role's tag"
+        );
+        assert!(PAGE_LF.contains("\"writing reply\" + writeTag"), "and the writing tile's does too");
+        // the badge names the phase it shows with that phase's own slot, and only that one: a reading badge that
+        // also carried the writer's tag read as two slots at once ("reading 5,632/7,828 · slot 2/2 · slot 1/2")
+        assert!(
+            PAGE_LF.contains("`writing ${num(live.decoded)} tokens` + writeTag)"),
+            "the badge's writing branch carries the writer's tag"
+        );
+        assert!(!PAGE_LF.contains("tokens`) + writeTag"), "no tag is appended outside the badge's phase branches");
+        // the graphs draw the engine's rates, not either tile's slot: the line keeps moving as the turn passes
+        // between conversations
+        assert!(
+            PAGE_LF.contains("const graphRead = live.engine_read_rate || read;"),
+            "the read graph follows the engine"
+        );
+        assert!(
+            PAGE_LF.contains("const graphWrite = live.engine_write_rate || write;"),
+            "and the write graph does too"
+        );
         // the header is the desktop app's: its mark served by this server (not a copy of it in another folder, and not
         // a fetch to somewhere else), and the product named before the model, so a page on a LAN is recognisably ours
         assert!(PAGE_LF.contains(".src = \"/torc/mark.png\""), "the app's mark is asked for from this server");
@@ -1359,5 +1743,41 @@ mod tests {
         assert!(a.ends_with("Sum this up in two sentences."), "the question, not the markup");
         assert!(a.starts_with('…') && a.chars().count() == SNIPPET + 1, "cut to the window and says so");
         assert_eq!(asked(&[json!({"role": "user", "content": "Hello"})]), "Hello", "short text whole");
+    }
+
+    #[test]
+    fn meminfo_stats_reads_total_available_and_swap() {
+        // a real /proc/meminfo shape: kB figures, unrelated lines interleaved, keys with colons
+        let text = "MemTotal:       32710840 kB\nMemFree:         1048576 kB\nMemAvailable:   20971520 kB\n\
+                    Buffers:          102400 kB\nSwapTotal:       8388608 kB\nSwapFree:        8388608 kB\n\
+                    SwapCached:            0 kB\n";
+        let [total, used, stotal, sused] = meminfo_stats(text).expect("a full meminfo answers");
+        assert_eq!(total, 32710840 * 1024, "kB becomes bytes");
+        assert_eq!(used, (32710840 - 20971520) * 1024, "used is total minus AVAILABLE, not minus free");
+        assert_eq!(stotal, 8388608 * 1024);
+        assert_eq!(sused, 0, "an untouched swap reports nothing used");
+        // a half-used swap counts what left it
+        let text = text.replace("SwapFree:        8388608 kB", "SwapFree:        4194304 kB");
+        assert_eq!(meminfo_stats(&text).unwrap()[3], 4194304 * 1024);
+        // a meminfo missing any of the four keys answers nothing rather than a partial picture
+        assert!(meminfo_stats("MemTotal: 100 kB\nMemFree: 50 kB\n").is_none());
+        assert!(meminfo_stats("").is_none());
+    }
+
+    #[test]
+    fn the_layout_line_carries_ram_and_swap() {
+        // the segment rides the layout and context line, in GiB with one decimal; the extra half is labelled
+        // by the server (swap on Linux, commit on Windows) and only appears when there is one to show
+        assert!(PAGE_LF.contains("ram ${gib(mem.used)}/${gib(mem.total)} GiB"), "RAM readout on the layout line");
+        assert!(
+            PAGE_LF.contains("${mem.extra_kind || \"swap\"} ${gib(mem.extra_used)}/${gib(mem.extra_total)} GiB"),
+            "the extra readout, labelled by the server"
+        );
+        assert!(PAGE_LF.contains("(mem.extra_total ?"), "the extra half hides when the machine has none");
+        assert!(PAGE_LF.contains("const gib = (b) => (b / 1073741824).toFixed(1)"), "GiB with one decimal");
+        assert!(
+            PAGE_LF.contains("[lay, d.n_ctx && `context ${num(d.n_ctx)}`, memSeg]"),
+            "layout · context · ram · extra, one line"
+        );
     }
 }

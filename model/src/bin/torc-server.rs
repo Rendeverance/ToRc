@@ -497,16 +497,16 @@ fn slots() -> Value {
     let mut st = state();
     let _ = st.slot(0);
     let ctx = SERVED.get().map_or(0, |s| s.1);
-    // how far the prompt being read has got, under the names llama-server uses for the same thing: a monitor that has
-    // watched a llama-server asks this server the same question. Until a model reports its progress the two are zero,
-    // which is also what a llama-server answers between tasks. With several slots it is the last prompt's reading,
-    // whichever slot that is in
-    let (reading, read, _) = model::status::reading();
+    // how far each slot's prompt is being read, under the names llama-server uses for the same thing: a monitor that
+    // has watched a llama-server asks this server the same question. Each slot answers from its own counters, so with
+    // several slots every entry shows its own prompt's progress and not one shared "last prompt read". Until a model
+    // reports its progress the two are zero, which is also what a llama-server answers between tasks.
     let all: Vec<Value> = st
         .slots
         .iter()
         .enumerate()
         .map(|(i, sl)| {
+            let (reading, read, _) = model::status::reading_at(i);
             let max = sl.params["n_predict"].as_i64().unwrap_or(-1);
             let remain = if sl.busy && max >= 0 { (max - sl.decoded as i64).max(0) } else { -1 };
             json!({"id": i, "id_task": sl.task, "n_ctx": ctx, "is_processing": sl.busy, "params": sl.params,
@@ -534,13 +534,22 @@ fn health((npu, why): (&str, String), told: bool) -> Value {
 /// seconds the model has been reading them), rather than from a page comparing two of its own polls. A page that
 /// differences counters of its own has to guess when a counter stopped moving because a run ended and when it stopped
 /// because the engine reports in blocks, and gets it wrong at exactly the moment a run changes state.
+///
+/// With TORC_SLOTS the live numbers are split by role, because the two are usually different conversations: the
+/// reading fields belong to the slot the engine is reading for, the writing fields to the slot whose reply was
+/// written most recently, and the graphs are given the engine's own rates (the reader's block rate, and the
+/// writers' rates added together) so they keep drawing machine activity as either role passes between slots.
 fn status_json() -> Value {
     let st = state();
     let (name, ctx) = SERVED.get().map_or(("", 0), |s| (s.0.as_str(), s.1));
-    let (tokens, done, prompt_s) = model::status::reading();
-    let (pass, pass_total) = model::status::pass_progress();
-    let (vpics, vat, vpatches, vtokens) = model::status::vision_phase();
-    let (vl, vlt) = model::status::vision_progress();
+    let n_slots = st.slots.len().max(1);
+    let reader = model::status::read_slot().min(n_slots - 1);
+    let writer = model::status::write_slot().min(n_slots - 1);
+    let (tokens, done, prompt_s) = model::status::reading_at(reader);
+    let (pass, pass_total) = model::status::pass_progress_at(reader);
+    let (vpics, vat, vpatches, vtokens) = model::status::vision_phase_at(reader);
+    let (vl, vlt) = model::status::vision_progress_at(reader);
+    let decoded = st.slots.get(writer).map_or(0, |s| s.decoded);
     json!({
         "model": name,
         // the name a person reads, without folder or extension: the page's header is the app's, and the
@@ -549,26 +558,38 @@ fn status_json() -> Value {
         "n_ctx": ctx,
         "engine": env!("CARGO_PKG_VERSION"),
         "layout": model::tune::layout(),
-        // what is happening in the slots right now (with several, the prompt being read is the last one started):
-        // all zeros and false between replies
+        // RAM and swap in bytes (or null where the platform cannot answer): the layout line next to the
+        // context is where a person watching the page looks for "is this machine living on its page file"
+        "mem": model::status::mem_stats()
+            .map(|(v, kind)| {
+                json!({ "total": v[0], "used": v[1], "extra_total": v[2], "extra_used": v[3], "extra_kind": kind })
+            })
+            .unwrap_or(Value::Null),
+        // what is happening right now. All zeros and false between replies
         "live": {
             "busy": st.busy() > 0,
             "task": st.task,
             "waiting": st.waiting,
-            "decoded": st.slots.iter().filter(|s| s.busy).map(|s| s.decoded).sum::<u64>(),
+            // how many conversations the server holds, and which slot each half of the numbers below belongs to
+            // (0-based, as /slots numbers them): the page names the pair beside "reading" and "writing" while a
+            // reply is in flight. The two are different slots whenever two conversations are in flight at once
+            "slot_count": n_slots,
+            "read_slot": reader,
+            "write_slot": writer,
+            "decoded": decoded,
             "prompt_tokens": tokens,
             "prompt_done": done,
             "prompt_seconds": prompt_s,
             // the rate of the block being read, as the engine measured it
-            "prompt_rate": model::status::reading_rate(),
+            "prompt_rate": model::status::reading_rate_at(reader),
             // and the rate since the first block of this prompt ended. prompt_done / prompt_seconds is the average of
             // the whole prompt, and the first block of one pays for the machine coming back to the model, so that
             // number describes a cold start as much as it describes reading: on a long prompt the reading after the
             // first block runs far above it.
-            "prompt_rate_sustained": model::status::reading_sustained(),
+            "prompt_rate_sustained": model::status::reading_sustained_at(reader),
         // the age of that measurement, so that the rate beside it can be shown as current or as the last thing the
         // engine could measure
-        "prompt_rate_age_s": model::status::reading_rate_age(),
+        "prompt_rate_age_s": model::status::reading_rate_age_at(reader),
         // how far inside the block being read the model has got, in layers of its forward pass. A block is one pass
         // over those layers and nothing else moves before it ends, so this is the difference between a long prefill
         // that looks stalled and one that is visibly at layer 12 of 40. It is progress and never a rate: no speed is
@@ -585,13 +606,19 @@ fn status_json() -> Value {
             "vision_tokens": vtokens,
             "vision_layer": vl,
             "vision_layers": vlt,
-            "vision_seconds": model::status::vision_seconds(),
-            "output_seconds": model::status::writing(),
+            "vision_seconds": model::status::vision_seconds_at(reader),
+            "output_seconds": model::status::writing_at(writer),
             // the rate of the reply's last tokens, or null when too few were written in the recent window to measure a
             // span from. `decoded / output_seconds` is what the engine prints at the end of a reply and holds its fast
             // start for a minute afterwards: a live display that shows it as the current speed shows a number that
             // fades toward an average instead of following the machine.
-            "output_rate": model::status::writing_rate(),
+            "output_rate": model::status::writing_rate_at(writer),
+            // the engine's own rates, for the graphs: the block rate of whichever slot is reading (the engine reads
+            // through one slot at a time), and the writing rates of all slots added together. These follow the
+            // machine rather than either tile's slot, so a graph keeps drawing engine activity as the turn passes
+            // between conversations.
+            "engine_read_rate": model::status::engine_read_rate(),
+            "engine_write_rate": model::status::engine_write_rate(),
         },
         // where the running settings came from, in the same words as /torc/settings: "tuned" is a value this machine
         // measured for this model, "default" is the engine's own rule. A model that has never been tuned here runs on
@@ -1550,6 +1577,9 @@ fn listen_slots(engines: Vec<Box<dyn Serve + Send>>, port: u16, ctx: usize) {
             model::pool::adopt_caller();
             // over two machines, this slot's own connection to the worker (protocol 12)
             model::pipe::set_lane(i);
+            // and the slot the status counters belong to: everything this thread reports from here on - the prompt
+            // being read, the reply being written, the picture in the tower - is slot i's, never its neighbour's
+            model::status::set_slot(i);
             // its connection is made now, as lane 0's is: a worker that refuses it stops the server at start, not
             // at this slot's first request
             let _ = model::pipe::client();
