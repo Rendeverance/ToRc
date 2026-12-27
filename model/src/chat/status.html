@@ -175,13 +175,13 @@ td.ip { font-family: var(--mono); font-size: 12px; color: var(--ink2); white-spa
 <section>
   <div class="state"><div id="state" class="badge">idle</div></div>
   <div class="row">
-    <div class="metric"><div class="k">reading prompt</div>
+    <div class="metric"><div class="k" id="readk">reading prompt</div>
       <div class="v" id="read">–</div>
       <div class="prog"><div class="bar" id="readbar"><i id="readfill"></i><i id="readpart" class="part"></i></div>
         <div class="pct" id="readpct"></div></div>
       <svg id="readspark" width="220" height="56" viewBox="0 0 220 56" preserveAspectRatio="none"></svg>
       <div class="s" id="readsub"></div></div>
-    <div class="metric"><div class="k">writing reply</div>
+    <div class="metric"><div class="k" id="writek">writing reply</div>
       <div class="v" id="write">–</div>
       <svg id="writespark" width="220" height="56" viewBox="0 0 220 56" preserveAspectRatio="none"></svg>
       <div class="s" id="writesub"></div></div>
@@ -381,8 +381,29 @@ function draw(d) {
     ? `<span class="lay${note && note.bad ? " bad" : ""}"`
       + (note ? ` title="${esc(note.text)}"` : "") + `>layout ${esc(d.layout)}</span>`
     : "";
-  $("engine").innerHTML = [lay, d.n_ctx && `context ${num(d.n_ctx)}`].filter(Boolean).join(" &middot; ");
+  // RAM and the machine's extra memory ride the same line as the layout and the context: the working set
+  // beside the layout is the number a person watching this page cares about next. The extra pair is labelled
+  // by the server: "swap" on Linux (exact), "commit" on Windows (commit charge against the limit - the number
+  // that runs out and grows the page file; "commit minus RAM" is not the page-file usage there). Hidden when
+  // the platform cannot answer, and the extra half when there is none.
+  const gib = (b) => (b / 1073741824).toFixed(1);
+  const mem = d.mem;
+  const memSeg = mem && mem.total
+    ? `ram ${gib(mem.used)}/${gib(mem.total)} GiB`
+      + (mem.extra_total ? ` · ${mem.extra_kind || "swap"} ${gib(mem.extra_used)}/${gib(mem.extra_total)} GiB` : "")
+    : "";
+  $("engine").innerHTML = [lay, d.n_ctx && `context ${num(d.n_ctx)}`, memSeg].filter(Boolean).join(" &middot; ");
   const running = !!live.busy;
+  // With TORC_SLOTS the numbers below are split by role, because the reader and the writer are usually different
+  // conversations: the reading tile follows the slot the engine is reading for, the writing tile the slot whose
+  // reply was written most recently, and the graphs draw the engine's own rates. The tags "slot 2/4" (1-based, for
+  // a reader; the JSON's read_slot and write_slot are 0-based as /slots numbers them) ride on the badge and the
+  // tile headers while a reply is in flight, and drop away when the server is idle or holds a single slot.
+  const nSlots = live.slot_count || 1;
+  const readTag = nSlots > 1 && running ? ` · slot ${(live.read_slot || 0) + 1}/${nSlots}` : "";
+  const writeTag = nSlots > 1 && running ? ` · slot ${(live.write_slot || 0) + 1}/${nSlots}` : "";
+  $("readk").textContent = "reading prompt" + readTag;
+  $("writek").textContent = "writing reply" + writeTag;
   // a picture in front of the prompt: the tower reads it before a single prompt token exists, so through those
   // seconds every prompt counter is legitimately zero and the badge would otherwise claim a reply is being written
   const vision = running && (live.vision_pictures || 0) > 0;
@@ -392,10 +413,10 @@ function draw(d) {
     ? (vision
         ? (live.vision_layers
             ? `vision ${num(live.vision_layer)}/${num(live.vision_layers)}`
-            : `vision: decoding`)
+            : `vision: decoding`) + readTag
         : live.prompt_tokens
-          ? `reading ${num(live.prompt_done)}/${num(live.prompt_tokens)}`
-          : `writing ${num(live.decoded)} tokens`)
+          ? `reading ${num(live.prompt_done)}/${num(live.prompt_tokens)}` + readTag
+          : `writing ${num(live.decoded)} tokens` + writeTag)
     : "idle";
   // a reply that has started writing has no prompt left to read, which is why the two are told apart by the
   // prompt counter rather than by a state the server would have to keep for itself
@@ -410,12 +431,17 @@ function draw(d) {
   const stale = now > 0 && ageS !== null && ageS > cadenceLimit("read", ageS);
   const since = prefill ? (live.prompt_rate_sustained || 0) : 0;
   const read = now || since;
-  // the reply's current speed is the span its last tokens were written in, which the server measured. The average over
-  // the whole reply is only shown when there are too few recent tokens to measure a span from - a reply one token into
-  // itself has no recent speed - and then the line says it is an average, because an average presented as a live rate
-  // is the number that seems to fade out as a reply goes on.
-  const avgWrite = running && !prefill ? rate(live.decoded, live.output_seconds) : 0;
-  const recent = running && !prefill ? live.output_rate : null;
+  // the writer's own state decides the writing tile: with two conversations in flight the reader can be prefilling
+  // while this tile has a reply very much being written, so the gate is the writer's counters and not the reader's
+  // phase. output_seconds is the writer's own clock, zeroed when its reply ends, so it says "writing now" and
+  // nothing else - decoded alone stays at the finished reply's count until the next one starts. The reply's current
+  // speed is the span its last tokens were written in, which the server measured. The average over the whole reply is
+  // only shown when there are too few recent tokens to measure a span from - a reply one token into itself has no
+  // recent speed - and then the line says it is an average, because an average presented as a live rate is the number
+  // that seems to fade out as a reply goes on.
+  const writing = running && live.output_seconds > 0;
+  const avgWrite = writing ? rate(live.decoded, live.output_seconds) : 0;
+  const recent = writing ? live.output_rate : null;
   const write = recent || avgWrite;
   // once a reply is finished the server keeps no counters for it, and the write tile would show a dash. The last
   // reply's rate is a past number: it is drawn dimmed like a stale rate, named as the last reply, and left out of the
@@ -429,9 +455,15 @@ function draw(d) {
   // The tower's seconds are the one exception: neither reading nor writing happens in them, and a sample of 0 would
   // draw a rate that fell to nothing where the truth is a rate that was never measurable. The clock still runs, so
   // the gap takes its real width at the right-hand end of the plot.
+  // The graphs draw the engine, not the slot: the rate of whoever is reading, and the writers' rates added together,
+  // so the line keeps moving as the active slot changes under TORC_SLOTS. Where the engine's own number is not
+  // measurable - a reply one token into itself has no recent span - the tile's number stands in, which for a single
+  // slot is the same number either way.
+  const graphRead = live.engine_read_rate || read;
+  const graphWrite = live.engine_write_rate || write;
   const was = wasBusy;
   tick(running);
-  if ((running && !vision) || was) { push("read", read); push("write", write); }
+  if ((running && !vision) || was) { push("read", graphRead); push("write", graphWrite); }
   $("read").textContent = read ? `${num(read, 1)} tok/s` : "–";
   // a rate that has not moved for minutes is shown dimmed rather than dropped: it is the speed the last block of
   // this prompt was read at, which is the best guess at the one being read, but it is not a number that is moving
@@ -491,15 +523,15 @@ function draw(d) {
         + `, read at ${num(lastRead, 1)} tok/s` : "idle");
   $("write").textContent = write ? `${num(write, 1)} tok/s` : "–";
   $("writesub").textContent = running
-    ? (vision ? "nothing yet"
-      : prefill
-        // "nothing yet" only stands until the server has answered something: after that the last reply's speed is a
-        // real number about this server, and the sentence that explains why there is none is the worse filler
-        ? (lastWrite ? `the last reply: ${num(last.output)} tokens at ${num(lastWrite, 1)} tok/s`
-                     : "nothing yet")
-        : `${num(live.decoded)} tokens · ${num(live.output_seconds, 1)} s · `
-          + (recent ? "rate over the last tokens"
-                    : "average over the reply so far, too few tokens yet for a current rate"))
+    ? (writing
+      ? `${num(live.decoded)} tokens · ${num(live.output_seconds, 1)} s · `
+        + (recent ? "rate over the last tokens"
+                  : "average over the reply so far, too few tokens yet for a current rate")
+      : vision ? "nothing yet"
+        // the reader is working and this writer has nothing of its own yet: the last reply's speed is a real number
+        // about this server, and the sentence that explains why there is none is the worse filler
+        : (lastWrite ? `the last reply: ${num(last.output)} tokens at ${num(lastWrite, 1)} tok/s`
+                     : "nothing yet"))
     : (lastWrite ? `the last reply: ${num(last.output)} tokens at ${num(lastWrite, 1)} tok/s` : "idle");
   spark("read", "readspark", "var(--read)"); spark("write", "writespark", "var(--write)");
   const t = d.totals || {};
