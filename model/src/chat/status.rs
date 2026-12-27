@@ -933,6 +933,7 @@ pub fn mem_stats() -> Option<([u64; 4], &'static str)> {
 }
 
 /// Parse /proc/meminfo (kB figures) into bytes. Used = total - MemAvailable; swap = total - free.
+#[cfg(any(target_os = "linux", test))]
 fn meminfo_stats(text: &str) -> Option<[u64; 4]> {
     let mut vals: [Option<u64>; 4] = [None, None, None, None];
     for line in text.lines() {
@@ -968,42 +969,32 @@ fn mem_stats_impl() -> Option<([u64; 4], &'static str)> {
 
 #[cfg(windows)]
 fn mem_stats_impl() -> Option<([u64; 4], &'static str)> {
+    // MEMORYSTATUSEX in the shape runtime/weights.rs declares it, so the crate has one signature for the function:
+    // `rest` is the page file's total and available, then three fields nothing here reads
     #[repr(C)]
-    struct MemStatusEx {
-        length: u32,
+    struct Status {
+        len: u32,
         load: u32,
         total_phys: u64,
         avail_phys: u64,
-        total_page: u64,
-        avail_page: u64,
-        total_virtual: u64,
-        avail_virtual: u64,
-        avail_extended: u64,
+        rest: [u64; 5],
     }
-    #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GlobalMemoryStatusEx(buffer: *mut MemStatusEx) -> i32;
+        fn GlobalMemoryStatusEx(s: *mut Status) -> i32;
     }
-    let mut m = MemStatusEx {
-        length: std::mem::size_of::<MemStatusEx>() as u32,
-        load: 0,
-        total_phys: 0,
-        avail_phys: 0,
-        total_page: 0,
-        avail_page: 0,
-        total_virtual: 0,
-        avail_virtual: 0,
-        avail_extended: 0,
-    };
+    let mut m =
+        Status { len: std::mem::size_of::<Status>() as u32, load: 0, total_phys: 0, avail_phys: 0, rest: [0; 5] };
+    // SAFETY: m is a Status with its length set, as GlobalMemoryStatusEx asks, and lives through the call
     if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
         return None;
     }
+    let (total_page, avail_page) = (m.rest[0], m.rest[1]);
     let ram_used = m.total_phys.saturating_sub(m.avail_phys);
     // The commit charge against the commit limit: what Windows actually tracks toward exhaustion, and what
     // grows the page file. NOT "commit minus RAM" - that counts file-backed mappings (a model's mmap'd
     // weights) that never touch the page file, and over-reports swap by gigabytes.
-    let commit_used = m.total_page.saturating_sub(m.avail_page);
-    Some(([m.total_phys, ram_used, m.total_page, commit_used], "commit"))
+    let commit_used = total_page.saturating_sub(avail_page);
+    Some(([m.total_phys, ram_used, total_page, commit_used], "commit"))
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
