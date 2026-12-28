@@ -225,8 +225,8 @@ fn load_lib(dir: &str) -> Result<impl Fn(&CStr) -> *const c_void, String> {
     })
 }
 
-/// With the NPU tier on, sets two of the Hexagon backend's options, each unless its variable is set already. Called
-/// with set_dsp_path, first thing in main, for the same reason.
+/// With the NPU tier or economy mode on, sets two of the Hexagon backend's options, each unless its variable is set
+/// already. Called with set_dsp_path, first thing in main, for the same reason.
 ///
 /// GGML_HEXAGON_MM_SELECT=2: its FP16 matrix products, which are closer to the CPU path than its default (8-bit weights
 /// and activations) and faster on a long prompt. (abliter8's Qwen4Snap35B runs the backend this way; MIT.)
@@ -234,7 +234,7 @@ fn load_lib(dir: &str) -> Result<impl Fn(&CStr) -> *const c_void, String> {
 /// GGML_HEXAGON_OPPOLL=0: the thread that waits for a graph sleeps until the NPU is done. By default it polls, which
 /// takes CPU time from the experts the CPU computes meanwhile.
 pub fn set_options() {
-    if !crate::switches::on("TORC_NPU") {
+    if !crate::switches::on("TORC_NPU") && !crate::switches::on("TORC_ECONOMY") {
         return;
     }
     for (name, value) in [("GGML_HEXAGON_MM_SELECT", "2"), ("GGML_HEXAGON_OPPOLL", "0")] {
@@ -345,54 +345,6 @@ pub fn load_call<R>(what: &'static str, body: impl FnOnce() -> R) -> Result<R, S
     wait::watched(what, wait::limit().map(|s| s.saturating_mul(wait::LOAD)), || guarded(body))
 }
 
-/// The processor's name, as Windows keeps it.
-#[cfg(windows)]
-fn cpu_name() -> Option<String> {
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn RegGetValueW(
-            key: isize,
-            subkey: *const u16,
-            value: *const u16,
-            flags: u32,
-            kind: *mut u32,
-            data: *mut c_void,
-            size: *mut u32,
-        ) -> i32;
-    }
-    // HKEY_LOCAL_MACHINE, and RRF_RT_REG_SZ
-    const HKLM: isize = 0x8000_0002u32 as i32 as isize;
-    const SZ: u32 = 2;
-    let (k, v) = (wide(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"), wide("ProcessorNameString"));
-    let mut buf = [0u16; 256];
-    let mut size = size_of_val(&buf) as u32;
-    // SAFETY: NUL-terminated wide strings, and a buffer of `size` bytes
-    let rc = unsafe {
-        RegGetValueW(HKLM, k.as_ptr(), v.as_ptr(), SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
-    };
-    (rc == 0).then(|| String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]))
-}
-
-#[cfg(not(windows))]
-fn cpu_name() -> Option<String> {
-    None
-}
-
-/// Whether this is a Snapdragon X2 Elite (Hexagon v81: 64-bit weight mappings, 8 vector threads, 8 MB of VTCM), whose
-/// NPU gets settings of its own. TORC_NPU_X2=0 says no, =1 yes, whatever the chip.
-pub fn x2() -> bool {
-    static X2: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| match crate::switches::get("TORC_NPU_X2") {
-        Some(v) => v != "0",
-        None => cpu_name().is_some_and(|n| is_x2(&n)),
-    });
-    *X2
-}
-
-/// The X2 Elite's part numbers are X2E and more ("Snapdragon(R) X2 Elite - X2E88100 - Qualcomm Oryon(TM) CPU").
-fn is_x2(name: &str) -> bool {
-    name.contains("Snapdragon") && name.contains("X2E")
-}
-
 static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 unsafe extern "C" fn log_cb(level: i32, text: *const c_char, _: *mut c_void) {
@@ -447,7 +399,27 @@ pub struct Xf {
     pub hc_post: Option<unsafe extern "C-unwind" fn(Ctx, T, T, T, T) -> T>,
 }
 
-/// The function at p as the signature the caller gives it (a field of Xf).
+/// The ops of a whole-NPU Qwen4 graph (economy mode, npu_hc.rs) beyond Fns and Xf: looked up apart, so a ggml without
+/// them only lacks that mode.
+#[allow(non_snake_case)]
+pub struct Xe {
+    pub ggml_cpy: unsafe extern "C-unwind" fn(Ctx, T, T) -> T,
+    pub ggml_cast: unsafe extern "C-unwind" fn(Ctx, T, i32) -> T,
+    pub ggml_fill: unsafe extern "C-unwind" fn(Ctx, T, f32) -> T,
+    pub ggml_sub: unsafe extern "C-unwind" fn(Ctx, T, T) -> T,
+    pub ggml_abs: unsafe extern "C-unwind" fn(Ctx, T) -> T,
+    pub ggml_sgn: unsafe extern "C-unwind" fn(Ctx, T) -> T,
+    pub ggml_sqrt: unsafe extern "C-unwind" fn(Ctx, T) -> T,
+    pub ggml_relu: unsafe extern "C-unwind" fn(Ctx, T) -> T,
+    pub ggml_clamp: unsafe extern "C-unwind" fn(Ctx, T, f32, f32) -> T,
+    pub ggml_scale_bias: unsafe extern "C-unwind" fn(Ctx, T, f32, f32) -> T,
+    pub ggml_top_k: unsafe extern "C-unwind" fn(Ctx, T, i32) -> T,
+    pub ggml_gated_delta_net: unsafe extern "C-unwind" fn(Ctx, T, T, T, T, T, T, i64) -> T,
+    pub ggml_quantize_chunk:
+        unsafe extern "C-unwind" fn(i32, *const f32, *mut c_void, i64, i64, i64, *const f32) -> usize,
+}
+
+/// The function at p as the signature the caller gives it (a field of Xf or Xe).
 ///
 /// # Safety
 /// F is a function pointer type, and p points at a function of that signature.
@@ -487,6 +459,31 @@ impl Xf {
     }
 }
 
+impl Xe {
+    /// Every pointer from `get`, or None if one is missing.
+    unsafe fn load(get: &dyn Fn(&CStr) -> *const c_void) -> Option<Xe> {
+        let p = |n: &CStr| Some(get(n)).filter(|p| !p.is_null());
+        // SAFETY: each export has the signature ggml.h (llama.cpp 56354d, GenieX v0.13.0) declares for it
+        unsafe {
+            Some(Xe {
+                ggml_cpy: entry(p(c"ggml_cpy")?),
+                ggml_cast: entry(p(c"ggml_cast")?),
+                ggml_fill: entry(p(c"ggml_fill")?),
+                ggml_sub: entry(p(c"ggml_sub")?),
+                ggml_abs: entry(p(c"ggml_abs")?),
+                ggml_sgn: entry(p(c"ggml_sgn")?),
+                ggml_sqrt: entry(p(c"ggml_sqrt")?),
+                ggml_relu: entry(p(c"ggml_relu")?),
+                ggml_clamp: entry(p(c"ggml_clamp")?),
+                ggml_scale_bias: entry(p(c"ggml_scale_bias")?),
+                ggml_top_k: entry(p(c"ggml_top_k")?),
+                ggml_gated_delta_net: entry(p(c"ggml_gated_delta_net")?),
+                ggml_quantize_chunk: entry(p(c"ggml_quantize_chunk")?),
+            })
+        }
+    }
+}
+
 /// GenieX's ggml, with an HTP0 session open.
 pub struct Ggml {
     pub f: Fns,
@@ -498,6 +495,8 @@ pub struct Ggml {
     pub tensor_alloc: Option<unsafe extern "C-unwind" fn(Buffer, T, *mut c_void) -> i32>,
     /// the recurrent layer's extra ops (Xf), when this ggml has them all
     pub x: Option<Xf>,
+    /// economy mode's extra ops (Xe), when this ggml has them all
+    pub xe: Option<Xe>,
 }
 
 // SAFETY: one model owns it and calls it from one thread at a time
@@ -580,8 +579,8 @@ impl Ggml {
                 std::mem::transmute::<*const c_void, unsafe extern "C-unwind" fn(Buffer, T, *mut c_void) -> i32>(p)
             });
             // SAFETY: the lookup of this ggml's exports
-            let x = Xf::load(&get);
-            Ok(Ggml { f, be, buft, get_data, tensor_alloc, x })
+            let (x, xe) = (Xf::load(&get), Xe::load(&get));
+            Ok(Ggml { f, be, buft, get_data, tensor_alloc, x, xe })
         }
     }
 
@@ -608,16 +607,6 @@ impl Drop for Ggml {
             // outlive it
             unsafe { free(be) }
         });
-    }
-}
-
-#[cfg(test)]
-mod names {
-    #[test]
-    fn the_x2_is_known_by_its_name() {
-        assert!(super::is_x2("Snapdragon(R) X2 Elite - X2E88100 - Qualcomm Oryon(TM) CPU"));
-        assert!(!super::is_x2("Snapdragon(R) X Elite - X1E80100 - Qualcomm(R) Oryon(TM) CPU"));
-        assert!(!super::is_x2("AMD Ryzen 9 9950X 16-Core Processor"));
     }
 }
 

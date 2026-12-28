@@ -79,7 +79,7 @@ either on.
 
 The server writes one reply at a time; other chat requests queue in order (`TORC_SLOTS=N` holds N chats that take turns,
 except on Gemma 4, gpt-oss and Inkling 2), while /health, /slots, /metrics and the model list answer at once. Greedy
-decoding by default; `temperature`, `top_k`, `top_p`, `seed`, `presence_penalty` and `frequency_penalty` are honoured,
+decoding by default; `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `presence_penalty` and `frequency_penalty` are honoured,
 and so are stop sequences (`stop`, or `stop_sequences` on the Messages API; not looked for in the reasoning).
 `reasoning_effort` is `low`, `medium` or `high` on gpt-oss, and `low`, `high` or `xhigh` on Qwen4. Ctrl+C or SIGTERM ends
 the server cleanly within 8 seconds: prefer it to killing the process, which on Linux can leave the NPU's driver stuck. Gemma 4

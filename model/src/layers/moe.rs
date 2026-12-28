@@ -201,9 +201,9 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             // IQ4_XS SAFETY: as above
             return unsafe { kernels::neon::iq4xs_matmul(w, rb, y.len(), x.k, 1, y.as_mut_ptr(), y.len()) };
         }
-        // a nibble copy of these rows (repack::iq3_nibbles, iq3xxs_nibbles) goes through iq3s_lay_matmul /
-        // iq3xxs_lay_matmul, with the same bits
-        if (ty == 21 || ty == 18)
+        // a nibble copy of these rows (repack::iq3_nibbles, iq3xxs_nibbles, iq2_nibbles) goes through iq3s_lay_matmul /
+        // iq3xxs_lay_matmul / iq2_lay_matmul, with the same bits
+        if (ty == 21 || kernels::iqg_covers(ty))
             // SAFETY: as for Q6_K's klay_matmul above
             && unsafe { klay_matmul(ty, &w[..y.len() * rb], y.len(), x, 1, y.as_mut_ptr(), y.len()) }
         {
@@ -399,6 +399,30 @@ fn use_kmm(ty: u32, nv: usize) -> bool {
     }
     #[allow(unreachable_code)]
     false
+}
+
+/// The forms (dot_multi_rows's pk, pk6 and pkk) in which nv vectors go to m's kernel: use_mmla, use_q6m (use_q6e for an
+/// expert's matrix) and use_kmm, and with a laid-out copy of a Q4_K, Q5_K or Q6_K matrix SMMLA from 2 vectors rather
+/// than 4: it is ahead from there (Snapdragon X, 8 cores, streaming from RAM: Q5_K 297 GMAC/s against 243 for 2 vectors
+/// and 386 against 317 for 3, Q4_K 360 against 340 and 542 against 423, Q6_K 221 against 200 and 292 against 269).
+/// TORC_KMM_MIN and TORC_KMM=0 still say for Q4_K and Q5_K.
+fn form_of(m: &Mat, nv: usize, expert: bool) -> [bool; 3] {
+    let q6 = if expert { use_q6e(m.ty, nv) } else { use_q6m(m, nv) };
+    #[allow(unused_mut)]
+    let mut form = [use_mmla(m.ty, nv), q6, use_kmm(m.ty, nv)];
+    #[cfg(target_arch = "aarch64")]
+    if (2..4).contains(&nv)
+        && matches!(m.ty, 12..=14)
+        && m.rows.is_multiple_of(4)
+        && crate::repack::klay_on()
+        && crate::repack::find(m.data, m.rows).is_some()
+    {
+        static ASKED: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| crate::switches::given("TORC_KMM_MIN") || crate::switches::given("TORC_KMM"));
+        form[1] |= m.ty == 14;
+        form[2] |= m.ty != 14 && !*ASKED;
+    }
+    form
 }
 
 #[allow(unused_variables)]
@@ -645,14 +669,15 @@ unsafe fn dot_multi_rows(
         // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             if r4 > 0 {
-                // a nibble copy of IQ3_S or IQ3_XXS rows (repack::iq3_nibbles) goes through gemm_iq3s_lay /
-                // gemm_iq3xxs_lay, with the same bits
-                let lay = ((ty == 21 || ty == 18) && crate::repack::klay_on())
+                // a nibble copy of IQ3_S, IQ3_XXS or IQ2 rows (repack::iq3_nibbles, iq2_nibbles) goes through
+                // gemm_iq3s_lay / gemm_iq3xxs_lay / gemm_iq2_lay, with the same bits
+                let lay = (ty != 23 && crate::repack::klay_on())
                     .then(|| crate::repack::find(&w[..r4 * row_bytes], r4))
                     .flatten();
                 match lay {
                     Some(lay) if ty == 18 => kernels::neon::gemm_iq3xxs_lay(lay, r4, pk6, nv, nb, y, y_stride),
-                    Some(lay) => kernels::neon::gemm_iq3s_lay(lay, r4, pk6, nv, nb, y, y_stride),
+                    Some(lay) if ty == 21 => kernels::neon::gemm_iq3s_lay(lay, r4, pk6, nv, nb, y, y_stride),
+                    Some(lay) => kernels::neon::gemm_iq2_lay(ty, lay, r4, pk6, nv, nb, y, y_stride),
                     None => kernels::neon::gemm_iqg(ty, &w[..r4 * row_bytes], row_bytes, r4, pk6, nv, nb, y, y_stride),
                 }
             }
@@ -901,11 +926,13 @@ unsafe fn dot_multi_rows(
         });
         let wr = &w[..rows * row_bytes];
         // a laid-out copy of these K-quant rows (TORC_KLAY=1) goes through q45k_lay_matmul / q6_lay_matmul /
-        // q3k_lay_matmul for 1-3 vectors, of IQ3_S / IQ3_XXS rows (repack::iq3_nibbles) iq3s_lay_matmul /
-        // iq3xxs_lay_matmul, and of IQ4_NL rows x4_matmul, with the same bits
+        // q3k_lay_matmul for 1-3 vectors, of IQ3_S, IQ3_XXS and IQ2 rows (repack::iq3_nibbles, iq2_nibbles)
+        // iq3s_lay_matmul / iq3xxs_lay_matmul / iq2_lay_matmul, and of IQ4_NL rows x4_matmul, with the same bits
         // SAFETY: within dot_multi_rows's contract (its # Safety section), which klay_matmul shares; wr is the
         // rows' bytes
-        if matches!(ty, 11..=14 | 18 | 20 | 21) && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) } {
+        if (matches!(ty, 11..=14 | 20 | 21) || kernels::iqg_covers(ty))
+            && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) }
+        {
             return;
         }
         if *MODE == 1 && (matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 21 | 23) || kernels::iqg_on(ty)) {
@@ -951,7 +978,7 @@ unsafe fn dot_multi_rows(
 /// As for dot_multi_rows.
 #[cfg(target_arch = "aarch64")]
 unsafe fn klay_matmul(ty: u32, w: &[u8], rows: usize, x: Q8s, nv: usize, y: *mut f32, y_stride: usize) -> bool {
-    if !(matches!(ty, 11..=14 | 18 | 20 | 21)
+    if !((matches!(ty, 11..=14 | 20 | 21) || kernels::iqg_covers(ty))
         && (1..=3).contains(&nv)
         && rows.is_multiple_of(4)
         && crate::repack::klay_on())
@@ -967,6 +994,8 @@ unsafe fn klay_matmul(ty: u32, w: &[u8], rows: usize, x: Q8s, nv: usize, y: *mut
                 kernels::neon::iq3s_lay_matmul(lay, rows, x.k, nv, y, y_stride)
             } else if ty == 18 {
                 kernels::neon::iq3xxs_lay_matmul(lay, rows, x.k, nv, y, y_stride)
+            } else if kernels::iqg_covers(ty) {
+                kernels::neon::iq2_lay_matmul(ty, lay, rows, x.k, nv, y, y_stride)
             } else if ty == 14 {
                 kernels::neon::q6_lay_matmul(lay, rows, x.k, nv, y, y_stride)
             } else if ty == 11 {
@@ -1200,18 +1229,18 @@ pub fn apply_group_multi_and(
     }
     let mats: Vec<Mat> = jobs.iter().map(|(m, _)| *m).collect();
     // the vectors are packed once for every SMMLA task over them
+    let forms: Vec<[bool; 3]> = mats.iter().map(|m| form_of(m, nv, false)).collect();
     let mm = mats.iter().any(|m| use_mmla(m.ty, nv) || nv >= 4 && q4x4(m.ty, nv));
     let mut pk = crate::scratch::buf::<Pk>("multi.pk", if mm { pack_len(nv, x.len() / nv) } else { 0 });
     if mm {
         pack(x, nv, &mut pk);
     }
-    let q6m: Vec<bool> = mats.iter().map(|m| use_q6m(m, nv)).collect();
-    let m6 = q6m.iter().any(|&b| b);
+    let m6 = forms.iter().any(|f| f[1]);
     let mut pk6 = crate::scratch::buf::<Pk6>("multi.pk6", if m6 { pack6_len(nv, x.len() / nv) } else { 0 });
     if m6 {
         pack6(x, nv, &mut pk6);
     }
-    let mk = mats.iter().any(|m| use_kmm(m.ty, nv));
+    let mk = forms.iter().any(|f| f[2]);
     let mut pkk = crate::scratch::buf::<Pkk>("multi.pkk", if mk { packk_len(nv, x.len() / nv) } else { 0 });
     if mk {
         packk(x, nv, &mut pkk);
@@ -1238,14 +1267,80 @@ pub fn apply_group_multi_and(
         let m = &mats[j];
         let rb = m.data.len() / m.rows;
         let pk: &[Pk] = if use_mmla(m.ty, nv) || nv >= 4 && q4x4(m.ty, nv) { &pk } else { &[] };
-        let pk6: &[Pk6] = if q6m[j] { &pk6 } else { &[] };
-        let pkk: &[Pkk] = if use_kmm(m.ty, nv) { &pkk } else { &[] };
+        let pk6: &[Pk6] = if forms[j][1] { &pk6 } else { &[] };
+        let pkk: &[Pkk] = if forms[j][2] { &pkk } else { &[] };
         // SAFETY: task t writes y[v * rows + r0 .. + n] for each v, disjoint from every other task's elements, and y
         // holds nv * rows (asserted above)
         unsafe {
             dot_multi_rows(m.ty, &m.data[r0 * rb..(r0 + n) * rb], rb, n, x, pk, pk6, pkk, nv, p.0.add(r0), m.rows)
         };
     });
+}
+
+/// One matrix against the vectors of a short pass (pool::few), its rows as items of a sweep that also does other work:
+/// a last stage whose input the stage before makes. The kernels, and so the bits, are apply_group_multi's.
+pub(crate) struct PassRows<'a> {
+    m: Mat<'a>,
+    nv: usize,
+    /// the rows an item takes
+    run: usize,
+    /// whether the vectors go to the kernels packed, in each of the three forms
+    form: [bool; 3],
+    packs: Packs,
+}
+
+impl<'a> PassRows<'a> {
+    pub(crate) fn new(m: Mat<'a>, nv: usize) -> PassRows<'a> {
+        let nb = m.cols / QK;
+        let form = form_of(&m, nv, false);
+        let len = [pack_len(nv, nb), pack6_len(nv, nb), packk_len(nv, nb)];
+        let at = vec![[0; 3], std::array::from_fn(|k| if form[k] { len[k] } else { 0 })];
+        let run = m.rows.div_ceil(4 * pool::get().threads).next_multiple_of(16);
+        PassRows { m, nv, run, form, packs: Packs::at(["pass.pk", "pass.pk6", "pass.pkk"], at) }
+    }
+
+    /// The items that pack the vectors (0 or 1), and the ones that multiply.
+    pub(crate) fn items(&self) -> (usize, usize) {
+        (self.form.contains(&true) as usize, self.m.rows.div_ceil(self.run))
+    }
+
+    fn span(&self, i: usize) -> (usize, usize) {
+        (i * self.run, self.run.min(self.m.rows - i * self.run))
+    }
+
+    /// The bytes item i reads.
+    pub(crate) fn reads(&self, i: usize) -> &'a [u8] {
+        let (r0, rn) = self.span(i);
+        self.m.reads(r0, rn)
+    }
+
+    /// The packing item.
+    ///
+    /// # Safety
+    /// x holds the nv vectors, and nothing else uses this object meanwhile.
+    pub(crate) unsafe fn pack(&self, x: Q8s) {
+        // SAFETY: by this function's contract
+        unsafe { self.packs.fill(0, x, self.nv) }
+    }
+
+    /// Item i: its rows against the vectors x, output (v, r) into y[v * rows + r].
+    ///
+    /// # Safety
+    /// x holds the nv vectors and pack is done with them; y has nv x rows elements, and nothing else touches item i's.
+    pub(crate) unsafe fn rows(&self, i: usize, x: Q8s, y: SyncPtr<f32>) {
+        let (m, (r0, rn)) = (&self.m, self.span(i));
+        let rb = m.data.len() / m.rows;
+        let w = &m.data[r0 * rb..(r0 + rn) * rb];
+        assert!(x.len() == self.nv * (m.cols / QK));
+        // SAFETY: by this function's contract
+        unsafe {
+            if self.nv == 1 {
+                return dot_rows(m.ty, w, rb, x, y.slice(r0, rn));
+            }
+            let (pk, pk6, pkk) = self.packs.of(0, self.form);
+            dot_multi_rows(m.ty, w, rb, rn, x, pk, pk6, pkk, self.nv, y.at(r0), m.rows);
+        }
+    }
 }
 
 pub struct MoeLayer {
@@ -1814,12 +1909,18 @@ pub struct NpuSide<'a> {
 
 /// A block's router logits (n x experts) and shared expert output (n x d_model, before its gate), computed elsewhere
 /// (TORC_NPU_LAYER=moe: in the layer's NPU graph): moe_tokens_pre takes them instead of computing them.
+#[derive(Default)]
 pub struct MoePre<'a> {
     pub logits: Option<&'a [f32]>,
     pub shared: Option<&'a [f32]>,
     /// the routes themselves (TORC_NPU_LAYER=hot: the block's routes less the pairs the NPU's hot experts take): no
     /// router, no routing, and no hot experts of moe's own
     pub routes: Option<&'a [Vec<(usize, f32)>]>,
+    /// work of the caller's own in the middle of the experts, on this thread (npu::front_begin's graph collected and
+    /// the next one started). Asked between two parts of a big block's gate and up products: with false it may say no
+    /// (false) and is asked again; once it has said true it is not asked again. A block that has no such parts never
+    /// asks, so the caller sees to that
+    pub mid: Option<&'a dyn Fn(bool) -> bool>,
 }
 
 /// A block's routes from its router logits (n rows of the layer's experts), as moe_tokens routes them (and recorded
@@ -1971,10 +2072,21 @@ fn moe_tokens_inner(
     } else {
         by_rows
     };
+    let mut routes: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
+    let mut routed = false;
     // TORC_ROUTER_F32=1: the logits come from the f32 router alone (logits_f32), so the fp16 / f64 sums are skipped
     if !npu_router && by_rows && ly.router32.is_empty() {
         let lp = SyncPtr::new(&mut logits);
-        pool::par_for(ne.div_ceil(8), &|i| {
+        // qwen4exp, a pass of a few: its tokens (bf16 values) in f64, for router_pass
+        #[cfg(target_arch = "aarch64")]
+        let xd: Vec<f64> = if ly.hc && pool::few(n) { xn.iter().map(|&v| v as f64).collect() } else { Vec::new() };
+        let rows = |i: usize| {
+            #[cfg(target_arch = "aarch64")]
+            if !xd.is_empty() {
+                // SAFETY: item i owns column e of every token's logits
+                let mut put = |t: usize, e: usize, v: f32| unsafe { *lp.at(t * ne + e) = v };
+                return crate::hc::router_pass(&ly.router, dm, i * 8, (i * 8 + 8).min(ne), &xd, n, &mut put);
+            }
             for e in i * 8..(i * 8 + 8).min(ne) {
                 let row = &ly.router[e * dm..(e + 1) * dm];
                 #[allow(unused_mut)]
@@ -2022,7 +2134,17 @@ fn moe_tokens_inner(
                     unsafe { *lp.at(t * ne + e) = dot_router(row, &xn[t * dm..(t + 1) * dm]) };
                 }
             }
-        });
+        };
+        if pool::few(n) && !crate::switches::given("TORC_DUMP_ROUTER") {
+            // a short pass: each token's route in the same sweep, once the logits are there
+            let rp = SyncPtr::new(&mut routes);
+            // SAFETY: item t owns token t's logits (the rows' stage is done) and route
+            let one = |t: usize| unsafe { rp.slice(t, 1)[0] = route(lp.slice(t * ne, ne), k, ly) };
+            pool::par_stages_dynamic(&[pool::Stage::new(ne.div_ceil(8), &rows), pool::Stage::new(n, &one)]);
+            routed = true;
+        } else {
+            pool::par_for(ne.div_ceil(8), &rows);
+        }
     }
     if !ly.router32.is_empty() {
         logits_f32(ly, xn, dm, ne, n, &mut logits);
@@ -2033,8 +2155,7 @@ fn moe_tokens_inner(
         let b: Vec<u8> = logits[..n * ne].iter().flat_map(|a| a.to_le_bytes()).collect();
         let _ = std::fs::write(format!("{dir}/router{}.f32", ly.layer), b);
     }
-    let mut routes: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
-    {
+    if !routed {
         let (lp, rp) = (SyncPtr::new(&mut logits), SyncPtr::new(&mut routes));
         // SAFETY: item t owns token t's logits and route
         let one = |t: usize| unsafe { rp.slice(t, 1)[0] = route(lp.slice(t * ne, ne), k, ly) };
@@ -2268,7 +2389,7 @@ pub(crate) fn run_ejobs_with<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
     if fused_on(xq.len() / nb, || jobs.iter().map(|j| parts_of(j.toks.len())).sum()) {
         assert!(jobs.iter().all(|j| (j.g0 + j.toks.len()) * dm <= dall.len()));
         let work: Vec<Work> = jobs.iter().map(|j| Work { mats: j.mats, toks: &j.toks, wts: &[], row: j.g0 }).collect();
-        return experts_fused(hc, act, &work, xq, nb, dm, Out::Rows(SyncPtr::new(dall)), &mut lap, [2, 5]);
+        return experts_fused(hc, act, &work, xq, nb, dm, Out::Rows(SyncPtr::new(dall)), &mut lap, [2, 5], None);
     }
     let ffmax = jobs.iter().map(|j| j.mats[0].rows.div_ceil(QK) * QK).max().unwrap_or(QK);
     let mut rowsq = crate::scratch::q8("moe.rowsq", np * nb);
@@ -2496,6 +2617,9 @@ fn fused_on(n: usize, parts: impl Fn() -> usize) -> bool {
 /// so more of them are better until their hidden states and outputs no longer sit in the core's caches.
 const PART: usize = 64;
 
+/// How many times at most experts_fused asks MoePre::mid.
+const MID_PARTS: usize = 8;
+
 /// The parts experts_fused cuts an expert with nv tokens into: whole pairs, at most PART tokens each.
 fn parts_of(nv: usize) -> usize {
     nv.div_ceil(2).div_ceil(PART / 2)
@@ -2550,6 +2674,7 @@ fn experts_fused<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
     out: Out,
     lap: &mut crate::Laps,
     laps: [usize; 2],
+    mid: Option<&dyn Fn(bool) -> bool>,
 ) {
     let fqb_of = |j: &Work| j.mats[0].rows.div_ceil(QK);
     let mut parts: Vec<Part> = Vec::new();
@@ -2579,8 +2704,8 @@ fn experts_fused<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
         order.sort_by_key(|&i| std::cmp::Reverse(parts[i].n));
         let hp = pool::Q8Ptr::new(h_q8.view_mut());
         let (pp, ppk, pp6) = (SyncPtr::new(&mut hpk), SyncPtr::new(&mut hpkk), SyncPtr::new(&mut hpk6));
-        pool::par_for_dynamic(order.len(), &|oi| {
-            let p = &parts[order[oi]];
+        let run = |pi: usize| {
+            let p = &parts[pi];
             let (j, nv) = (&jobs[p.j], p.n);
             let [gate, up, down] = &j.mats;
             let mut x = crate::scratch::q8("moe.part_x", nv * nb);
@@ -2651,7 +2776,20 @@ fn experts_fused<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
                     pack6(q, nv, pp6.slice(p.pk6, pack6_len(nv, fqb)));
                 }
             }
-        });
+        };
+        // with work of the caller's (MoePre::mid), an eighth of each size at a time until that is done, then the rest
+        let mut eighths = 0;
+        while let Some(mid) = mid.filter(|_| eighths < MID_PARTS) {
+            let some: Vec<usize> = order.iter().skip(eighths).step_by(MID_PARTS).copied().collect();
+            pool::par_for_dynamic(some.len(), &|i| run(some[i]));
+            eighths += 1;
+            if mid(eighths == MID_PARTS) {
+                break;
+            }
+        }
+        let mut at = 0..;
+        order.retain(|_| at.next().is_some_and(|i| i % MID_PARTS >= eighths));
+        pool::par_for_dynamic(order.len(), &|oi| run(order[oi]));
     }
     lap.lap(laps[0]);
     // the output rows in runs that get shorter towards the end (guided claims, made once: a run goes through every
@@ -2913,6 +3051,10 @@ fn moe_tokens_jobs(
         });
         np += n;
     }
+    if gpu.is_none() && pre.is_none() && pool::few(n) && !crate::npu::takes(&[], n) {
+        prof.lap(1);
+        return jobs_few(ly, &jobs, shared_job, xn, xq, n, dm, np, x, prof);
+    }
     // the jobs the device takes (the routed jobs come first in increasing expert id, then the shared one)
     let mut gpu_job = vec![false; jobs.len()];
     if let Some(g) = gpu.as_mut() {
@@ -3025,13 +3167,10 @@ fn moe_tokens_jobs(
             MOE_HOT[1].fetch_add(hp as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    // the shared expert's weight for token t: its sigmoid gate
-    let gate_of = |t: usize| match &ly.shexp_gate {
-        Some(gv) if ly.hc => crate::ops::sigmoid(crate::hc::dot_dbl(gv, &xn[t * dm..(t + 1) * dm])),
-        Some(gv) => crate::ops::sigmoid(kops::dot_f32(gv, &xn[t * dm..(t + 1) * dm])),
-        None => 1.0,
-    };
+    // the shared expert's weight for token t
+    let gate_of = |t: usize| shared_gate(ly, &xn[t * dm..(t + 1) * dm]);
     let act = |g: &[f32], u: &[f32], h: &mut [f32]| crate::act::glu_row(ly.gelu, g, u, h);
+    let mid = pre.and_then(|p| p.mid);
     // a big block (fused_on) with all its routed experts here: experts_fused, straight into the tokens' rows of x (in
     // increasing expert id, which is the job order)
     let fused = fused_on(n, || {
@@ -3055,7 +3194,7 @@ fn moe_tokens_jobs(
             })
             .collect();
         prof.lap(4);
-        experts_fused(ly.hc, act, &work, xq, nb, dm, Out::Sum(SyncPtr::new(x), n), prof, [5, 8]);
+        experts_fused(ly.hc, act, &work, xq, nb, dm, Out::Sum(SyncPtr::new(x), n), prof, [5, 8], mid);
         if on_npu {
             if !crate::npu::finish() {
                 return err(format!("npu: the shared expert failed; this pass fails{}", crate::npu::after_fail()));
@@ -3093,7 +3232,7 @@ fn moe_tokens_jobs(
             .map(|(_, j)| Work { mats: j.mats, toks: &j.toks, wts: &[], row: j.p0 })
             .collect();
         prof.lap(4);
-        experts_fused(ly.hc, act, &work, xq, nb, dm, Out::Rows(SyncPtr::new(&mut down_out)), prof, [5, 8]);
+        experts_fused(ly.hc, act, &work, xq, nb, dm, Out::Rows(SyncPtr::new(&mut down_out)), prof, [5, 8], mid);
     } else {
         jobs_by_rows(ly, &jobs, &cpu_job, shared_job, xq, n, nb, dm, np, &mut down_out, prof);
     }
@@ -3159,6 +3298,287 @@ fn moe_tokens_jobs(
         }
     });
     prof.lap(10);
+    Ok(())
+}
+
+/// The shared expert's weight for the token whose normed row is xt: its sigmoid gate (1 without one).
+fn shared_gate(ly: &MoeLayer, xt: &[f32]) -> f32 {
+    match &ly.shexp_gate {
+        Some(gv) if ly.hc => crate::ops::sigmoid(crate::hc::dot_dbl(gv, xt)),
+        Some(gv) => crate::ops::sigmoid(kops::dot_f32(gv, xt)),
+        None => 1.0,
+    }
+}
+
+/// Vectors side by side in the forms the SMMLA kernels take them (dot_multi_rows's pk, pk6 and pkk), for the products
+/// of a short pass, made and read by the items of one sweep: job j's lie at at[j]..at[j + 1] of each, empty where its
+/// types do not go that way.
+struct Packs {
+    pk: SyncPtr<Pk>,
+    pk6: SyncPtr<Pk6>,
+    pkk: SyncPtr<Pkk>,
+    at: Vec<[usize; 3]>,
+    /// what the pointers point into
+    _bufs: (crate::scratch::Buf<Pk>, crate::scratch::Buf<Pk6>, crate::scratch::Buf<Pkk>),
+}
+
+impl Packs {
+    /// Room for each job's nv vectors, in the forms that go to its matrices.
+    fn new<'a>(names: [&'static str; 3], jobs: impl Iterator<Item = (&'a [Mat<'a>], usize)>) -> Packs {
+        let mut at = vec![[0usize; 3]];
+        for (mats, nv) in jobs {
+            let nb = mats[0].cols / QK;
+            let len = [pack_len(nv, nb), pack6_len(nv, nb), packk_len(nv, nb)];
+            let forms: Vec<[bool; 3]> = mats.iter().map(|m| form_of(m, nv, true)).collect();
+            let l = at[at.len() - 1];
+            at.push(std::array::from_fn(|k| l[k] + if forms.iter().any(|f| f[k]) { len[k] } else { 0 }));
+        }
+        Packs::at(names, at)
+    }
+
+    fn at(names: [&'static str; 3], at: Vec<[usize; 3]>) -> Packs {
+        let [a, b, c] = at[at.len() - 1];
+        let mut bufs =
+            (crate::scratch::buf(names[0], a), crate::scratch::buf(names[1], b), crate::scratch::buf(names[2], c));
+        let (pk, pk6, pkk) = (SyncPtr::new(&mut bufs.0), SyncPtr::new(&mut bufs.1), SyncPtr::new(&mut bufs.2));
+        Packs { pk, pk6, pkk, at, _bufs: bufs }
+    }
+
+    fn any(&self, j: usize) -> bool {
+        self.at[j] != self.at[j + 1]
+    }
+
+    /// Job j's packed vectors, in the forms asked for.
+    ///
+    /// # Safety
+    /// They are filled and no longer change.
+    unsafe fn of(&self, j: usize, form: [bool; 3]) -> (&[Pk], &[Pk6], &[Pkk]) {
+        let (a, b) = (self.at[j], self.at[j + 1]);
+        // SAFETY: job j's part, by this function's contract
+        unsafe {
+            (
+                if form[0] { self.pk.slice(a[0], b[0] - a[0]) } else { &[] },
+                if form[1] { self.pk6.slice(a[1], b[1] - a[1]) } else { &[] },
+                if form[2] { self.pkk.slice(a[2], b[2] - a[2]) } else { &[] },
+            )
+        }
+    }
+
+    /// Packs job j's nv vectors x.
+    ///
+    /// # Safety
+    /// Nothing else touches job j's part meanwhile.
+    unsafe fn fill(&self, j: usize, x: Q8s, nv: usize) {
+        let (a, b) = (self.at[j], self.at[j + 1]);
+        // SAFETY: job j's part, by this function's contract
+        unsafe {
+            if a[0] < b[0] {
+                pack(x, nv, self.pk.slice(a[0], b[0] - a[0]));
+            }
+            if a[1] < b[1] {
+                pack6(x, nv, self.pk6.slice(a[1], b[1] - a[1]));
+            }
+            if a[2] < b[2] {
+                packk(x, nv, self.pkk.slice(a[2], b[2] - a[2]));
+            }
+        }
+    }
+
+    /// Rows r0..r0 + rn of m against job j's nv vectors x, packed or not as m's type takes them.
+    ///
+    /// # Safety
+    /// As dot_multi_rows, and job j's part is filled and no longer changes.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn rows(&self, j: usize, m: &Mat, r0: usize, rn: usize, x: Q8s, nv: usize, y: *mut f32, ys: usize) {
+        let rb = m.data.len() / m.rows;
+        // SAFETY: by this function's contract
+        unsafe {
+            let (pk, pk6, pkk) = self.of(j, form_of(m, nv, true));
+            dot_multi_rows(m.ty, &m.data[r0 * rb..(r0 + rn) * rb], rb, rn, x, pk, pk6, pkk, nv, y, ys);
+        }
+    }
+}
+
+/// moe_tokens_jobs from the jobs on for a pass of a few tokens (pool::few), all of it on the CPU, in one sweep of the
+/// pool whose items are claimed as threads get free: each job's vectors gathered and packed where they have to be,
+/// runs of its gate and up rows, its hidden states (made by whichever thread ends its gate and up), runs of its down
+/// rows, and the tokens' sums of all the jobs' outputs in the order of the jobs. As steps of their own these are up to
+/// eight fork-joins a layer, with the gathering on one thread. An item waits for the ones it needs, which come before
+/// it. Every value comes from the same calls as in jobs_by_rows, so the bits are the same.
+#[allow(clippy::too_many_arguments)]
+fn jobs_few(
+    ly: &MoeLayer,
+    jobs: &[Job],
+    shared_job: Option<usize>,
+    xn: &[f32],
+    xq: Q8s,
+    n: usize,
+    dm: usize,
+    np: usize,
+    x: &mut [f32],
+    prof: &mut crate::Laps,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    assert!(x.len() >= n * dm && jobs.iter().all(|j| j.mats[2].rows == dm && j.mats[1].rows == j.mats[0].rows));
+    let nb = dm / QK;
+    let ffmax = jobs.iter().map(|j| j.mats[0].rows.div_ceil(QK) * QK).max().unwrap_or(QK);
+    let fqb_of = |j: &Job| j.mats[0].rows.div_ceil(QK);
+    // a job whose tokens lie one after another reads them where they are
+    let in_place = |j: &Job| j.toks[j.toks.len() - 1] - j.toks[0] + 1 == j.toks.len();
+    // the rows an item takes: a few items a thread at least, and no more than a core's share of a wait at the end
+    let th = pool::get().threads.max(1);
+    let run_of = |rows: usize, most: usize| {
+        let want = (jobs.len() * rows / (6 * th)).clamp(16, most);
+        (want / 16 * 16).max(16)
+    };
+    let (grc, drc) = (run_of(2 * ffmax, 256), run_of(dm, 256));
+    let mut rowsq = crate::scratch::q8("moe.rowsq", np * nb);
+    let px = Packs::new(["moe.pkx", "moe.pk6x", "moe.pkkx"], jobs.iter().map(|j| (&j.mats[..2], j.toks.len())));
+    let ph = Packs::new(["moe.pkh", "moe.pk6h", "moe.pkkh"], jobs.iter().map(|j| (&j.mats[2..], j.toks.len())));
+    let mut gu = crate::scratch::buf::<f32>("moe.gu", np * 2 * ffmax);
+    let mut h_q8 = crate::scratch::q8("moe.h_q8", np * ffmax / QK);
+    let mut down_out = crate::scratch::buf::<f32>("moe.down_out", np * dm);
+    let rq = pool::Q8Ptr::new(rowsq.view_mut());
+    let (gp, hp, dp) = (SyncPtr::new(&mut gu), pool::Q8Ptr::new(h_q8.view_mut()), SyncPtr::new(&mut down_out));
+    let xp = SyncPtr::new(x);
+    // the shared expert first: it has every token, so its steps are the longest
+    let order = shared_job.into_iter().chain((0..jobs.len()).filter(|&ji| Some(ji) != shared_job));
+    // the items, in the order they are claimed
+    let (mut ups, mut downs): (Vec<(usize, usize, usize)>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+    let mut preps: Vec<usize> = Vec::new();
+    for ji in order {
+        let j = &jobs[ji];
+        if !in_place(j) || px.any(ji) {
+            preps.push(ji);
+        }
+        for which in 0..2 {
+            ups.extend((0..j.mats[which].rows).step_by(grc).map(|r0| (ji, which, r0)));
+        }
+        downs.extend((0..dm).step_by(drc).map(|r0| (ji, r0)));
+    }
+    let counts = |of: &dyn Fn(usize) -> usize| -> Vec<AtomicUsize> {
+        (0..jobs.len()).map(|ji| AtomicUsize::new(of(ji))).collect()
+    };
+    // per job: its input vectors are ready, the gate and up items still to come, its hidden states are ready
+    let x_ready = counts(&|ji| !preps.contains(&ji) as usize);
+    let left = counts(&|ji| 2 * jobs[ji].mats[0].rows.div_ceil(grc));
+    let h_ready = counts(&|_| 0);
+    let summed = AtomicUsize::new(0);
+    // job ji's input vectors
+    let x_of = |ji: usize| {
+        let (j, nv) = (&jobs[ji], jobs[ji].toks.len());
+        // SAFETY: gathered (x_ready) before anyone reads them here, and not written again
+        if in_place(j) { xq.sub(j.toks[0] * nb..(j.toks[0] + nv) * nb) } else { unsafe { rq.part(j.p0 * nb, nv * nb) } }
+    };
+    let prep = |ji: usize| {
+        let (j, nv) = (&jobs[ji], jobs[ji].toks.len());
+        // SAFETY: this item alone writes job ji's gathered and packed vectors
+        unsafe {
+            if !in_place(j) {
+                gather_rows(xq, nb, &j.toks, [j.mats[0].ty, j.mats[1].ty], rq.slice(j.p0 * nb, nv * nb));
+            }
+            px.fill(ji, x_of(ji), nv);
+        }
+        x_ready[ji].store(1, Ordering::Release);
+    };
+    // job ji's hidden states, once all of its gate and up rows are there
+    let hidden = |ji: usize| {
+        let (j, fqb) = (&jobs[ji], fqb_of(&jobs[ji]));
+        let (ff, nv) = (j.mats[0].rows, j.toks.len());
+        assert_eq!(j.mats[2].cols, fqb * QK);
+        let mut h = crate::scratch::buf::<f32>("moe.part_h", fqb * QK);
+        h[ff..].fill(0.0);
+        for v in 0..nv {
+            // SAFETY: every gate and up item of the job is done, and this thread alone makes its hidden states
+            let (g, mut q) =
+                unsafe { (gp.slice((j.p0 + v) * 2 * ffmax, 2 * ffmax), hp.slice(j.p0 * ffmax / QK + v * fqb, fqb)) };
+            crate::act::glu_row(ly.gelu, &g[..ff], &g[ffmax..ffmax + ff], &mut h[..ff]);
+            kops::q8k_quantize_one(ly.hc, reads_groups(j.mats[2].ty), &h, q.sub(0..fqb));
+        }
+        // SAFETY: as above
+        unsafe { ph.fill(ji, hp.part(j.p0 * ffmax / QK, nv * fqb), nv) };
+        h_ready[ji].store(1, Ordering::Release);
+    };
+    let up = |i: usize| {
+        let (ji, which, r0) = ups[i];
+        let (j, m) = (&jobs[ji], &jobs[ji].mats[which]);
+        let rn = grc.min(m.rows - r0);
+        if x_ready[ji].load(Ordering::Acquire) < 1 {
+            pool::wait_reading(&x_ready[ji], 1, m.reads(r0, rn));
+        }
+        // SAFETY: this item writes rows r0..r0 + rn of matrix `which` of this job's pairs, and nothing else
+        unsafe {
+            let y = gp.at(j.p0 * 2 * ffmax + which * ffmax + r0);
+            px.rows(ji, m, r0, rn, x_of(ji), j.toks.len(), y, 2 * ffmax);
+        }
+        // AcqRel: the job's other rows become visible to whichever thread makes its hidden states
+        if left[ji].fetch_sub(1, Ordering::AcqRel) == 1 {
+            hidden(ji);
+        }
+    };
+    let down = |i: usize| {
+        let (ji, r0) = downs[i];
+        let (j, m, fqb) = (&jobs[ji], &jobs[ji].mats[2], fqb_of(&jobs[ji]));
+        let rn = drc.min(dm - r0);
+        if h_ready[ji].load(Ordering::Acquire) < 1 {
+            pool::wait_reading(&h_ready[ji], 1, m.reads(r0, rn));
+        }
+        let nv = j.toks.len();
+        // SAFETY: the hidden states are complete; this item writes rows r0..r0 + rn of this job's pairs' outputs
+        unsafe { ph.rows(ji, m, r0, rn, hp.part(j.p0 * ffmax / QK, nv * fqb), nv, dp.at(j.p0 * dm + r0), dm) };
+        summed.fetch_add(1, Ordering::Release);
+    };
+    // each token's (output row, weight) in the order of the jobs, the shared expert's last with its gate made here
+    let mut of: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
+    for (ji, j) in jobs.iter().enumerate().filter(|&(ji, _)| Some(ji) != shared_job) {
+        for (i, &t) in j.toks.iter().enumerate() {
+            of[t].push((jobs[ji].p0 + i, j.wts[i]));
+        }
+    }
+    let mut gates = vec![1.0f32; n];
+    let gates_ready = AtomicUsize::new(if shared_job.is_some() { 0 } else { n });
+    let gtp = SyncPtr::new(&mut gates);
+    let gates_n = if shared_job.is_some() { n } else { 0 };
+    let gate = |t: usize| {
+        // SAFETY: item t owns gate t
+        unsafe { *gtp.at(t) = shared_gate(ly, &xn[t * dm..(t + 1) * dm]) };
+        gates_ready.fetch_add(1, Ordering::Release);
+    };
+    const SUM: usize = 512;
+    let per = dm.div_ceil(SUM);
+    let sum = |i: usize| {
+        pool::wait_for(&summed, downs.len());
+        pool::wait_for(&gates_ready, n);
+        let (t, a) = (i / per, i % per * SUM);
+        let w = SUM.min(dm - a);
+        // SAFETY: every output is there and no longer changes; this item owns elements a..a + w of token t's row
+        unsafe {
+            let xt = xp.slice(t * dm + a, w);
+            for &(p, wt) in &of[t] {
+                kops::axpy_f32(xt, wt, dp.slice(p * dm + a, w));
+            }
+            if let Some(sj) = shared_job {
+                kops::axpy_f32(xt, *gtp.at(t), dp.slice((jobs[sj].p0 + t) * dm + a, w));
+            }
+        }
+    };
+    let ends = [preps.len(), gates_n, ups.len(), downs.len(), n * per];
+    prof.lap(4);
+    pool::par_for_token_flow(ends.iter().sum(), &|mut i| {
+        for (k, &len) in ends.iter().enumerate() {
+            if i < len {
+                return match k {
+                    0 => prep(preps[i]),
+                    1 => gate(i),
+                    2 => up(i),
+                    3 => down(i),
+                    _ => sum(i),
+                };
+            }
+            i -= len;
+        }
+    });
+    prof.lap(5);
     Ok(())
 }
 
@@ -3533,6 +3953,9 @@ pub fn moe_token_with(
         let sp = SyncPtr::new(&mut sh_wt);
         let xp = SyncPtr::new(&mut ex);
         let nr = ne.div_ceil(16);
+        // qwen4exp: the token (bf16 values) in f64, for router_pass
+        #[cfg(target_arch = "aarch64")]
+        let xd: Vec<f64> = if ly.hc && pool::few(1) { xn.iter().map(|&v| v as f64).collect() } else { Vec::new() };
         let router = |i: usize| {
             if i == nr {
                 let gv = ly.shexp_gate.as_ref().unwrap();
@@ -3560,6 +3983,11 @@ pub fn moe_token_with(
                     ));
                 }
                 return;
+            }
+            #[cfg(target_arch = "aarch64")]
+            if !xd.is_empty() {
+                let e1 = e0 + r.len();
+                return crate::hc::router_pass(&ly.router, dm, e0, e1, &xd, 1, &mut |_, e, v| r[e - e0] = v);
             }
             for (j, v) in r.iter_mut().enumerate() {
                 let e = e0 + j;
@@ -3955,6 +4383,124 @@ mod tests {
         }
     }
 
+    /// A matrix of type ty with random weights.
+    fn random_mat(ty: u32, rows: usize, cols: usize, next: &mut dyn FnMut() -> u64) -> Vec<u8> {
+        let (bs, qk) = kernels::dequant::block_geometry(ty).expect("a known type");
+        // random bytes, with a small scale of either sign in each block's fp16 fields (2^-14..2^-9): the hidden
+        // states of a K-quant must stay under what an fp16 group scale holds (q8k_quantize_gg)
+        let mut w: Vec<u8> = (0..rows * (cols / qk) * bs).map(|_| next() as u8).collect();
+        let at: &[usize] = match ty {
+            3 | 7 | 12 | 13 => &[0, 2],
+            11 => &[108],
+            14 => &[208],
+            29 | 39 => &[],
+            _ => &[0],
+        };
+        for blk in w.chunks_exact_mut(bs) {
+            let mut scale = || (next() as u16 & 0x83ff) | ((next() % 5 + 1) as u16) << 10;
+            for &o in at {
+                blk[o..o + 2].copy_from_slice(&scale().to_le_bytes());
+            }
+            if ty == 29 {
+                // IQ1_M: the scale's four nibbles are the top nibbles of the four scale words
+                let h = scale();
+                (0..4).for_each(|i| blk[49 + 2 * i] = blk[49 + 2 * i] & 15 | ((h >> (4 * i)) as u8 & 15) << 4);
+            }
+            if ty == 39 {
+                // MXFP4: the scale is an exponent, 2^(e - 127)
+                blk[0] = 118 + (blk[0] & 7);
+            }
+        }
+        w
+    }
+
+    /// A short pass's experts (jobs_few) have the bits of jobs_by_rows' outputs added up token by token, for passes of
+    /// 1 to 16 tokens, with a shared expert behind its gate and without one, for the experts' types.
+    #[test]
+    fn few_same_bits() {
+        let _one = crate::pool::one_caller();
+        let mut s = 0x2412_2026_9e37u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let (dm, w1) = (512usize, |v: u64| (v >> 40) as f32 / (1u64 << 23) as f32 - 1.0);
+        let nb = dm / QK;
+        let types = [(12u32, 12u32), (21, 21), (16, 18), (2, 3), (8, 8), (20, 7), (14, 11), (18, 23), (29, 2)];
+        for (i, (gty, dty)) in types.into_iter().enumerate() {
+            let (ff, hc) = ([512usize, 320][i % 2], i % 3 != 0);
+            let fq = ff.next_multiple_of(QK);
+            for n in [1usize, 2, 3, 5, 9, 16] {
+                let xn: Vec<f32> = (0..n * dm).map(|_| w1(next())).collect();
+                let mut xq = Q8::new(n * nb);
+                for t in 0..n {
+                    kernels::q8k_quantize(&xn[t * dm..(t + 1) * dm], xq.sub_mut(t * nb..(t + 1) * nb));
+                }
+                // seven routed experts with some of the tokens, then the shared one with them all
+                let mut toks: Vec<Vec<usize>> =
+                    (0..7).map(|e| (0..n).filter(|t| e == 0 || (t * 5 + e) % 3 == 0).collect()).collect();
+                toks.push((0..n).collect());
+                toks.retain(|t: &Vec<usize>| !t.is_empty());
+                let data: Vec<[Vec<u8>; 3]> = toks
+                    .iter()
+                    .map(|_| {
+                        [(gty, ff, dm), (gty, ff, dm), (dty, dm, fq)].map(|(t, r, c)| random_mat(t, r, c, &mut next))
+                    })
+                    .collect();
+                for shared in [true, false] {
+                    let ly = MoeLayer {
+                        layer: 0,
+                        group: 0,
+                        router: Vec::new(),
+                        shexp_gate: shared.then(|| (0..dm).map(|_| w1(next()) * 0.1).collect()),
+                        shared: None,
+                        hc,
+                        gelu: i == 4,
+                        expert_scale: None,
+                        sel_bias: None,
+                        n_groups: 0,
+                        group_used: 0,
+                        sigmoid: false,
+                        norm_w: true,
+                        w_scale: 1.0,
+                        router32: Vec::new(),
+                    };
+                    let mut np = 0;
+                    let mut jobs: Vec<Job> = Vec::new();
+                    for (e, (t, d)) in toks.iter().zip(&data).enumerate() {
+                        let mats = [
+                            Mat { ty: gty, rows: ff, cols: dm, data: &d[0] },
+                            Mat { ty: gty, rows: ff, cols: dm, data: &d[1] },
+                            Mat { ty: dty, rows: dm, cols: fq, data: &d[2] },
+                        ];
+                        let wts = t.iter().map(|&t| 0.1 + (t * 7 + e) as f32 * 0.01).collect();
+                        jobs.push(Job { mats, toks: t.clone(), wts, p0: np, e });
+                        np += t.len();
+                    }
+                    let sj = shared.then_some(jobs.len() - 1);
+                    let mut lap = crate::Laps::start(&RUN_NS);
+                    let mut out = vec![0.0f32; np * dm];
+                    jobs_by_rows(&ly, &jobs, &|_| true, sj, xq.view(), n, nb, dm, np, &mut out, &mut lap);
+                    let mut want = xn.clone();
+                    for (ji, j) in jobs.iter().enumerate() {
+                        for (i, &t) in j.toks.iter().enumerate() {
+                            let row = t * dm..(t + 1) * dm;
+                            let wt = if Some(ji) == sj { shared_gate(&ly, &xn[row.clone()]) } else { j.wts[i] };
+                            kops::axpy_f32(&mut want[row], wt, &out[(j.p0 + i) * dm..][..dm]);
+                        }
+                    }
+                    let mut got = xn.clone();
+                    jobs_few(&ly, &jobs, sj, &xn, xq.view(), n, dm, np, &mut got, &mut lap).unwrap();
+                    assert!(want.iter().all(|v| v.is_finite()), "types {gty} {dty}");
+                    let same = got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits());
+                    assert!(same, "types {gty} {dty}, {n} tokens, shared {shared}");
+                }
+            }
+        }
+    }
+
     /// experts_fused gives the bits of one token at a time through dot_rows: each pair's stored output, and each
     /// token's sum in the order of the experts. The token counts fall on both sides of the kernels' thresholds and of
     /// PART, and one of the shapes has a hidden width that is not a multiple of 256.
@@ -3980,35 +4526,7 @@ mod tests {
         for (i, (gty, dty)) in types.enumerate() {
             let (ff, hc, gelu) = ([256usize, 320][i % 2], i % 3 != 0, i % 5 == 4);
             let fq = ff.div_ceil(QK) * QK;
-            let mut mat = |ty: u32, rows: usize, cols: usize| -> Vec<u8> {
-                let (bs, qk) = kernels::dequant::block_geometry(ty).expect("a known type");
-                // random bytes, with a small scale of either sign in each block's fp16 fields (2^-14..2^-9): the hidden
-                // states of a K-quant must stay under what an fp16 group scale holds (q8k_quantize_gg)
-                let mut w: Vec<u8> = (0..rows * (cols / qk) * bs).map(|_| next() as u8).collect();
-                let at: &[usize] = match ty {
-                    3 | 7 | 12 | 13 => &[0, 2],
-                    11 => &[108],
-                    14 => &[208],
-                    29 | 39 => &[],
-                    _ => &[0],
-                };
-                for blk in w.chunks_exact_mut(bs) {
-                    let mut scale = || (next() as u16 & 0x83ff) | ((next() % 5 + 1) as u16) << 10;
-                    for &o in at {
-                        blk[o..o + 2].copy_from_slice(&scale().to_le_bytes());
-                    }
-                    if ty == 29 {
-                        // IQ1_M: the scale's four nibbles are the top nibbles of the four scale words
-                        let h = scale();
-                        (0..4).for_each(|i| blk[49 + 2 * i] = blk[49 + 2 * i] & 15 | ((h >> (4 * i)) as u8 & 15) << 4);
-                    }
-                    if ty == 39 {
-                        // MXFP4: the scale is an exponent, 2^(e - 127)
-                        blk[0] = 118 + (blk[0] & 7);
-                    }
-                }
-                w
-            };
+            let mut mat = |ty: u32, rows: usize, cols: usize| random_mat(ty, rows, cols, &mut next);
             // the tokens of each expert: all, a run past PART, a few, one, none at all
             let toks: Vec<Vec<usize>> = vec![
                 (0..n).collect(),
@@ -4059,8 +4577,8 @@ mod tests {
             assert!(rows.iter().all(|v| v.is_finite()) && rows.iter().any(|v| *v != 0.0), "types {gty} {dty}");
             let (mut r, mut x) = (vec![f32::NAN; rows.len()], xf.clone());
             let mut lap = crate::Laps::start(&RUN_NS);
-            experts_fused(hc, act, &work, xq.view(), nb, dm, Out::Rows(SyncPtr::new(&mut r)), &mut lap, [2, 5]);
-            experts_fused(hc, act, &work, xq.view(), nb, dm, Out::Sum(SyncPtr::new(&mut x), n), &mut lap, [2, 5]);
+            experts_fused(hc, act, &work, xq.view(), nb, dm, Out::Rows(SyncPtr::new(&mut r)), &mut lap, [2, 5], None);
+            experts_fused(hc, act, &work, xq.view(), nb, dm, Out::Sum(SyncPtr::new(&mut x), n), &mut lap, [2, 5], None);
             let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
             assert!(same(&r, &rows), "types {gty} {dty}: stored outputs");
             assert!(same(&x, &sums), "types {gty} {dty}: sums");

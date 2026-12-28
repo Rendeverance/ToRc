@@ -95,8 +95,9 @@ temporal position. A word's three are equal, so text has the bits of plain rope.
 one block, and the output is the main model's greedy pick at every position, so the reply is the same tokens as
 without drafting. How many drafts a pass verifies is chosen by `model/src/runtime/plan.rs` (DraftPlan).
 
-**The head laid out (TORC_KLAY_HEAD=1, off by default):** a Q6_K head in the experts' 4-row layout; q6_lay_matmul
-for 1-3 vectors and gemm_q6_lay from 4 (moe.rs use_q6m; test laid_out_q6_same_bits).
+**The head laid out (TORC_KLAY_HEAD=0 turns it off; ARM with I8MM):** a Q6_K head in the experts' 4-row layout, its
+mapped pages handed back; q6_lay_matmul for one vector and gemm_q6_lay from 2 (moe.rs form_of; test
+laid_out_q6_same_bits).
 
 **The layers' own Q3_K matrices laid out (TORC_KLAY, on by default on ARM with I8MM):** a Q3_K_S / Q3_K_M file's
 dense Q3_K matrices (the DeltaNet gates and the like) go into the experts' Q3_K layout with them (weights.rs
@@ -128,6 +129,12 @@ always follows A's, since it reads the state and the cache rows A leaves.
 - An attention layer's graph starts at the attention itself. Its first mix, the indexer and its picks, and the cache rows
   are the CPU's. It attends over every position with a mask, so past 32,768 positions (TORC_NPU_ATT_SPAN) the layer
   runs on the CPU, which reads the picked ones alone.
+- TORC_NPU_FRONT=1 (off by default; `front.rs`): an attention layer's first mix and its indexer and q / k / v products are
+  a graph as well, run beside the other half's experts. In the middle of those the CPU takes its products, makes the
+  cache rows and the picks, and starts the attention's graph.
+- The streams and what goes with them are in memory that the CPU and the NPU both use in place (`Npu::arena`;
+  TORC_NPU_SHARE=0 copies them in and out). Each half has its streams twice there. A graph reads the one and writes the
+  other, so it can be run again, by the NPU or the CPU, from what went in.
 - A graph the NPU does not take runs on the CPU's path for that half.
 - **Wrong values.** GenieX 0.13 now and then gives 32 neighbouring values of a product wrong, on the same inputs. A
   product of fewer than 256 values a row therefore goes up with its rows repeated, and where the CPU reads it the value
@@ -135,8 +142,6 @@ always follows A's, since it reads the state and the cache rows A leaves.
   CPU makes the block's last 3 rows too: when one group of 32 is off by more than 3.5 times what the row's middle group
   is, the graph runs again, and a result that comes back with the same bits is taken (`right` in `rec.rs`;
   TORC_NPU_CHECK=0 turns it off).
-- On the Snapdragon X2 Elite the graphs read and write the block's streams in memory the CPU uses too, with no copies and
-  the same results (TORC_NPU_SHARE).
 
 Not bit-exact, and checked by KL against the model's BF16 original: 0.382 nats for the GSQ file, 0.372 on the CPU.
 
@@ -203,6 +208,15 @@ some of the block's experts run on the NPU, the second sweep stores each (expert
 follow once the NPU's are in. Smaller blocks, and blocks that make fewer than 4 parts a thread (a dense model's
 feed-forward is one expert), share each matrix out by rows (`jobs_by_rows`, `run_ejobs_with`). `TORC_MOE_FUSED=0` does
 so everywhere, with the same bits.
+
+**A pass of a few tokens (ARM, 2 to 16 tokens: a written token and its drafts; `pool::few`):** a layer's steps run in
+joined sweeps of the pool, whose items are claimed as threads get free and wait for the items they need: a Qwen4 mixer
+with the sum before it (`hc::mix_pass`), the DeltaNet's steps with its output product (`rec_core`), the attention's
+output gate with its output product (`gate_and_out`), the router with the routes, and the experts from gathering their
+tokens to each token's sum (`jobs_few`). Every value comes from the same calls in the same order as with a sweep a
+step, so the bits do not depend on the path or on how many tokens a pass has (tests `few_same_bits`,
+`bf16_pass_same_bits`, `router_pass_same_bits`; `passbench same=N` hashes a whole model's logits by pass size).
+`TORC_PASS_SWEEP=0` goes back to a sweep a step.
 
 **Float dot and axpy (`kernels/src/platform/cpu/fvec.rs`):** dot = sixteen lanes of fused multiply-adds (number i in
 lane i mod 16), eight more steps in lanes 0-7 if eight remain, lane l plus lane l + 8, fold8, then the last n mod 8

@@ -7,7 +7,7 @@
     'tfLatest', 'tfInstall', 'tfUninstall', 'tfManage', 'addresses', 'mcpDiscover', 'tfPlace', 'ggufCheck',
     'modelArch', 'saveText', 'engineSettings', 'engineSettingsSet', 'openStatus', 'readImage', 'openFile',
     'visionFile', 'updateCheck', 'updateInstall', 'updateRestart', 'updateTidy', 'closing', 'npuLibrary',
-    'openGeniex',
+    'openGeniex', 'serverCommand',
   ];
   const EVENTS = ['delta', 'tooluse', 'log', 'state', 'joblog', 'ask', 'close'];
   const tauri = () => window.__TAURI__;

@@ -43,6 +43,8 @@ pub struct Chat {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: Option<usize>,
+    /// the least probability a token may have, as a share of the likeliest one's (0 for off)
+    pub min_p: f32,
     pub seed: Option<u64>,
     /// OpenAI's penalties on the reply's own tokens: presence once a token has appeared, frequency per time
     pub presence_penalty: f32,
@@ -53,6 +55,89 @@ pub struct Chat {
     /// the texts that end the reply where one appears in it (OpenAI's stop, Anthropic's stop_sequences), themselves
     /// not sent (serve::Stops)
     pub stops: Vec<String>,
+}
+
+/// The sampling a request gets for each value it does not send. The fixed ones are greedy; the server's own
+/// (`TORC_TEMPERATURE`, `TORC_TOP_P`, `TORC_TOP_K`, `TORC_MIN_P`, `TORC_PRESENCE_PENALTY`, `TORC_FREQUENCY_PENALTY`)
+/// replace them one by one, for clients that send none. A value in the request always wins.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Defaults {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: Option<usize>,
+    pub min_p: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+}
+
+impl Defaults {
+    pub const FIXED: Defaults = Defaults {
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: None,
+        min_p: 0.0,
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+    };
+
+    /// The switches, in the fields' order, each with the range its number has to be in.
+    pub const SWITCHES: [(&'static str, f64, f64); 6] = [
+        ("TORC_TEMPERATURE", 0.0, 100.0),
+        ("TORC_TOP_P", 0.0, 1.0),
+        ("TORC_TOP_K", 1.0, 1e9),
+        ("TORC_MIN_P", 0.0, 1.0),
+        ("TORC_PRESENCE_PENALTY", -2.0, 2.0),
+        ("TORC_FREQUENCY_PENALTY", -2.0, 2.0),
+    ];
+
+    /// The fixed defaults with each switch `get` has a number for in its place. A number out of its range is left
+    /// out (`left_out` names those).
+    pub fn read(get: &dyn Fn(&str) -> Option<f64>) -> Defaults {
+        let f = Self::FIXED;
+        let v = |i: usize| {
+            let (name, lo, hi) = Self::SWITCHES[i];
+            get(name).filter(|x| (lo..=hi).contains(x))
+        };
+        Defaults {
+            temperature: v(0).map_or(f.temperature, |x| x as f32),
+            top_p: v(1).map_or(f.top_p, |x| x as f32),
+            top_k: v(2).map(|x| x as usize).or(f.top_k),
+            min_p: v(3).map_or(f.min_p, |x| x as f32),
+            presence_penalty: v(4).map_or(f.presence_penalty, |x| x as f32),
+            frequency_penalty: v(5).map_or(f.frequency_penalty, |x| x as f32),
+        }
+    }
+
+    /// The switches whose number is out of range, which `read` leaves out.
+    pub fn left_out(get: &dyn Fn(&str) -> Option<f64>) -> Vec<&'static str> {
+        let out = |&(name, lo, hi): &(&'static str, f64, f64)| get(name).is_some_and(|x| !(lo..=hi).contains(&x));
+        Self::SWITCHES.iter().filter(|s| out(s)).map(|s| s.0).collect()
+    }
+}
+
+/// This server's defaults, read from its switches once. A switch whose number is out of range is named on the
+/// console, once, and left out.
+pub fn defaults() -> Defaults {
+    static D: std::sync::OnceLock<Defaults> = std::sync::OnceLock::new();
+    *D.get_or_init(|| {
+        let given: Vec<Option<f64>> =
+            Defaults::SWITCHES.iter().map(|s| crate::switches::num_or_say::<f64>(s.0)).collect();
+        let get = |name: &str| Defaults::SWITCHES.iter().position(|s| s.0 == name).and_then(|i| given[i]);
+        for name in Defaults::left_out(&get) {
+            eprintln!("torc-server: {name} is out of its range and is not used");
+        }
+        Defaults::read(&get)
+    })
+}
+
+/// A request's number, or the default when it sends none.
+fn number(v: &Value, default: f32) -> f32 {
+    v.as_f64().map_or(default, |x| x as f32)
+}
+
+/// A request's top_k, or the default when it sends none: a whole number, 0 for no cut, written either way (20, 20.0).
+fn top_k(v: &Value, default: Option<usize>) -> Option<usize> {
+    v.as_f64().filter(|x| x.fract() == 0.0 && (0.0..=1e9).contains(x)).map(|x| x as usize).or(default)
 }
 
 /// The tokens a reply cost, as both APIs report them.
@@ -109,6 +194,7 @@ pub fn from_chat_completions(req: &Value) -> Chat {
     } else {
         None
     });
+    let d = defaults();
     Chat {
         msgs: req["messages"].as_array().cloned().unwrap_or_default(),
         tools: req["tools"].as_array().cloned().unwrap_or_default(),
@@ -121,12 +207,13 @@ pub fn from_chat_completions(req: &Value) -> Chat {
             .or(req["chat_template_kwargs"]["reasoning_effort"].as_str())
             .map(str::to_string),
         show_reasoning: true,
-        temperature: req["temperature"].as_f64().unwrap_or(0.0) as f32,
-        top_p: req["top_p"].as_f64().unwrap_or(1.0) as f32,
-        top_k: req["top_k"].as_u64().map(|k| k as usize),
+        temperature: number(&req["temperature"], d.temperature),
+        top_p: number(&req["top_p"], d.top_p),
+        top_k: top_k(&req["top_k"], d.top_k),
+        min_p: number(&req["min_p"], d.min_p),
         seed: req["seed"].as_u64(),
-        presence_penalty: req["presence_penalty"].as_f64().unwrap_or(0.0) as f32,
-        frequency_penalty: req["frequency_penalty"].as_f64().unwrap_or(0.0) as f32,
+        presence_penalty: number(&req["presence_penalty"], d.presence_penalty),
+        frequency_penalty: number(&req["frequency_penalty"], d.frequency_penalty),
         parallel: req["parallel_tool_calls"].as_bool().unwrap_or(true),
         stops: stop_list(&req["stop"]),
     }
@@ -192,6 +279,47 @@ fn sse(event: &str, data: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server's own sampling defaults: each switch replaces one fixed value, a number out of range is left out,
+    /// and a request's own value wins over either.
+    #[test]
+    fn the_servers_sampling_defaults() {
+        assert_eq!(Defaults::read(&|_| None), Defaults::FIXED);
+        let set = |name: &str| match name {
+            "TORC_TEMPERATURE" => Some(0.7),
+            "TORC_TOP_P" => Some(0.95),
+            "TORC_TOP_K" => Some(20.0),
+            "TORC_PRESENCE_PENALTY" => Some(1.5),
+            _ => None,
+        };
+        let d = Defaults::read(&set);
+        let want =
+            Defaults { temperature: 0.7, top_p: 0.95, top_k: Some(20), presence_penalty: 1.5, ..Defaults::FIXED };
+        assert_eq!(d, want);
+        let bad = |name: &str| match name {
+            "TORC_TEMPERATURE" => Some(-1.0),
+            "TORC_TOP_P" => Some(1.5),
+            "TORC_TOP_K" => Some(0.0),
+            "TORC_MIN_P" => Some(2.0),
+            "TORC_FREQUENCY_PENALTY" => Some(9.0),
+            _ => None,
+        };
+        assert_eq!(Defaults::read(&bad), Defaults::FIXED);
+        assert_eq!(Defaults::left_out(&bad).len(), 5);
+        assert!(Defaults::left_out(&set).is_empty());
+        assert_eq!(number(&json!(0.2), d.temperature), 0.2);
+        assert_eq!(number(&json!(0), d.temperature), 0.0, "a request may ask for greedy");
+        assert_eq!(number(&Value::Null, d.temperature), 0.7);
+        assert_eq!(top_k(&json!(5), d.top_k), Some(5), "the request's own wins");
+        assert_eq!(top_k(&json!(5.0), d.top_k), Some(5));
+        assert_eq!(top_k(&Value::Null, d.top_k), Some(20));
+        assert_eq!(top_k(&json!(-1), d.top_k), Some(20), "no top_k a sampler can use: the server's");
+        assert_eq!(top_k(&json!(5), None), Some(5));
+        assert_eq!(top_k(&json!(0), d.top_k), Some(0), "a request may ask for no cut");
+        // no switch is set in the tests, so the parsers give the fixed values
+        let c = from_chat_completions(&json!({"messages": []}));
+        assert_eq!((c.temperature, c.top_p, c.top_k, c.min_p), (0.0, 1.0, None, 0.0));
+    }
 
     #[test]
     fn messages_request() {

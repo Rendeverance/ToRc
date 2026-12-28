@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.1.19 (28 December 2026)
+
+**Qwen4 starts a new chat from its saved system prompt, writes faster on ARM, and the server takes sampling defaults
+and a chat template of your own**
+
+Speeds are tokens a second, 0.1.18 -> 0.1.19, on 32 GB Snapdragon X boxes unless a line says otherwise.
+
+- **Fixed: Qwen4 read its system prompt again for every new chat.** A new chat with the same system prompt is meant to
+  start from that prompt's saved state, in the same run and after a restart. On Qwen4 it did not (since 0.1.12): the
+  system message was read again every time. With a 7,300-token system prompt on one box's CPU, a new chat's short
+  reply now comes after 0.8 s in the same run and 3 s after a restart, where it took 70 s; with twelve tools in the
+  request (8,400 tokens) the same, where it took 72 s. The reply is the same as one read from the start. A request's
+  tools are saved on their own too, so chats with the same tools and another system message start after the tools.
+  Other models were not affected.
+- **Qwen4 writes faster on ARM, with the same results.** The passes of a few tokens that a reply is made of have
+  kernels of their own. Writing on one box, prompts of 600 to 32,000 tokens: GSQ IQ3_XXS with drafts 29 -> 38 on the
+  CPU and 31 -> 41 with the NPU, UD-IQ2_XXS with the NPU 28 -> 36, Q4_K_M with the NPU 22 -> 24.
+- **Q4_K_M with a draft file.** Qwen's own Q4_K_M file has no draft block and writes without drafts. PERFORMANCE.md
+  now has its rows with ggml-org's draft file (`TORC_MTP_FILE`, `TORC_MTP=8`; GUIDE.md says how): one box with the NPU
+  writes at 26 to 38 where it writes 23 to 25 without, two boxes at 30 to 40 for 21 to 23, an X2E-88-100 laptop at 26
+  to 53 for 24 to 27. The draft block reads the prompt too, so the prompt reads 2 to 11 % slower on the boxes; on the
+  laptop from level to 20 % slower.
+- **Qwen4 reads faster with the NPU on the Snapdragon X boxes:** the NPU reads and writes a prompt block's data in
+  memory the CPU uses too, as on the X2 Elite since 0.1.18. A 4,000-token prompt reads at 485 -> 542 (GSQ IQ3_XXS) and
+  537 -> 610 (Q4_K_M), a 32,000-token one at 344 -> 380 and 355 -> 420. Two boxes read 16k at 718 -> 802 and
+  757 -> 830. An X2E-88-100 laptop reads 4,000 tokens of Q4_K_M at 710 -> 742.
+- **Server-side sampling defaults.** `TORC_TEMPERATURE`, `TORC_TOP_P`, `TORC_TOP_K`, `TORC_MIN_P`,
+  `TORC_PRESENCE_PENALTY` and `TORC_FREQUENCY_PENALTY` give torc-server its own sampling for clients that send none.
+  Each is used only for what a request leaves out; a value in the request always wins. With none set, a request
+  without a temperature is greedy, as before. The server says at its start which are in force, and which it left out
+  as out of range.
+- **`min_p` sampling,** on every API.
+- **A chat template of your own:** `TORC_CHAT_TEMPLATE` names a Jinja file and the server writes its prompts with it
+  (Qwen and Qwen4 families and the models that share their engine; not Gemma 4, gpt-oss or Inkling 2). A file that is
+  no template stops the server at the start.
+- **The model's name in the API:** `TORC_MODEL_NAME`, or as before the server's fifth argument
+  (`torc-server model.torc 8080 auto 16384 my-model`).
+- **Several chats at once (`TORC_SLOTS`) can share the model by time.** With `TORC_SLOT_FAIR=1` a long document no
+  longer stops the others: four people writing kept 5.4 to 5.9 tokens a second each while a fifth read an 8,136-token
+  document (0.2 each by turns), and a new question got its first word after 0.54 s (12.2 s). The document itself takes
+  longer (187 s against 84). `TORC_SLOT_START` and `TORC_SLOT_BLOCK` tune it. Off by default.
+- **Slots take memory as they are used:** six slots at a 40,960 context start 5.2 GB smaller (22.2 -> 17.0 GB). On two
+  machines this is the main one; the worker holds each slot's whole cache as before.
+- **Fast mode (`TORC_CPU_FAST=1`) also holds a Qwen4 file's most-read matrices in fewer bits** (`TORC_RECIPE=fast`;
+  `TORC_RECIPE=0` leaves them). Q4_K_M in fast mode on one box writes 25 -> 28 and reads 4,000 tokens at 124 -> 135;
+  what it costs in closeness is in [ACCURACY.md](ACCURACY.md).
+- **`TORC_NGRAM_RAM=0`** leaves Qwen4's n-gram table on disk, for machines short of memory.
+- **IQ2 and IQ3_XXS expert matrices are held laid out on ARM where memory allows,** as IQ3_S ones were: bigger copies
+  (1.4 to 2.5 times the source), the same results. `TORC_KLAY_IQ2=0` and `TORC_KLAY_IQ3=0` turn them off.
+- **The status page shows each chat's own numbers with several slots** (RainerSC, #17).
+- **The app shows the `torc-server` command for what Load starts** (Settings, Share settings, Run it from a terminal),
+  to copy or save.
+- **Two machines:** use 0.1.19 on both.
+
 ## 0.1.18 (26 December 2026)
 
 **Qwen4 reads up to three times as fast with the NPU, fits in memory where it used to stream, and reads pictures**

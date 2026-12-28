@@ -598,6 +598,18 @@ pub fn waits_ok() -> bool {
     *ON && !get().rayon
 }
 
+/// The most tokens of a pass that counts as a few (a written token with its drafts).
+pub const FEW: usize = 16;
+
+/// Whether a pass of n tokens takes the steps made for a few: joined sweeps whose items are claimed as threads get free
+/// and wait for earlier ones, as a written token's are, instead of a fork-join a step. The same bits either way. On
+/// ARM, where it was measured. TORC_PASS_SWEEP=0 keeps the steps.
+pub fn few(n: usize) -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| cfg!(target_arch = "aarch64") && !crate::switches::is("TORC_PASS_SWEEP", "0"));
+    *ON && n <= FEW && waits_ok()
+}
+
 /// Spins until c reaches n (Acquire, so the writes of the items that counted are visible).
 pub fn wait_for(c: &std::sync::atomic::AtomicUsize, n: usize) {
     while c.load(std::sync::atomic::Ordering::Acquire) < n {

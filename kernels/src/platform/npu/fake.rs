@@ -69,7 +69,7 @@ pub fn open(d: &'static Dsp) -> Ggml {
     let p = std::ptr::from_ref(d).cast_mut().cast::<c_void>();
     // SAFETY: find's functions have the signatures ggml.rs declares
     let (f, x) = unsafe { (Fns::load(&find).unwrap(), Xf::load(&find)) };
-    Ggml { f, be: p, buft: p, get_data: Some(get_data), tensor_alloc: Some(tensor_alloc), x }
+    Ggml { f, be: p, buft: p, get_data: Some(get_data), tensor_alloc: Some(tensor_alloc), x, xe: None }
 }
 
 /// What a layer graph's own ops give.

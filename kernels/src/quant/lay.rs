@@ -201,6 +201,22 @@ pub fn q8_0_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
     }
 }
 
+/// A group's 32 weights as nibbles, weights 0..16 in the low halves and 16..32 in the high ones: a level's place in its
+/// type's table, which is the level's bits from `shift` on (test levels_are_where_the_shift_finds_them), and 8 where
+/// its sign bit is set. Eight weights at a time.
+fn nibbles(levels: &[u8; 32], signs: u32, shift: u32) -> [u8; 16] {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let codes = |k: usize| {
+        let v = u64::from_le_bytes(levels[8 * k..8 * k + 8].try_into().unwrap());
+        let bits = (((signs >> (8 * k)) & 255) as u64 * ONES) & 0x8040_2010_0804_0201;
+        ((v >> shift) & (7 * ONES)) | (((bits + 0x7f * ONES) >> 7) & ONES) << 3
+    };
+    let mut o = [0u8; 16];
+    o[..8].copy_from_slice(&(codes(0) | codes(2) << 4).to_le_bytes());
+    o[8..].copy_from_slice(&(codes(1) | codes(3) << 4).to_le_bytes());
+    o
+}
+
 /// The bytes of one laid-out IQ3_S block (256 weights): the source's fp16 d, its four scale bytes, then 128 bytes of
 /// nibbles as IQ4_XS keeps them.
 pub const IQ3S_LAY_BLOCK: usize = 2 + 4 + 128;
@@ -226,13 +242,39 @@ pub fn iq3s_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
             o[2..6].copy_from_slice(&bs[106..110]);
             for g in 0..8 {
                 let (l, s) = crate::iq3s_group(bs, g);
-                let code = |e: usize| {
-                    assert!(l[e] % 2 == 1 && l[e] <= 15, "IQ3_S level {} is not odd 1..15", l[e]);
-                    ((l[e] - 1) / 2) | ((((s >> e) & 1) as u8) << 3)
-                };
-                for j in 0..16 {
-                    o[6 + 16 * g + j] = code(j) | code(16 + j) << 4;
-                }
+                o[6 + 16 * g..22 + 16 * g].copy_from_slice(&nibbles(&l, s, 1));
+            }
+        }
+    }
+}
+
+/// The bytes of one laid-out block (256 weights) of the other grid types (IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M): the fp16
+/// d, a 4-bit scale code for each run of 16 weights, two to a byte, then 128 bytes of nibbles in iq3s_lay4's order.
+pub const IQ2_LAY_BLOCK: usize = 2 + 8 + 128;
+
+/// The values of a laid-out IQ2_XXS, IQ2_XS or IQ2_S nibble n: the grids' three levels by n & 7, negative when bit 3
+/// is set.
+pub const IQ2_LAY_LEVELS: [i8; 16] = [8, 25, 43, 0, 0, 0, 0, 0, -8, -25, -43, 0, 0, 0, 0, 0];
+
+/// The values of a laid-out IQ1_M nibble, eight times the weight (iqgrid.rs): 1, 7 or 9, negative when bit 3 is set.
+pub const IQ1M_LAY_LEVELS: [i8; 16] = [1, 7, 9, 0, 0, 0, 0, 0, -1, -7, -9, 0, 0, 0, 0, 0];
+
+/// Lays out 4 rows of IQ2_XXS (T 16), IQ2_XS (17), IQ2_S (22) or IQ1_M (29), nb blocks each, row_bytes apart, for
+/// neon::iq2_lay_matmul: the rows one after another, each as nb blocks of IQ2_LAY_BLOCK bytes. Run r of 16 weights has
+/// its scale 2c + 1, with c in bits 4(r % 2) of byte 2 + r / 2. The integers, scales and d are the source's
+/// (iqg_group), so products over it have the source's bits. out holds 4 * nb * IQ2_LAY_BLOCK.
+pub fn iq2_lay4<const T: u32>(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
+    let bb = crate::iqg_block_bytes(T);
+    assert!(matches!(T, 16 | 17 | 22 | 29));
+    assert!(src.len() >= 3 * row_bytes + nb * bb && out.len() >= 4 * nb * IQ2_LAY_BLOCK);
+    for (r, row) in out[..4 * nb * IQ2_LAY_BLOCK].chunks_exact_mut(nb * IQ2_LAY_BLOCK).enumerate() {
+        for (b, o) in row.chunks_exact_mut(IQ2_LAY_BLOCK).enumerate() {
+            let bs = &src[r * row_bytes + b * bb..r * row_bytes + (b + 1) * bb];
+            o[..2].copy_from_slice(&crate::iqg_d::<T>(bs).to_le_bytes());
+            for g in 0..8 {
+                let (l, s, sc) = crate::iqg_group::<T>(bs, g);
+                o[2 + g] = (sc[0] >> 1) as u8 | ((sc[1] >> 1) as u8) << 4;
+                o[10 + 16 * g..26 + 16 * g].copy_from_slice(&nibbles(&l, s, if T == 29 { 2 } else { 4 }));
             }
         }
     }
@@ -259,14 +301,33 @@ pub fn iq3xxs_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
                 let aux = u32::from_le_bytes([bs[66 + 4 * g], bs[67 + 4 * g], bs[68 + 4 * g], bs[69 + 4 * g]]);
                 o[2 + g / 2] |= ((aux >> 28) as u8) << (4 * (g % 2));
                 let (l, s, _) = crate::iqg_group::<18>(bs, g);
-                let code = |e: usize| {
-                    let n = IQ3XXS_LAY_LEVELS[..8].iter().position(|&v| v as u8 == l[e]);
-                    let n = n.unwrap_or_else(|| panic!("IQ3_XXS level {} is not one of the grid's eight", l[e]));
-                    n as u8 | ((((s >> e) & 1) as u8) << 3)
-                };
-                for j in 0..16 {
-                    o[6 + 16 * g + j] = code(j) | code(16 + j) << 4;
-                }
+                o[6 + 16 * g..22 + 16 * g].copy_from_slice(&nibbles(&l, s, 3));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every level of the grids, as the group functions give them, is in its type's table at the place its shift finds.
+    #[test]
+    fn levels_are_where_the_shift_finds_them() {
+        use crate::quant::{iq2s_grid::IQ2S_GRID, iq2xs_grid::IQ2XS_GRID, iq2xxs_grid::IQ2XXS_GRID};
+        use crate::quant::{iq3s_grid::IQ3S_GRID, iq3xxs_grid::IQ3XXS_GRID};
+        let ok = |l: &[u8], table: &[i8; 16], shift: u32| {
+            assert!(l.iter().all(|&v| table[(v >> shift) as usize & 7] as u8 == v), "{l:?}, shift {shift}");
+        };
+        IQ2S_GRID.iter().chain(&IQ2XS_GRID).chain(&IQ2XXS_GRID).for_each(|e| ok(&e.to_le_bytes(), &IQ2_LAY_LEVELS, 4));
+        IQ3S_GRID.iter().for_each(|e| ok(&e.to_le_bytes(), &IQ3S_LAY_LEVELS, 1));
+        IQ3XXS_GRID.iter().for_each(|e| ok(&e.to_le_bytes(), &IQ3XXS_LAY_LEVELS, 3));
+        for i in 0..2048u32 {
+            // an IQ1_M block whose first index is i, with both shift signs
+            for sign in [0u8, 8] {
+                let mut b = [0u8; crate::iqg_block_bytes(29)];
+                (b[0], b[32]) = (i as u8, (i >> 8) as u8 | sign);
+                ok(&crate::iqg_group::<29>(&b, 0).0[..8], &IQ1M_LAY_LEVELS, 2);
             }
         }
     }

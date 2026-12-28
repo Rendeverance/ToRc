@@ -2959,6 +2959,92 @@ unsafe fn iq3s_lay_dotv<const NV: usize, const T: u32>(
     }
 }
 
+/// Rows of a grid type laid out by iq2_lay4 (T 16, 17, 22 or 29; lay: rows / 4 groups of 4 * nb * IQ2_LAY_BLOCK bytes)
+/// against 1-3 vectors, a row a pass: the nibbles become signed levels with one table lookup per 16 weights, then each
+/// run's dot by its scale, exact in int32, and iqg_dotv's float steps and final factor, so the bits are iqg_matmul's
+/// (parity test).
+///
+/// # Safety
+/// FEAT_DotProd; y[v * y_stride + r] must be writable for v < nv and r < rows. (The sizes are asserted.)
+#[target_feature(enable = "dotprod")]
+pub unsafe fn iq2_lay_matmul(
+    ty: u32,
+    lay: &[u8],
+    rows: usize,
+    x: &[BlockQ8K],
+    nv: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    let nb = x.len() / nv.max(1);
+    let rb = nb * IQ2_LAY_BLOCK;
+    assert!((1..=3).contains(&nv) && x.len() == nv * nb && rows.is_multiple_of(4) && lay.len() >= rows * rb);
+    let levels = if ty == 29 { &IQ1M_LAY_LEVELS } else { &IQ2_LAY_LEVELS };
+    // SAFETY: within this function's contract (its # Safety section above)
+    unsafe {
+        for r in 0..rows {
+            let (wr, yr) = (lay.as_ptr().add(r * rb), y.add(r));
+            match nv {
+                1 => iq2_lay_dotv::<1>(wr, x.as_ptr(), nb, levels, yr, y_stride),
+                2 => iq2_lay_dotv::<2>(wr, x.as_ptr(), nb, levels, yr, y_stride),
+                _ => iq2_lay_dotv::<3>(wr, x.as_ptr(), nb, levels, yr, y_stride),
+            }
+        }
+    }
+}
+
+/// iq2_lay_matmul's pass: one laid-out row (w) against NV vectors (x, nb blocks each) into y[v * y_stride].
+#[inline]
+#[target_feature(enable = "dotprod")]
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w points at one row of nb IQ2_LAY_BLOCK blocks; x at NV vectors of nb blocks, one after
+/// another; y is valid for writes at v * y_stride for every v < NV.
+unsafe fn iq2_lay_dotv<const NV: usize>(
+    w: *const u8,
+    x: *const BlockQ8K,
+    nb: usize,
+    levels: &[i8; 16],
+    y: *mut f32,
+    y_stride: usize,
+) {
+    // SAFETY: within this function's contract (its # Safety section above)
+    unsafe {
+        let (m4, lv) = (vdupq_n_u8(15), vld1q_s8(levels.as_ptr()));
+        let mut acc = [0f32; NV];
+        for b in 0..nb {
+            let blk = w.add(b * IQ2_LAY_BLOCK);
+            // the 16 scales, 2c + 1, as int32
+            let c = vld1_u8(blk.add(2));
+            let c = vzip1q_u8(vcombine_u8(vand_u8(c, vdup_n_u8(15)), c), vcombine_u8(vshr_n_u8::<4>(c), c));
+            let c = vreinterpretq_s8_u8(vaddq_u8(vaddq_u8(c, c), vdupq_n_u8(1)));
+            let (c0, c1) = (vmovl_s8(vget_low_s8(c)), vmovl_high_s8(c));
+            let sc = [vmovl_s16(vget_low_s16(c0)), vmovl_high_s16(c0), vmovl_s16(vget_low_s16(c1)), vmovl_high_s16(c1)];
+            let mut q = [[vdupq_n_s8(0); 2]; 8];
+            for (g, q) in q.iter_mut().enumerate() {
+                let n = vld1q_u8(blk.add(10 + 16 * g));
+                *q = [vqtbl1q_s8(lv, vandq_u8(n, m4)), vqtbl1q_s8(lv, vshrq_n_u8::<4>(n))];
+            }
+            let fd = crate::f16_to_f32(core::ptr::read_unaligned(blk as *const u16));
+            for (v, acc) in acc.iter_mut().enumerate() {
+                let xb = &*x.add(v * nb + b);
+                let dot = |r: usize| sdot(vdupq_n_s32(0), q[r / 2][r % 2], vld1q_s8(xb.qs.as_ptr().add(16 * r)));
+                let mut si = vdupq_n_s32(0);
+                for (k, &sc) in sc.iter().enumerate() {
+                    let p =
+                        vpaddq_s32(vpaddq_s32(dot(4 * k), dot(4 * k + 1)), vpaddq_s32(dot(4 * k + 2), dot(4 * k + 3)));
+                    si = vmlaq_s32(si, p, sc);
+                }
+                *acc = (fd * xb.d).mul_add(vaddvq_s32(si) as f32, *acc);
+            }
+        }
+        for (v, acc) in acc.iter().enumerate() {
+            // 1/8 for every one of these types
+            *y.add(v * y_stride) = acc * crate::iqg_final(22);
+        }
+    }
+}
+
 /// Rows of a grid IQ type (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ2_S 22 or IQ1_M 29: crate::iqgrid) against nv
 /// vectors, a row a pass, each group of 32 built once (signed levels and the scale of each run of 16) for up to 16
 /// vectors. For each vector and block it forms the portable kernels' exact sum (each run's dot by its scale), then
@@ -3163,6 +3249,15 @@ unsafe fn iqg_group_regs<const T: u32>(bs: &[u8], g: usize) -> ([int8x16_t; 2], 
                 let sg = 1 + 2 * ((bs[2 + g / 2] >> (4 * (g % 2))) & 15) as i32;
                 ([lo, hi], [sg, sg])
             }
+            IQ2XXS_LAID | IQ2_LAID | IQ1M_LAID => {
+                // the grid types laid out as nibbles (iq2_lay4): the same lookup, with a scale 2c + 1 for each run of
+                // 16
+                let lv = vld1q_s8(if T == IQ1M_LAID { IQ1M_LAY_LEVELS.as_ptr() } else { IQ2_LAY_LEVELS.as_ptr() });
+                let q = vld1q_u8(bs.as_ptr().add(10 + 16 * g));
+                let (lo, hi) = (vqtbl1q_s8(lv, vandq_u8(q, vdupq_n_u8(15))), vqtbl1q_s8(lv, vshrq_n_u8::<4>(q)));
+                let c = bs[2 + g] as i32;
+                ([lo, hi], [1 + 2 * (c & 15), 1 + 2 * (c >> 4)])
+            }
             29 => {
                 let (gr, sh, s) = crate::iq1m_parts(bs, g);
                 let v = |a: u64, b: u64| vcombine_s8(vcreate_s8(a), vcreate_s8(b));
@@ -3220,6 +3315,39 @@ pub unsafe fn gemm_iqg(
 /// gemm_iqg's type numbers for IQ3_S and IQ3_XXS laid out by iq3s_lay4 / iq3xxs_lay4 (not ggml types).
 const IQ3S_LAID: u32 = 121;
 const IQ3XXS_LAID: u32 = 118;
+
+/// And for IQ2_XXS (whose two scales a group are one), IQ2_XS and IQ2_S, and IQ1_M, laid out by iq2_lay4.
+const IQ2XXS_LAID: u32 = 116;
+const IQ2_LAID: u32 = 122;
+const IQ1M_LAID: u32 = 129;
+
+/// gemm_iqg over rows of a grid type (ty 16, 17, 22 or 29) laid out by iq2_lay4, with gemm_iqg's bits for the source
+/// rows (its final factor included).
+///
+/// # Safety
+/// As gemm_iqg, with lay in place of w.
+#[target_feature(enable = "i8mm")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_iq2_lay(
+    ty: u32,
+    lay: &[u8],
+    rows: usize,
+    pk: &[PackedQ6],
+    nv: usize,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    let rb = nb * IQ2_LAY_BLOCK;
+    // SAFETY: within this function's contract (its # Safety section above)
+    unsafe {
+        match ty {
+            16 => gemm_iqg_t::<IQ2XXS_LAID>(lay, rb, rows, pk, nv, nb, y, y_stride),
+            29 => gemm_iqg_t::<IQ1M_LAID>(lay, rb, rows, pk, nv, nb, y, y_stride),
+            _ => gemm_iqg_t::<IQ2_LAID>(lay, rb, rows, pk, nv, nb, y, y_stride),
+        }
+    }
+}
 
 /// gemm_iqg over IQ3_S rows laid out by iq3s_lay4 (lay: rows / 4 groups of 4 * nb * IQ3S_LAY_BLOCK bytes, row r at r *
 /// nb * IQ3S_LAY_BLOCK), with gemm_iqg's bits for the source rows: the same integers, scales and d.
@@ -3364,7 +3492,7 @@ unsafe fn grid_tile<const T: u32>(bi: &[u8], bj: &[u8], k: usize) -> ([int8x16_t
     }
 }
 
-/// The types gemm_iqg takes whose block starts with its d and whose rows need no final factor.
+/// The types gemm_iqg takes whose rows need no final factor.
 const fn grid_plain(t: u32) -> bool {
     matches!(t, 21 | 23 | IQ3S_LAID)
 }
@@ -3375,6 +3503,7 @@ const fn grid_block(t: u32) -> usize {
         21 => crate::IQ3_S_BLOCK,
         23 => crate::IQ4_XS_BLOCK,
         IQ3S_LAID | IQ3XXS_LAID => IQ3S_LAY_BLOCK,
+        IQ2XXS_LAID | IQ2_LAID | IQ1M_LAID => IQ2_LAY_BLOCK,
         _ => crate::iqg_block_bytes(t),
     }
 }
@@ -3396,7 +3525,7 @@ impl<const T: u32> Grid<T> {
     }
 }
 impl<const T: u32> RowSrc for Grid<T> {
-    const HALVES: bool = !(grid_plain(T) || matches!(T, 16 | 18 | IQ3XXS_LAID));
+    const HALVES: bool = !(grid_plain(T) || matches!(T, 16 | 18 | IQ3XXS_LAID | IQ2XXS_LAID));
     const MIN: bool = false;
     const KEEP: bool = true;
     #[inline(always)]
@@ -3432,7 +3561,7 @@ impl<const T: u32> RowSrc for Grid<T> {
         unsafe {
             let h = |r: usize| {
                 let s = self.block(q, b, r);
-                if grid_plain(T) { u16::from_le_bytes([s[0], s[1]]) } else { crate::iqg_d::<T>(s) }
+                if T == 29 { crate::iqg_d::<T>(s) } else { u16::from_le_bytes([s[0], s[1]]) }
             };
             let hv = [h(0), h(1), h(2), h(3)];
             fcvtl(vld1_u16(hv.as_ptr()))
@@ -3465,6 +3594,7 @@ unsafe fn gemm_iqg_t<const T: u32>(
     let fin = match T {
         _ if grid_plain(T) => 1.0,
         IQ3XXS_LAID => crate::iqg_final(18),
+        IQ2XXS_LAID | IQ2_LAID | IQ1M_LAID => crate::iqg_final(22),
         _ => crate::iqg_final(T),
     };
     // SAFETY: within this function's contract (its # Safety section above)
@@ -3988,6 +4118,7 @@ impl<const FIVE: bool> RowSrc for Own45<FIVE> {
     }
 }
 
+pub use crate::lay::{IQ1M_LAY_LEVELS, IQ2_LAY_BLOCK, IQ2_LAY_LEVELS, iq2_lay4};
 pub use crate::lay::{IQ3S_LAY_BLOCK, IQ3S_LAY_LEVELS, IQ3XXS_LAY_LEVELS, iq3s_lay4, iq3xxs_lay4};
 pub use crate::lay::{Q3_LAY_BYTES, Q6_LAY_BYTES, q3k_lay4, q6_lay4, q45k_lay_bytes, q45k_lay4};
 

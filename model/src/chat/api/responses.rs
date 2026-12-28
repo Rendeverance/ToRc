@@ -76,6 +76,7 @@ pub fn from_responses(req: &Value) -> Chat {
         Some(_) => Some(true),
         None => None,
     };
+    let d = super::defaults();
     Chat {
         msgs: with_system(system, msgs),
         tools,
@@ -84,12 +85,13 @@ pub fn from_responses(req: &Value) -> Chat {
         think,
         effort: req["reasoning"]["effort"].as_str().map(str::to_string),
         show_reasoning: think != Some(false) && req["reasoning"]["summary"].is_string(),
-        temperature: req["temperature"].as_f64().unwrap_or(0.0) as f32,
-        top_p: req["top_p"].as_f64().unwrap_or(1.0) as f32,
-        top_k: None,
+        temperature: super::number(&req["temperature"], d.temperature),
+        top_p: super::number(&req["top_p"], d.top_p),
+        top_k: super::top_k(&req["top_k"], d.top_k),
+        min_p: super::number(&req["min_p"], d.min_p),
         seed: None,
-        presence_penalty: req["presence_penalty"].as_f64().unwrap_or(0.0) as f32,
-        frequency_penalty: req["frequency_penalty"].as_f64().unwrap_or(0.0) as f32,
+        presence_penalty: super::number(&req["presence_penalty"], d.presence_penalty),
+        frequency_penalty: super::number(&req["frequency_penalty"], d.frequency_penalty),
         parallel: req["parallel_tool_calls"].as_bool().unwrap_or(true),
         // the Responses API has no stop sequences
         stops: Vec::new(),

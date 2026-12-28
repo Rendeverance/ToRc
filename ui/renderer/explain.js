@@ -31,6 +31,9 @@ window.EXPLAIN = {
   TORC_CACHE_LAYERS:
     'The layers this machine loads ahead, written a-b: its cache warm set and the NPU’s hot experts. On two ' +
     'machines each one takes its own half by default, so set it only to override that.',
+  TORC_NGRAM_RAM:
+    'Set 0 to leave the model’s n-gram table on the disk even when there is room for it in memory (11.5 GB for ' +
+    'Qwen4). Its rows are then read from the disk as they are needed. By default it is held when it fits.',
   TORC_WARM:
     'Whether the model’s file is read into memory at load. By default it is when the model fits. 0 skips it ' +
     'for a quicker start and a slower first prompt, 1 forces it, and wait does it before the server takes requests.',

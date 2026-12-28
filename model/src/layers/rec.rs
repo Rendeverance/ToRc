@@ -321,6 +321,14 @@ pub fn conv_width(h: &Hparams) -> usize {
 }
 
 impl RecState {
+    /// The bytes this state's buffers hold, its rollback log's too: what the state costs a slot in memory
+    /// (Model::seq_mem).
+    pub fn bytes(&self) -> usize {
+        let l = &self.log;
+        4 * (self.conv.len() + l.conv.len() + l.mixed.len() + l.beta.len() + l.alpha.len())
+            + 2 * (self.ssm.len() + l.ssm.len())
+    }
+
     /// The tokens of the revertible block in progress, if one is: the most `commit` may keep.
     pub fn logged(&self) -> Option<usize> {
         self.log.active.then_some(self.log.n)
@@ -606,10 +614,10 @@ fn beta_alpha(ly: &RecLayer, xn: &[f32], dm: usize, nv: usize, beta: SyncPtr<f32
     }
 }
 
-/// rec_token's ssm_out, run inside rec_core's sweep: the product, its Q8 input (each block is quantised by whichever
-/// head item finishes it last) and its output.
+/// ssm_out of a token or a pass of a few, run inside rec_core's sweep: the product, its Q8 input (each block is
+/// quantised by whichever head item finishes it last) and its output, a row a token.
 struct SsmOut<'a> {
-    m: Mat<'a>,
+    m: crate::moe::PassRows<'a>,
     attq: Q8m<'a>,
     y: &'a mut [f32],
 }
@@ -654,54 +662,9 @@ pub fn rec_token(
     // 5. ssm_out on the quantised heads (inside rec_core's sweep), added to the residual
     let (mut att, mut out) = (buf("rec.att", d_inner), buf("rec.out", dm));
     let mut attq = crate::scratch::q8("rec.attq", d_inner / QK);
-    let so = SsmOut { m: Mat::of(&w.layer(ly.l, out_w(ly))?), attq: attq.view_mut(), y: &mut out };
-    let RecState { conv, ssm, log: lg } = st;
-    if lg.active {
-        // a revertible block is open (a speculative token in the two-machine pipeline's speculation, or a verify pass
-        // of one token): the token is logged, the tip is written from the base as rec_steps does, and commit later
-        // keeps or drops it
-        lg.mixed.extend_from_slice(&mixed[..cc]);
-        lg.beta.extend_from_slice(&beta);
-        lg.alpha.extend_from_slice(&alpha);
-        lg.n += 1;
-        if std::mem::replace(&mut lg.live, true) {
-            rec_core(
-                h,
-                ly,
-                None,
-                &mut lg.conv,
-                None,
-                &mut lg.ssm,
-                &mixed,
-                &z,
-                &beta,
-                &alpha,
-                &mut att,
-                1,
-                Some(so),
-                &mut prof,
-            );
-        } else {
-            rec_core(
-                h,
-                ly,
-                Some(&conv[..]),
-                &mut lg.conv,
-                Some(&ssm[..]),
-                &mut lg.ssm,
-                &mixed,
-                &z,
-                &beta,
-                &alpha,
-                &mut att,
-                1,
-                Some(so),
-                &mut prof,
-            );
-        }
-    } else {
-        rec_core(h, ly, None, conv, None, ssm, &mixed, &z, &beta, &alpha, &mut att, 1, Some(so), &mut prof);
-    }
+    let m = crate::moe::PassRows::new(Mat::of(&w.layer(ly.l, out_w(ly))?), 1);
+    let so = SsmOut { m, attq: attq.view_mut(), y: &mut out };
+    rec_steps(h, ly, st, &mixed, &z, &beta, &alpha, &mut att, 1, Some(so), &mut prof);
     for i in 0..dm {
         x[i] += out[i];
     }
@@ -790,11 +753,21 @@ pub fn rec_block(
     }
     prof.lap(0);
     let mut att = crate::scratch::buf::<f32>("rec.att", n * d_inner);
-    rec_steps(h, ly, st, &mixed, &z, &beta, &alpha, &mut att, n, &mut prof);
     let nbi = d_inner / QK;
     let mut out = crate::scratch::buf::<f32>("rec.out", n * dm);
     let tout = w.layer(ly.l, out_w(ly))?;
     let mut jobs = [(Mat::of(&tout), &mut out[..])];
+    if crate::pool::few(n) && !crate::npu::takes(&[], n) {
+        // a pass of a few: ssm_out in the steps' own sweep, as for one token
+        let mut attq = crate::scratch::q8("rec.attq", n * nbi);
+        let so = SsmOut { m: crate::moe::PassRows::new(jobs[0].0, n), attq: attq.view_mut(), y: &mut *jobs[0].1 };
+        rec_steps(h, ly, st, &mixed, &z, &beta, &alpha, &mut att, n, Some(so), &mut prof);
+        prof.lap(5);
+        crate::attn::add_rows(x, &out, dm);
+        prof.lap(6);
+        return Ok(());
+    }
+    rec_steps(h, ly, st, &mixed, &z, &beta, &alpha, &mut att, n, None, &mut prof);
     if !crate::npu::apply(&mut jobs, &att, n) {
         let mut attq = crate::scratch::q8("rec.attq", n * nbi);
         let quant = if ly.hc { kops::q8k_quantize_gg } else { kops::q8k_quantize };
@@ -805,6 +778,81 @@ pub fn rec_block(
         prof.lap(4);
         crate::moe::apply_group_multi(&mut jobs, attq.view(), n);
     }
+    prof.lap(5);
+    crate::attn::add_rows(x, &out, dm);
+    prof.lap(6);
+    Ok(())
+}
+
+/// rec_block for rows of several sequences: run r is `lens[r]` consecutive tokens of the sequence whose state is
+/// `sts[r]`, the runs one after another in the rows. The layer's products run over all the rows at once, so its
+/// weights are read once for them; each run's convolution and recurrence then step its own state, as a block of that
+/// run alone on that state would (rec_steps). The plain DeltaNet layer on the CPU: not KDA, not Qwen3-Next's and not
+/// LFM2's convolution, which get an error.
+#[allow(clippy::too_many_arguments)]
+pub fn rec_runs(
+    w: &Weights,
+    h: &Hparams,
+    ly: &RecLayer,
+    sts: &mut [&mut RecState],
+    lens: &[usize],
+    xn: &[f32],
+    xq: Q8s,
+    x: &mut [f32],
+) -> Result<()> {
+    let n: usize = lens.iter().sum();
+    if ly.short || ly.kda || h.next || n == 0 || lens.len() != sts.len() || lens.contains(&0) {
+        return err("rows of several sequences: not for this layer");
+    }
+    let s = h.ssm.as_ref().unwrap();
+    let (dm, d_inner) = (h.d_model as usize, s.d_inner as usize);
+    let cc = conv_width(h);
+    let mut prof = crate::Laps::start(&REC_NS);
+    let mut mixed = crate::scratch::buf::<f32>("rec.mixed", n * cc);
+    let mut z = crate::scratch::buf::<f32>("rec.z", n * d_inner);
+    let nv = s.n_value_heads as usize;
+    let na = n_alpha(h, ly);
+    let mut beta = crate::scratch::buf::<f32>("rec.beta", n * nv);
+    let mut alpha = crate::scratch::buf::<f32>("rec.alpha", n * na);
+    {
+        let (bp, dp) = (SyncPtr::new(&mut beta), SyncPtr::new(&mut alpha));
+        let bd = |i: usize| beta_alpha(ly, xn, dm, nv, bp, dp, i);
+        let (tq, tz) = (w.layer(ly.l, "attn_qkv.weight")?, w.layer(ly.l, "attn_gate.weight")?);
+        let mut jobs = [(Mat::of(&tq), &mut mixed[..]), (Mat::of(&tz), &mut z[..])];
+        crate::moe::apply_group_multi_and(&mut jobs, xq, n, n * ba_items(ly, nv), &bd);
+    }
+    prof.lap(0);
+    let mut att = crate::scratch::buf::<f32>("rec.att", n * d_inner);
+    let mut a = 0;
+    for (st, &k) in sts.iter_mut().zip(lens) {
+        let b = a + k;
+        rec_steps(
+            h,
+            ly,
+            st,
+            &mixed[a * cc..b * cc],
+            &z[a * d_inner..b * d_inner],
+            &beta[a * nv..b * nv],
+            &alpha[a * na..b * na],
+            &mut att[a * d_inner..b * d_inner],
+            k,
+            None,
+            &mut prof,
+        );
+        a = b;
+    }
+    let nbi = d_inner / QK;
+    let mut out = crate::scratch::buf::<f32>("rec.out", n * dm);
+    let tout = w.layer(ly.l, out_w(ly))?;
+    let mut jobs = [(Mat::of(&tout), &mut out[..])];
+    let mut attq = crate::scratch::q8("rec.attq", n * nbi);
+    let quant = if ly.hc { kops::q8k_quantize_gg } else { kops::q8k_quantize };
+    let qp = crate::pool::Q8Ptr::new(attq.view_mut());
+    let row = |t: usize| &att[t * d_inner..(t + 1) * d_inner];
+    // SAFETY: item t owns row t's blocks
+    crate::pool::par_rows(n, &|t| quant(row(t), unsafe { qp.slice(t * nbi, nbi) }));
+    prof.lap(4);
+    crate::moe::apply_group_multi(&mut jobs, attq.view(), n);
     prof.lap(5);
     for (xr, o) in x.chunks_exact_mut(dm).zip(out.chunks_exact(dm)) {
         for i in 0..dm {
@@ -984,6 +1032,16 @@ fn cpu_mul(m: &kernels::npu::CpuMul, x: &[f32], y: &mut [f32]) {
     }
 }
 
+/// A layer's matrix for the check of the NPU's product with it (kernels::npu's right); None with TORC_NPU_CHECK=0.
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
+pub fn cpu_check(w: &Weights, l: u32, name: &str) -> Option<kernels::npu::CpuMul> {
+    w.layer(l, name).ok().filter(|_| !crate::switches::is("TORC_NPU_CHECK", "0")).map(|t| {
+        let m = Mat::of(&t);
+        let (w, bytes) = (m.data.as_ptr(), m.data.len());
+        kernels::npu::CpuMul { ty: m.ty, w, bytes, rows: m.rows, cols: m.cols, mul: cpu_mul }
+    })
+}
+
 /// The NPU layer's matrices (mapped addresses), shape and tables, and the state's f32 view; None when the state is not
 /// the f32 one rec_core keeps for qwen4exp.
 #[allow(clippy::type_complexity)]
@@ -1037,11 +1095,7 @@ fn rec_spec(
         nv,
         eps: h.eps,
         #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
-        cpu: w.layer(ly.l, "attn_qkv.weight").ok().filter(|_| !crate::switches::is("TORC_NPU_CHECK", "0")).map(|t| {
-            let m = Mat::of(&t);
-            let (w, bytes) = (m.data.as_ptr(), m.data.len());
-            kernels::npu::CpuMul { ty: m.ty, w, bytes, rows: m.rows, cols: m.cols, mul: cpu_mul }
-        }),
+        cpu: cpu_check(w, ly.l, "attn_qkv.weight"),
     };
     if st.conv.len() < (dc - 1) * cc || st.ssm.len() < 2 * nv * ds * ds || !(st.ssm.as_ptr() as usize).is_multiple_of(4)
     {
@@ -1065,12 +1119,13 @@ fn rec_steps(
     alpha: &[f32],
     att: &mut [f32],
     n: usize,
+    out: Option<SsmOut>,
     prof: &mut crate::Laps,
 ) {
     let cc = conv_width(h);
     let RecState { conv, ssm, log: lg } = st;
     if !lg.active {
-        rec_core(h, ly, None, conv, None, ssm, mixed, z, beta, alpha, att, n, None, prof);
+        rec_core(h, ly, None, conv, None, ssm, mixed, z, beta, alpha, att, n, out, prof);
         return;
     }
     lg.mixed.extend_from_slice(&mixed[..n * cc]);
@@ -1079,7 +1134,7 @@ fn rec_steps(
     lg.n += n;
     if std::mem::replace(&mut lg.live, true) {
         // a later call of the block: work on the tip in place
-        rec_core(h, ly, None, &mut lg.conv, None, &mut lg.ssm, mixed, z, beta, alpha, att, n, None, prof);
+        rec_core(h, ly, None, &mut lg.conv, None, &mut lg.ssm, mixed, z, beta, alpha, att, n, out, prof);
     } else {
         // the block's first call: from the base into the tip
         rec_core(
@@ -1095,7 +1150,7 @@ fn rec_steps(
             alpha,
             att,
             n,
-            None,
+            out,
             prof,
         );
     }
@@ -1105,7 +1160,7 @@ fn rec_steps(
 /// q|k|v rows, betas and decays (the second half of rec_steps, and also the replay of a rolled-back block). The state
 /// is read from conv_src / ssm_src when they are given (a revertible block's base) and the new state is written to conv
 /// / ssm (its tip); otherwise conv / ssm are read and written in place. The values are the same either way. With out
-/// (one token), ssm_out runs on att in the same sweep.
+/// (one token, or a few), ssm_out runs on att in the same sweep.
 #[allow(clippy::too_many_arguments)]
 fn rec_core(
     h: &Hparams,
@@ -1128,7 +1183,6 @@ fn rec_core(
     let (kd, dc, d_inner) = (nkh * ds, s.d_conv as usize, s.d_inner as usize);
     let cc = conv_width(h);
     let eps = h.eps;
-    assert!(out.is_none() || n == 1, "ssm_out in the sweep is for one token");
     assert!(nv % nkh == 0 && ds % MIN_ROWS == 0 && dc >= 1);
     use std::sync::atomic::{AtomicUsize, Ordering};
     let scale = 1.0f32 / (ds as f32).sqrt();
@@ -1136,9 +1190,9 @@ fn rec_core(
     // convolution of q and k for g and of v for each value head that reads g (g, g + n_key_heads, ..), then the window
     // shift of those channels (only this item reads or writes them). Stage 2, one item per (value head, rec_rows rows
     // of its state): the rows' recurrence steps for the n tokens, and the head's last item to finish runs the head's
-    // gated norms. Stage 3 (one token only): ssm_out. Every value comes from the same calls on the same inputs as if a
-    // value head's convolution, steps and norm ran in one item (the rows are independent), so the bits are the same.
-    // The rows are split over threads because one head can be far slower than the rest: an alpha near 0 makes its
+    // gated norms. Stage 3 (one token or a few): ssm_out. Every value comes from the same calls on the same inputs as
+    // if a value head's convolution, steps and norm ran in one item (the rows are independent), so the bits are the
+    // same. The rows are split over threads because one head can be far slower than the rest: an alpha near 0 makes its
     // products denormal, and on x86 every one of them is a microcode assist.
     let mut cv = crate::scratch::buf::<f32>("rec.qkv", n * cc);
     let cw = &ly.conv_taps;
@@ -1218,17 +1272,16 @@ fn rec_core(
     let rows = rec_rows(ds, nv);
     let rb = ds / rows;
     let rows_left: Vec<AtomicUsize> = (0..nv).map(|_| AtomicUsize::new(rb)).collect();
-    // with ssm_out (one token): each Q8 block of the output counts down the heads that write it, and the head that
+    // with ssm_out: each Q8 block of a token's output counts down the heads that write it, and the head that
     // finishes it last quantises it (the same call on the same values as quantising the whole row at once, since blocks
     // are quantised independently)
     let nb = d_inner / QK;
-    let left: Vec<AtomicUsize> = (0..nb)
-        .map(|b| AtomicUsize::new((0..nv).filter(|&hh| hh * ds < (b + 1) * QK && b * QK < (hh + 1) * ds).count()))
-        .collect();
-    let wo = out.as_ref().map(|o| o.m);
-    let (qp, yp) = match out {
-        Some(o) => (crate::pool::Q8Ptr::new(o.attq), SyncPtr::new(o.y)),
-        None => (crate::pool::Q8Ptr::null(), SyncPtr(std::ptr::null_mut())),
+    let heads_of = |b: usize| (0..nv).filter(|&hh| hh * ds < (b + 1) * QK && b * QK < (hh + 1) * ds).count();
+    let left: Vec<AtomicUsize> =
+        (0..if out.is_some() { n * nb } else { 0 }).map(|b| AtomicUsize::new(heads_of(b % nb))).collect();
+    let (qp, yp, wo) = match out {
+        Some(o) => (crate::pool::Q8Ptr::new(o.attq), SyncPtr::new(o.y), Some(o.m)),
+        None => (crate::pool::Q8Ptr::null(), SyncPtr(std::ptr::null_mut()), None),
     };
     let steps = |i: usize| {
         // item i: value head vh, its band of `rows` state rows from r0, and the key head that value head reads
@@ -1369,9 +1422,7 @@ fn rec_core(
             if ly.hc || ly.kda {
                 // qwen4exp (and KDA): rms_norm, then * sigmoid(z)
                 crate::ops::rms_norm_inplace(o, &ly.norm_w[..ds], eps);
-                for (e, &zi) in o.iter_mut().zip(zz) {
-                    *e *= crate::ops::sigmoid(zi);
-                }
+                crate::ops::gate(o, zz);
                 continue;
             }
             let sc = 1.0 / (sumsq8(o) / ds as f32 + eps).sqrt();
@@ -1379,18 +1430,20 @@ fn rec_core(
                 *e = (*e * sc * w) * silu(zi);
             }
         }
-        if wo.is_some() {
+        for t in 0..if wo.is_some() { n } else { 0 } {
             for b in vh * ds / QK..((vh + 1) * ds).div_ceil(QK) {
+                let b = t * nb + b;
                 // AcqRel: the other heads' outputs in this block become visible to whichever item quantises it
                 if left[b].fetch_sub(1, Ordering::AcqRel) == 1 {
-                    // SAFETY: every head writing block b is done, and only this item touches attq[b]
+                    // SAFETY: every head writing block b is done, and only this item touches attq[b] (d_inner is a
+                    // whole number of blocks, so token t's blocks follow token t - 1's)
                     let (a, y) = unsafe { (&*ap.slice(b * QK, QK), qp.slice(b, 1)) };
                     if ly.hc { kops::q8k_quantize_gg(a, y) } else { kops::q8k_quantize(a, y) }
                 }
             }
         }
     };
-    match wo {
+    match &wo {
         // with TORC_PROF the two stages run as two sweeps, so the convolution and the steps are timed apart
         None if prof.on() => {
             crate::pool::par_for(nkh, &convs);
@@ -1399,12 +1452,17 @@ fn rec_core(
         }
         None => crate::pool::par_stages(&[(nkh, &convs), (nv * rb, &steps)]),
         // ssm_out's row chunks, once every head (and so every block) is done
-        Some(m) => crate::pool::par_stages_dynamic(&[
-            Stage::new(nkh, &convs),
-            Stage::new(nv * rb, &steps),
-            // SAFETY: attq is complete and no longer written (the stage before is done), and chunk i owns its rows
-            Stage::reading(m.chunks(), &|i| unsafe { m.apply_chunk(qp.part(0, nb), yp, i) }, &|i| m.chunk_reads(i)),
-        ]),
+        Some(m) => {
+            let (packs, rows) = m.items();
+            crate::pool::par_stages_dynamic(&[
+                Stage::new(nkh, &convs),
+                Stage::new(nv * rb, &steps),
+                // SAFETY (both): attq is complete and no longer written (the stage before is done); the one packing
+                // item comes before every product, and item i owns its rows
+                Stage::new(packs, &|_| unsafe { m.pack(qp.part(0, n * nb)) }),
+                Stage::reading(rows, &|i| unsafe { m.rows(i, qp.part(0, n * nb), yp) }, &|i| m.reads(i)),
+            ])
+        }
     }
     prof.lap(3);
 }

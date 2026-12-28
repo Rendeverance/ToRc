@@ -12,8 +12,8 @@ a second:**
 
 | | Reads | Writes |
 |---|---|---|
-| **One Snapdragon X mini PC** (CPU + NPU) | **485** (0.1.17: 236) | **32** |
-| **Two of them** (CPU + NPU) | **635** (0.1.17: 396) | **41** |
+| **One Snapdragon X mini PC** (CPU + NPU) | **542** (0.1.17: 236) | **47** |
+| **Two of them** (CPU + NPU) | **701** (0.1.17: 396) | **46** |
 | **Snapdragon X2 Elite laptop, now supported** (CPU + NPU) | **762** | **47** |
 | **Intel Core i9-13900K** (CPU only) | **126** | **30** |
 
@@ -129,8 +129,12 @@ engine/torc-server models/your-model.torc 8080 auto 16384
 That's the model, the port, the threads and the context. Then set your client up with:
 
 - base URL `http://127.0.0.1:8080/v1` (without the `/v1` works too)
-- model: the name `GET /v1/models` lists, which is the file's name without `.torc`
+- model: the name `GET /v1/models` lists, which is the file's name without `.torc`, or a name of your own: a fifth
+  argument after the context (`... 8080 auto 16384 my-model`), or `TORC_MODEL_NAME`
 - API key: anything, or none, on the same machine
+- sampling: a request that sends no temperature gets a greedy reply. For a client that sends none (an automation
+  tool, an agent), give the server its own: `TORC_TEMPERATURE=0.7`, `TORC_TOP_P`, `TORC_TOP_K`, `TORC_MIN_P`
+  ([SWITCHES.md](SWITCHES.md)); whatever a request does send still wins
 
 To use it from other machines, start it with two switches set:
 
@@ -146,8 +150,8 @@ The traffic isn't encrypted, so keep it to a network you trust. Run Auto-tune on
 
 ## How fast
 
-**Qwen4-35B-A3B on two Snapdragon X mini PCs: up to 770 tokens a second reading (an 8k-token prompt with the Q4_K_M
-file; 718 at 16k with the GSQ file below), and 63 writing with two conversations at once in fast mode (1,024 tokens over the time both took; 67 adding
+**Qwen4-35B-A3B on two Snapdragon X mini PCs: up to 846 tokens a second reading (an 8k-token prompt with the Q4_K_M
+file; 802 at 16k with the GSQ file below), and 63 writing with two conversations at once in fast mode (1,024 tokens over the time both took; 67 adding
 each conversation's own speed).**
 
 ISTA's GSQ-RCO IQ3_XXS file of Qwen4-35B-A3B, a 128-token reply, in tokens a second as the server times them. Write is
@@ -155,19 +159,20 @@ for a 4k-token prompt.
 
 | Machine | ToRc | Read, 4k prompt | Read, 16k prompt | Write |
 |---|---|---|---|---|
-| Two Snapdragon X mini PCs (32 GB each) over USB4, CPU + NPU | 0.1.18 | 635 | 718 | 41 |
+| Two Snapdragon X mini PCs (32 GB each) over USB4, CPU + NPU | 0.1.19 | 701 | 802 | 46 |
 | The same two, two conversations at once (512-token code replies), fast mode | 0.1.16 | | | 63 between them (67 adding each one's speed) |
-| One of them, CPU + NPU | 0.1.18 | 485 | 420 | 32 |
+| One of them, CPU + NPU | 0.1.19 | 542 | 465 | 47 |
 | One of them, CPU only | 0.1.18 | 106 | 98.4 | 36 |
 | The same box, llama.cpp (CPU, 8 threads) | | 48.9 | 44.5 | 19.0 |
 | Laptop, Snapdragon X2 Elite X2E-88-100, 32 GB, CPU + NPU | 0.1.18 | 762 | 619 | 47 |
-| The same laptop, CPU only | 0.1.18 | 140 | 131 | 40 |
+| The same laptop, CPU only | 0.1.19 | 145 | 135 | 54 |
 | Workstation, Core i9-13900K, CPU only | 0.1.18 | 126 | 119 | 30 |
 | The same workstation, llama.cpp (CPU, 16 threads) | | 97.4 | 85.8 | 19.2 |
 
 The top rows are two machines working together. CPU rows are the default, bit-exact mode; NPU rows are not bit-exact (see
-[Exactness](#exactness)); fast mode is a switch on the app's Load screen. ToRc writes with drafts on by default; drafts
-off (`TORC_MTP=0`) reads a little faster and writes slower. On one machine, expect the one-box rows, a little lower if
+[Exactness](#exactness)); fast mode is a switch on the app's Load screen. ToRc writes with drafts on by default where the
+file carries a draft block ([GUIDE.md](GUIDE.md) says how to add one to a file without); drafts off (`TORC_MTP=0`)
+reads a little faster and writes slower. On one machine, expect the one-box rows, a little lower if
 its clocks drop under a long load (thermals: I haven't seen that on the IdeaCentre mini PCs, but it can happen on a
 laptop).
 

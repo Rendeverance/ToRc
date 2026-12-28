@@ -24,6 +24,7 @@ pub const NATIVE_EXT: [i32; 12] = [3, 6, 7, 10, 11, 12, 13, 16, 20, 23, 30, 39];
 use std::time::Instant;
 
 mod att;
+mod front;
 #[cfg(test)]
 mod layer_tests;
 mod rec;
@@ -31,6 +32,7 @@ mod rec;
 /// The helper thread's time waiting for graphs (Npu::busy_s).
 static NPU_BUSY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub use att::{AttIo, AttSpec};
+pub use front::{FrontIo, FrontSpec};
 pub use rec::{CpuMul, HcSpec, MixSpec, RecSpec};
 
 /// One product of a group: weight id w, with the output rows written at y[t * y_stride ..] for token t (a y_stride of 0
@@ -157,11 +159,13 @@ enum Kind {
     Rec,
     /// an attention layer's back half (att_begin)
     Att,
+    /// an attention layer's front (front_begin)
+    Front,
 }
 
-/// The graphs queued in this process, over every session: all of them, then the DeltaNet and the attention layers'
-/// (TORC_NPU_TEST_FAIL counts by them).
-static QUEUED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The graphs queued in this process, over every session: all of them, then the DeltaNet and the attention layers' and
+/// the attention layers' fronts (TORC_NPU_TEST_FAIL counts by them).
+static QUEUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Whether the graph queued last is the one TORC_NPU_TEST_FAIL names.
 static NAMED: AtomicBool = AtomicBool::new(false);
@@ -180,12 +184,13 @@ enum TestFail {
 }
 
 /// TORC_NPU_TEST_FAIL's value: how:N for the process's graph N (from 1), how:rec:N for its DeltaNet layer graph N and
-/// how:att:N for its attention layer graph N.
+/// how:att:N for its attention layer graph N (how:front:N: the front of one).
 fn test_fail_of(v: &str) -> Option<(TestFail, Kind, u64)> {
     let (how, n) = v.split_once(':')?;
     let (kind, n) = match n.split_once(':') {
         Some(("rec", n)) => (Kind::Rec, n),
         Some(("att", n)) => (Kind::Att, n),
+        Some(("front", n)) => (Kind::Front, n),
         Some(_) => return None,
         None => (Kind::Plain, n),
     };
@@ -220,6 +225,7 @@ fn count_graph(kind: Kind) {
             Kind::Plain => "products or a mixer".to_string(),
             Kind::Rec => format!("DeltaNet layer graph {own}"),
             Kind::Att => format!("attention layer graph {own}"),
+            Kind::Front => format!("attention layer front {own}"),
         };
         eprintln!("npu: TORC_NPU_TEST_FAIL: {how:?} at graph {all} of this process, {what}");
     }
@@ -297,6 +303,10 @@ pub struct Npu {
     hcl_ok: Option<bool>,
     /// whether the backend takes the attention layer graph (TORC_NPU_LAYER=att, att.rs; asked on its first build)
     att_ok: Option<bool>,
+    /// whether the backend takes an attention layer's front (front.rs; asked on its first build), and whether the graph
+    /// the helper waits for has come to its end (ready)
+    front_ok: Option<bool>,
+    ended: std::sync::Arc<AtomicBool>,
 }
 
 /// Npu::arena's memory: its context, buffer, host address and bytes.
@@ -356,6 +366,8 @@ impl Npu {
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
             }
         };
+        let ended = std::sync::Arc::new(AtomicBool::new(false));
+        let end = ended.clone();
         let sync = move || {
             let s = &s;
             // SAFETY: a graph was started on this backend, and nothing else touches it until it is done. Guarded: the
@@ -375,6 +387,7 @@ impl Npu {
             if test_fail(TestFail::Abort) {
                 ggml::test_abort()
             }
+            end.store(true, Ordering::Release);
             r
         };
         let waiter = Waiter::new(limit, setup, sync)?;
@@ -416,6 +429,8 @@ impl Npu {
             extra: Vec::new(),
             hcl_ok: None,
             att_ok: None,
+            front_ok: None,
+            ended,
         })
     }
 
@@ -1037,8 +1052,7 @@ impl Npu {
     /// inj = inject x when inj >= 0. Nothing is computed yet: the caller writes the n x cols input at the returned x,
     /// calls mix_compute, reads g and inj (and x again) in place, then calls mix_close. None, with nothing opened, when
     /// a graph is in flight, the library gives no host addresses, the backend does not take the ops or the graph cannot
-    /// be made.
-    /// (Product tensors used in place in the NPU's buffer is abliter8's Qwen4Snap35B, IP-549 step 12; MIT.)
+    /// be made. (Product tensors used in place in the NPU's buffer is abliter8's Qwen4Snap35B, IP-549 step 12; MIT.)
     ///
     /// # Safety
     /// The returned pointers are only valid until mix_close, and x must be written before mix_compute.
@@ -1606,6 +1620,7 @@ mod tests {
         assert_eq!(test_fail_of("stuck:1"), Some((TestFail::Stuck, Kind::Plain, 1)));
         assert_eq!(test_fail_of("abort:rec:7"), Some((TestFail::Abort, Kind::Rec, 7)));
         assert_eq!(test_fail_of("throw:att:2"), Some((TestFail::Throw, Kind::Att, 2)));
+        assert_eq!(test_fail_of("abort:front:3"), Some((TestFail::Abort, Kind::Front, 3)));
         for v in ["silent", "late:3", "stuck:x", "throw:mix:2", "throw:rec", "throw:rec:"] {
             assert_eq!(test_fail_of(v), None, "{v}");
         }

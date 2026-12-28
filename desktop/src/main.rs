@@ -490,6 +490,44 @@ pub(crate) fn server_switches(s: &Value) -> Vec<(String, String)> {
     env
 }
 
+/// What torc-server is started with: the model, the port, the threads and the context.
+pub(crate) fn server_args(s: &Value, model: &str, port: u16, ctx: u64) -> Vec<String> {
+    let threads = s["threads"].as_str().map_or_else(|| s["threads"].to_string(), str::to_string);
+    vec![model.to_string(), port.to_string(), threads, ctx.to_string()]
+}
+
+/// A torc-server start as lines to paste into a terminal: PowerShell's on Windows, a POSIX shell's elsewhere. The
+/// switches come first, in the order of their names, then the program and what it is started with (the model, the
+/// port, the threads and the context).
+pub(crate) fn command_text(exe: &str, args: &[String], env: &[(String, String)], windows: bool) -> String {
+    let mut env: Vec<&(String, String)> = env.iter().collect();
+    env.sort();
+    // in single quotes, which neither shell reads into; a quote inside is written each shell's own way. PowerShell
+    // takes the curly single quotes (U+2018 to U+201B) for quotes too, so each of them is doubled there as well
+    let quoted = |v: &str| {
+        let mut out = String::from("'");
+        for c in v.chars() {
+            match c {
+                '\'' if !windows => out += "'\\''",
+                '\'' | '\u{2018}'..='\u{201b}' if windows => out.extend([c, c]),
+                _ => out.push(c),
+            }
+        }
+        out + "'"
+    };
+    // a number or a plain word goes as it is
+    let plain = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    let word = |v: &str| if plain(v) { v.to_string() } else { quoted(v) };
+    let start = args.iter().fold(quoted(exe), |line, a| line + " " + &word(a));
+    let mut lines: Vec<String> = if windows {
+        env.iter().map(|(k, v)| format!("$env:{k} = {}", quoted(v))).collect()
+    } else {
+        env.iter().map(|(k, v)| format!("{k}={} \\", quoted(v))).collect()
+    };
+    lines.push(if windows { format!("& {start}") } else { start });
+    lines.join("\n") + "\n"
+}
+
 /// The GenieX release this version was tested with, which brings the NPU's ggml library
 const GENIEX: &str = "https://github.com/qualcomm/GenieX/releases/tag/v0.13.0";
 
@@ -598,6 +636,44 @@ impl Shell {
         }
     }
 
+    /// What a load starts the server with besides its arguments: the saved settings' switches (server_switches), and
+    /// for the Vision tick the vision file beside the model, when there is one. Over two machines too, but for Qwen4,
+    /// which reads pictures on one machine only (VISION.md): the server would say it reads them, then refuse each.
+    fn server_env(&self, s: &Value, model: &str) -> Vec<(String, String)> {
+        let mut env = server_switches(s);
+        let two = switches_for(s).iter().any(|(k, v)| k == "TORC_PIPE" && !v.is_empty());
+        if s["vision"] == true
+            && let Some(mm) = vision_file(model)
+            && !(two && self.model_arch(model)["arch"] == "qwen4exp")
+        {
+            env.push(("TORC_MMPROJ".into(), mm.display().to_string()));
+        }
+        env
+    }
+
+    /// The saved settings as a torc-server command for a terminal (command_text): what Load would start now, with the
+    /// model last chosen. It carries the API key when the server is shared.
+    fn server_command(&self) -> Value {
+        let s = self.settings();
+        let port = s["port"].as_u64().filter(|p| (1..=65535).contains(p)).unwrap_or(0) as u16;
+        let ctx = s["ctx"].as_u64().unwrap_or(0);
+        let model = s["lastModel"].as_str().unwrap_or("").to_string();
+        if s["asWorker"] == true {
+            return json!({"ok": false, "error": "this machine is set to be the second one: it runs no server"});
+        }
+        if model.is_empty() {
+            return json!({"ok": false, "error": "choose a model on the Load screen first"});
+        }
+        if port == 0 || ctx < 1024 {
+            return json!({"ok": false, "error": "the port or the context in Settings is not one a load would take"});
+        }
+        let exe = PathBuf::from(s["binDir"].as_str().unwrap_or("")).join(format!("torc-server{EXE}"));
+        let env = self.server_env(&s, &model);
+        let text = command_text(&exe.display().to_string(), &server_args(&s, &model, port, ctx), &env, cfg!(windows));
+        let shell = if cfg!(windows) { "ps1" } else { "sh" };
+        json!({"ok": true, "text": text, "shell": shell, "key": env.iter().any(|(k, _)| k == "TORC_API_KEY")})
+    }
+
     fn load(&self, app: &AppHandle) -> Value {
         let s = self.settings();
         if s["asWorker"] == true {
@@ -627,19 +703,9 @@ impl Shell {
                 format!("something else is already serving on port {port}. Stop it, or change the port in Settings");
             return json!({"ok": false, "error": error});
         }
-        let threads = s["threads"].as_str().map_or_else(|| s["threads"].to_string(), str::to_string);
         let mut cmd = Command::new(&exe);
         without_app_vars(&mut cmd);
-        cmd.args([model.as_str(), &port.to_string(), &threads, &ctx.to_string()]).envs(server_switches(&s));
-        // the Vision tick: the vision file beside the model, when there is one. Over two machines too, but for Qwen4,
-        // which reads pictures on one machine only (VISION.md): the server would say it reads them, then refuse each
-        let two = switches_for(&s).iter().any(|(k, v)| k == "TORC_PIPE" && !v.is_empty());
-        if s["vision"] == true
-            && let Some(mm) = vision_file(&model)
-            && !(two && self.model_arch(&model)["arch"] == "qwen4exp")
-        {
-            cmd.env("TORC_MMPROJ", mm);
-        }
+        cmd.args(server_args(&s, &model, port, ctx)).envs(self.server_env(&s, &model));
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
@@ -1127,13 +1193,17 @@ fn pick(app: &AppHandle, kind: &str, start: PathBuf) -> Value {
     json!(paths)
 }
 
-/// A Save As dialog, then `text` written to the file chosen (nothing when the dialog is closed).
+/// A Save As dialog, then `text` written to the file chosen (nothing when the dialog is closed). A PowerShell script
+/// gets a byte order mark: without one Windows PowerShell 5.1 reads the file in the system's own code page, and a
+/// path with other letters in it comes out wrong.
 fn save_text(app: &AppHandle, text: &str, name: &str) -> Value {
     let Some(path) = app.dialog().file().set_file_name(name).blocking_save_file().and_then(|p| p.into_path().ok())
     else {
         return json!({"ok": false, "cancelled": true});
     };
-    match std::fs::write(&path, text) {
+    let ps1 = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ps1"));
+    let mark: &[u8] = if ps1 { b"\xEF\xBB\xBF" } else { b"" };
+    match std::fs::write(&path, [mark, text.as_bytes()].concat()) {
         Ok(()) => json!({"ok": true, "path": path.display().to_string()}),
         Err(e) => json!({"ok": false, "error": e.to_string()}),
     }
@@ -1193,6 +1263,7 @@ async fn call(app: AppHandle, shell: State<'_, Arc<Shell>>, name: String, args: 
         "job" => shell.run_job(&app, a(0).as_str().unwrap_or(""), &a(1)),
         "engineSettings" => engine_settings(&shell, None),
         "engineSettingsSet" => engine_settings(&shell, Some(&a(0))),
+        "serverCommand" => shell.server_command(),
         "ggufCheck" => shell.gguf_check(a(0).as_str().unwrap_or("")),
         "modelArch" => shell.model_arch(a(0).as_str().unwrap_or("")),
         "chats" => shell.chats(),
@@ -1640,5 +1711,28 @@ mod tests {
         // and the switch list never keeps them
         let kept = super::switches_only(&serde_json::json!({"TORC_HOST": "x", "TORC_API_KEY": "y", "TORC_NPU": "1"}));
         assert_eq!(kept, serde_json::json!({"TORC_NPU": "1"}));
+    }
+
+    #[test]
+    fn the_command_for_a_terminal_is_what_a_load_starts() {
+        let s = serde_json::json!({"threads": "auto", "npu": false, "env": {"TORC_MTP": "0", "TORC_BLOCK": "512"}});
+        let env = super::server_switches(&s);
+        let args = super::server_args(&s, r"C:\My Models\it's.torc", 8080, 16384);
+        let ps = super::command_text(r"C:\Program Files\ToRc\engine\torc-server.exe", &args, &env, true);
+        let want = "$env:TORC_BLOCK = '512'\n$env:TORC_MTP = '0'\n\
+                    & 'C:\\Program Files\\ToRc\\engine\\torc-server.exe' 'C:\\My Models\\it''s.torc' 8080 auto 16384\n";
+        assert_eq!(ps, want);
+        let args = super::server_args(&s, "/home/me/my models/it's.torc", 8080, 16384);
+        let sh = super::command_text("/opt/torc/engine/torc-server", &args, &env, false);
+        let want = "TORC_BLOCK='512' \\\nTORC_MTP='0' \\\n\
+                    '/opt/torc/engine/torc-server' '/home/me/my models/it'\\''s.torc' 8080 auto 16384\n";
+        assert_eq!(sh, want);
+        // no switches: the program's line alone
+        let bare = super::command_text("torc-server", &["m.torc".to_string(), "8080".to_string()], &[], false);
+        assert_eq!(bare, "'torc-server' m.torc 8080\n");
+        // PowerShell ends a string at a curly quote as at a straight one; a POSIX shell does not
+        let curly = ["C:\\it\u{2019}s.torc".to_string()];
+        assert_eq!(super::command_text("t", &curly, &[], true), "& 't' 'C:\\it\u{2019}\u{2019}s.torc'\n");
+        assert_eq!(super::command_text("t", &curly, &[], false), "'t' 'C:\\it\u{2019}s.torc'\n");
     }
 }

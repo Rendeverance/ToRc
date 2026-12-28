@@ -856,6 +856,29 @@ mod imp {
         // SAFETY: by this function's contract
         unsafe { t.npu.att_begin(&s, &io) }
     }
+    /// An attention layer's front on the NPU (kernels::npu front_begin), its matrices found by their mapped addresses.
+    ///
+    /// # Safety
+    /// As kernels::npu::Npu::front_begin for the buffers in a.
+    pub unsafe fn front_begin(a: &super::FrontArgs) -> bool {
+        let Some(t) = TIER.get() else { return false };
+        let mut t = t.lock().unwrap();
+        let id = |adr: usize| if adr == 0 { -1 } else { t.ids.get(&adr).copied().unwrap_or(-2) };
+        let ([down, up, inj], w) = (a.m0.map(id), a.w.map(id));
+        if a.n < t.min_tokens || down < 0 || up < 0 || inj < 0 || w.contains(&-2) {
+            return false;
+        }
+        let m0 = kernels::npu::MixSpec { down, up, inj, norm: a.norm0 };
+        let s = kernels::npu::FrontSpec { m0, w, dm: a.dm, hc: a.hc, eps: a.eps, cpu: a.cpu };
+        let io = kernels::npu::FrontIo { n: a.n, res: a.res, inj0: a.inj0, y: a.y };
+        // SAFETY: by this function's contract
+        unsafe { t.npu.front_begin(&s, &io) }
+    }
+
+    pub fn ready() -> bool {
+        TIER.get().is_some_and(|t| t.lock().unwrap().npu.ready())
+    }
+
     pub fn arena(bytes: usize) -> Option<*mut f32> {
         TIER.get()?.lock().unwrap().npu.arena(bytes)
     }
@@ -1068,6 +1091,12 @@ mod imp {
     pub unsafe fn att_begin(_: &super::AttArgs) -> bool {
         false
     }
+    pub unsafe fn front_begin(_: &super::FrontArgs) -> bool {
+        false
+    }
+    pub fn ready() -> bool {
+        false
+    }
     pub fn mix_compute() -> bool {
         false
     }
@@ -1130,16 +1159,6 @@ pub fn apply(jobs: &mut [(Mat, &mut [f32])], x: &[f32], n: usize) -> bool {
     imp::apply(jobs, x, n)
 }
 
-/// Whether this machine's NPU gets the Snapdragon X2 Elite's settings (kernels::ggml::x2; TORC_NPU_X2).
-#[cfg(all(target_arch = "aarch64", any(windows, target_os = "linux")))]
-pub fn x2() -> bool {
-    kernels::ggml::x2()
-}
-#[cfg(not(all(target_arch = "aarch64", any(windows, target_os = "linux"))))]
-pub fn x2() -> bool {
-    false
-}
-
 /// Memory the engine and the layer graphs both use in place (kernels::npu's arena), handed out row block by row block
 /// ([`Arena::rows`]). One at a time: a second model's blocks copy as before.
 pub struct Arena {
@@ -1154,15 +1173,11 @@ pub fn arena_bytes<T>(n: usize) -> usize {
     (n * size_of::<T>()).next_multiple_of(128)
 }
 
-/// TORC_NPU_SHARE (`0` off, `1` on; by default on where x2()): `bytes` of memory shared with the NPU, or None. Grown in
-/// steps of 64 MiB, since each time it moves.
+/// `bytes` of memory shared with the NPU, or None (TORC_NPU_SHARE=0, or it cannot be had). Grown in steps of 64 MiB,
+/// since each time it moves.
 pub fn arena(bytes: usize) -> Option<Arena> {
     use std::sync::atomic::Ordering::Relaxed;
-    let on = match crate::switches::get("TORC_NPU_SHARE") {
-        Some(v) => v != "0",
-        None => x2(),
-    };
-    if !on || !usable() || ARENA_TAKEN.swap(true, Relaxed) {
+    if crate::switches::is("TORC_NPU_SHARE", "0") || !usable() || ARENA_TAKEN.swap(true, Relaxed) {
         return None;
     }
     // (made before the call, so that a refusal gives the turn back)
@@ -1470,6 +1485,42 @@ pub unsafe fn att_begin(a: &AttArgs) -> bool {
     unsafe { imp::att_begin(a) }
 }
 
+/// An attention layer's front for one half block (kernels::npu front.rs): the first mixer (m0) and the products w of
+/// its output, by mapped address (0 for one that is not wanted): q, k, v and the indexer's key and query. The block's
+/// buffers: res (n x hc x dm, read), inj0 (n x hc) and y, each product's rows.
+#[derive(Clone, Copy)]
+pub struct FrontArgs {
+    pub m0: [usize; 3],
+    pub norm0: *const f32,
+    pub w: [usize; 5],
+    pub dm: usize,
+    pub hc: usize,
+    pub eps: f32,
+    pub n: usize,
+    pub res: *const f32,
+    pub inj0: *mut f32,
+    pub y: [*mut f32; 5],
+    /// the CPU's q product, for the NPU's to be checked with
+    #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
+    pub cpu: Option<kernels::npu::CpuMul>,
+}
+
+/// Starts FrontArgs' graph (see there); rec_finish waits for it and writes the outputs. False, with nothing started,
+/// when the NPU does not take it.
+///
+/// # Safety
+/// Every buffer in a holds its rows; the outputs and res stay valid and untouched until rec_finish returns, and norm0
+/// lives as long as the model.
+pub unsafe fn front_begin(a: &FrontArgs) -> bool {
+    // SAFETY: passed on
+    unsafe { imp::front_begin(a) }
+}
+
+/// Whether the front that is on the NPU is done, so that rec_finish will not wait.
+pub fn ready() -> bool {
+    imp::ready()
+}
+
 /// Waits for the layer rec_begin started and writes its outputs; false when none was in flight or it did not run
 /// (then nothing was written).
 pub fn rec_finish() -> bool {
@@ -1563,8 +1614,8 @@ pub unsafe fn start_ffns(f: &[Ffn], cols: usize) -> Option<Started> {
     unsafe { begin_ffns(f, cols) }.then(|| Started(Some(finish)))
 }
 
-/// The layer graph that rec_begin, hcl_begin or att_begin has just started (it returned true), with its [`rec_finish`]
-/// in the caller's hands. The buffers it writes must outlive what is returned, so make them first.
+/// The layer graph that rec_begin, hcl_begin, front_begin or att_begin has just started (it returned true), with its
+/// [`rec_finish`] in the caller's hands. The buffers it writes must outlive what is returned, so make them first.
 pub fn layer_started() -> Started {
     Started(Some(rec_finish))
 }

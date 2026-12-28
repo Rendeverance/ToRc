@@ -82,6 +82,30 @@ pub fn prompt4(msgs: &[Value], tools: &[Value], think: bool, effort: Option<&str
     s + &chatml4(msgs)
 }
 
+/// Where a prompt's system turns end: the byte after the last of the system blocks it opens with, or None when it
+/// opens with none. A Qwen4 prompt opens with two when the caller sends a system message (the effort line's block,
+/// then the caller's own), and the server's system prompt mark belongs after both.
+pub fn system_end(base: &str) -> Option<usize> {
+    system_ends(base).1
+}
+
+/// Where the first of a prompt's opening system blocks ends, and where the last does (system_end). The first is None
+/// when the prompt opens with fewer than two. A Qwen4 prompt's first block holds the effort line and the tools, which
+/// stay the same between chats whose own system message differs.
+pub fn system_ends(base: &str) -> (Option<usize>, Option<usize>) {
+    const OPEN: &str = "<|im_start|>system\n";
+    const CLOSE: &str = "<|im_end|>\n";
+    let (mut first, mut end) = (None, 0);
+    while let Some(rest) = base[end..].strip_prefix(OPEN) {
+        let Some(c) = rest.find(CLOSE) else { break };
+        if end > 0 && first.is_none() {
+            first = Some(end);
+        }
+        end += OPEN.len() + c + CLOSE.len();
+    }
+    (first, (end > 0).then_some(end))
+}
+
 /// The messages as the Qwen4 release template writes them: every assistant turn opens with its reasoning in a think
 /// block (empty when there is none), its calls follow its text with nothing between them, and each tool answer is a
 /// turn of its own. Ends with the assistant's turn opened.
@@ -268,6 +292,35 @@ mod tests {
             ),
             "tools"
         );
+    }
+
+    /// The system prompt's mark goes after the caller's own system text in every format, so that a new chat with the
+    /// same system prompt reads only its own messages. Qwen4 writes the effort line's block before it.
+    #[test]
+    fn the_system_turns_end_after_the_callers_text() {
+        let after = |p: &str| p[system_end(p).expect("a system turn")..].to_string();
+        let user = "<|im_start|>user\nWhat is the weather in Paris?";
+        assert!(after(&prompt(&plain(), &[])).starts_with(user), "plain");
+        assert!(after(&prompt(&chat(), &tools())).starts_with(user), "tools");
+        for (think, effort) in [(true, None), (false, None), (true, Some("xhigh"))] {
+            let p = prompt4(&plain(), &[], think, effort);
+            assert!(after(&p).starts_with(user), "Qwen4, thinking {think}, effort {effort:?}");
+            assert!(p[..system_end(&p).unwrap()].ends_with("Be brief.<|im_end|>\n"));
+        }
+        assert!(after(&prompt4(&chat(), &tools(), true, Some("low"))).starts_with(user), "Qwen4 with tools");
+        // no system message from the caller: Qwen4's own block is all there is, the other format has none
+        let bare = vec![json!({"role": "user", "content": "Hello"})];
+        assert!(after(&prompt4(&bare, &[], true, None)).starts_with("<|im_start|>user\nHello"));
+        assert_eq!(system_end(&prompt(&bare, &[])), None);
+        // a block that is never closed is not a system turn
+        assert_eq!(system_end("<|im_start|>system\nBe brief."), None);
+        // the first block's end: only where the caller's system message follows a block of the format's own
+        let p = prompt4(&chat(), &tools(), true, Some("low"));
+        let (first, last) = system_ends(&p);
+        assert!(p[..first.unwrap()].ends_with("</tool_call><|im_end|>\n"));
+        assert!(p[first.unwrap()..last.unwrap()].ends_with("Be brief.<|im_end|>\n"));
+        assert_eq!(system_ends(&prompt4(&bare, &[], true, None)).0, None);
+        assert_eq!(system_ends(&prompt(&plain(), &[])).0, None);
     }
 
     /// A picture in a tool's answer has its marker in the prompt, in both families' formats: the server refuses a

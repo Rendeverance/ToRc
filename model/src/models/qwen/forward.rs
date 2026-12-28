@@ -163,6 +163,13 @@ pub struct Model {
     /// dflash: capture each pass's layer-input rows at these layers (ascending), one n x d_model block per layer per
     /// pass, for the drafter's cache (dflash.rs); at most `cap` rows per layer are kept (0 = all)
     dcap: Option<(Vec<u32>, Vec<Vec<f32>>, usize)>,
+    /// economy mode (TORC_ECONOMY=1, qwen4exp): the layers, and the head, that run whole on the NPU
+    econ: Option<crate::npu_hc::HcNpu>,
+    /// economy mode's draft blocks (econ_verify): the tokens kept of blocks whose NPU call was dropped, from position
+    /// econ_pend.0 on. The NPU's states do not hold them yet: the next call reads them again in front of its own
+    econ_pend: (u32, Vec<u32>),
+    /// the open draft block's tokens (between verify and commit)
+    econ_open: Option<Vec<u32>>,
 }
 
 /// A sequence's state at one point, to resume from there (try_save_mark / try_load_mark): the split, this machine's
@@ -238,6 +245,40 @@ fn block_read_ahead() -> Option<(usize, usize, usize)> {
     *P
 }
 
+/// Economy mode with TORC_ECONOMY_CPU_ATTN: attention layer `ly`'s token mixer on the CPU, on n tokens' streams `res`
+/// (n x hc d_model) at positions pos0.., as hc_layers runs the first part of a layer.
+fn econ_cpu_attn(
+    w: &Weights,
+    h: &Hparams,
+    ly: &mut Layer,
+    eng: &AttnEngine,
+    bufs: &mut crate::hc::HcBufs,
+    res: &mut [f32],
+    pos0: u32,
+) -> Result<()> {
+    let dm = h.d_model as usize;
+    let n = res.len() / (h.hc as usize * dm);
+    let (mut xn, mut x) = (vec![0.0f32; n * dm], vec![0.0f32; n * dm]);
+    let mut xq = Q8::new(n * (dm / QK));
+    let (Mixer::Attn(a, kv), Some(lh)) = (&mut ly.mixer, ly.hc.as_ref()) else {
+        return err("economy mode: the CPU's layer is not an attention layer");
+    };
+    crate::hc::hc_mix(w, h, &lh.mix[0], res, 0, n, &mut xn, bufs);
+    crate::hc::prep(dm, &mut xn, xq.view_mut(), n);
+    // the indexer (QSA) runs on the layer's input, then the attention reads its picks
+    crate::attn::qsa_prepare(w, h, a, kv, &xn, n, pos0, None);
+    if n == 1 {
+        let half = (h.n_rot / 2) as usize;
+        let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
+        crate::attn::rope_table(h, &mut cs, &mut sn, pos0, None);
+        attn_token(w, h, a, eng, kv, pos0, &cs, &sn, xq.view(), &mut x)?;
+    } else {
+        crate::attn::attn_block(w, h, a, eng, kv, pos0, None, &xn, xq.view(), &mut x, n)?;
+    }
+    crate::hc::combine(h, res, &x, &bufs.inj, n);
+    Ok(())
+}
+
 impl Model {
     pub fn load(path: &str, n_ctx: u32) -> Result<Model> {
         // TORC_PROF=1: where the load's time goes
@@ -254,6 +295,10 @@ impl Model {
         // and the shape its learned split is kept under (a file that does not parse is refused by the load itself)
         if let Ok(h) = format::read::Model::open(path).and_then(|f| Hparams::from_file(&f)) {
             crate::pipe::set_shape(h.n_layer, h.d_model, h.hc);
+            // (the layers economy mode's NPU holds get no copies in memory)
+            if h.hc > 0 {
+                crate::npu_hc::choose(h.n_layer as usize)?;
+            }
         }
         let w = Weights::load(path)?;
         say("weights");
@@ -336,7 +381,10 @@ impl Model {
         }
         // TORC_NPU=1 (ARM64 Windows): the dense products of big prompt blocks, and the hot experts, go on the NPU
         // (npu.rs)
-        crate::npu::load(&w, h.n_layer, &layers.iter().map(|ly| ly.moe.group).collect::<Vec<_>>());
+        // (not beside economy mode: the chip takes one of them)
+        if crate::npu_hc::held().is_none() {
+            crate::npu::load(&w, h.n_layer, &layers.iter().map(|ly| ly.moe.group).collect::<Vec<_>>());
+        }
         // lfm2moe names its final norm token_embd_norm
         let out_norm = if h.hc > 0 {
             Vec::new()
@@ -347,6 +395,12 @@ impl Model {
                 .f32s()?
         };
         let hcm = if h.hc > 0 { Some(crate::hc::HcModel::load(&w, &h)?) } else { None };
+        let ng = hcm.as_ref().and_then(|m| m.ng.as_ref()).map(|g| g.layer as usize);
+        if crate::npu_hc::held().is_some() && crate::switches::num::<usize>("TORC_SLOTS").is_some_and(|n| n > 1) {
+            return err("economy mode (TORC_ECONOMY) holds one conversation: not with TORC_SLOTS");
+        }
+        let econ = crate::npu_hc::held().map(|r| crate::npu_hc::HcNpu::load(&w, &h, n_ctx as usize, r, ng));
+        let econ = econ.transpose()?;
         say("layers");
         let eng = AttnEngine::new(&h)?;
         let ff_max = w.file.experts.iter().map(|x| x.width as usize).max().unwrap_or(0).max(
@@ -360,7 +414,13 @@ impl Model {
         );
         let scratch = Scratch::new(h.n_expert as usize, h.d_model as usize, ff_max);
         say("engine + scratch");
-        let (mtp, mtp_hc) = if h.hc > 0 {
+        // drafts on one machine are checked as a block that can be taken back in part, which the NPU's states cannot:
+        // with every layer there a block is kept whole or dropped (econ_verify); with some of them, no drafts
+        let econ_whole = econ.as_ref().is_some_and(|e| e.l0 == 0 && e.l1 == layers.len() && e.has_head())
+            && crate::switches::get("TORC_ECONOMY_DRAFTS").is_none_or(|v| v != "0");
+        let (mtp, mtp_hc) = if econ.is_some() && !econ_whole && !crate::switches::given("TORC_PIPE") {
+            (None, None)
+        } else if h.hc > 0 {
             (None, crate::mtp_hc::MtpHc::load(&w, &h, n_ctx as usize)?)
         } else {
             // deepseek2's next-token block is not run (yet): its layer is MLA, which mtp.rs does not build
@@ -406,7 +466,95 @@ impl Model {
             wmark: Default::default(),
             dcap: None,
             hcm,
+            econ,
+            econ_pend: (0, Vec::new()),
+            econ_open: None,
         })
+    }
+
+    /// Whether economy mode checks draft blocks: the NPU holds every layer and the head, on one machine
+    /// (TORC_ECONOMY_DRAFTS=0: not).
+    fn econ_drafts(&self) -> bool {
+        let whole = self.econ.as_ref().is_some_and(|e| e.l0 == 0 && e.l1 == self.layers.len() && e.has_head());
+        whole && self.pipe().is_none() && crate::switches::get("TORC_ECONOMY_DRAFTS").is_none_or(|v| v != "0")
+    }
+
+    /// The most tokens a dropped call's kept part may wait for the next call (TORC_ECONOMY_PEND, 24 by default):
+    /// past that they are read on their own first.
+    fn econ_pend_max() -> usize {
+        crate::switches::num("TORC_ECONOMY_PEND").unwrap_or(24)
+    }
+
+    /// Drops an open draft block and what waits of earlier ones: the sequence they belong to is left.
+    fn econ_forget(&mut self) {
+        if self.econ_open.take().is_some()
+            && let Some(e) = &mut self.econ
+        {
+            e.spec_end(false);
+        }
+        self.econ_pend.1.clear();
+    }
+
+    /// Reads the tokens that wait from dropped draft blocks (econ_pend), so the NPU's states hold the whole sequence.
+    pub fn econ_settle(&mut self) -> Result<()> {
+        if self.econ_open.is_some() {
+            return err("economy mode: a draft block is open");
+        }
+        if self.econ_pend.1.is_empty() {
+            return Ok(());
+        }
+        let (pos, toks) = std::mem::take(&mut self.econ_pend);
+        let nl = self.layers.len();
+        self.hc_embed(&toks, pos)?;
+        self.econ_layers(&toks, pos, (0, nl), &mut [], false)?;
+        Ok(())
+    }
+
+    /// verify in economy mode with every layer on the NPU. Its states take a call whole or not at all (two sets: a
+    /// call reads one and writes the other), so the block is one call that is kept only if the reply takes all of it.
+    /// Otherwise the call is dropped and the tokens kept of it wait (econ_pend): the next block's call reads them
+    /// again in front of its own tokens, which costs a few ms a token where a call of their own costs a whole call.
+    fn econ_verify(&mut self, tokens: &[u32], pos0: u32, logits: &mut [f32]) -> Result<()> {
+        let (n, nl, d) = (tokens.len(), self.layers.len(), self.hc_width());
+        let block = crate::switches::num::<usize>("TORC_NPU_BLOCK").unwrap_or(512);
+        let waits = self.econ_pend.1.len();
+        if waits > 0
+            && (self.econ_pend.0 as usize + waits != pos0 as usize
+                || waits >= Self::econ_pend_max()
+                || waits + n > block)
+        {
+            self.econ_settle()?;
+        }
+        if self.econ_open.is_some() {
+            return err("economy mode: a draft block is open");
+        }
+        if pos0 as usize + n > self.n_ctx as usize {
+            return err("position past the context");
+        }
+        let (start, mut all) = std::mem::take(&mut self.econ_pend);
+        let p0 = if all.is_empty() { pos0 } else { start };
+        let lead = all.len();
+        all.extend_from_slice(tokens);
+        let r = (|| {
+            self.hc_embed(&all, p0)?;
+            self.econ.as_mut().unwrap().spec_begin();
+            self.econ_layers_rows(&all, p0, (0, nl), logits, n)
+        })();
+        all.truncate(lead);
+        self.econ_pend = (p0, all);
+        match r {
+            Ok(true) => {
+                // the MTP block reads the new rows' streams before the head
+                self.hidden.clear();
+                self.hidden.extend_from_slice(&self.hcm.as_ref().unwrap().res[lead * d..(lead + n) * d]);
+                self.econ_open = Some(tokens.to_vec());
+                Ok(())
+            }
+            r => {
+                self.econ.as_mut().unwrap().spec_end(false);
+                r.and_then(|_| err("economy mode: no head on the NPU"))
+            }
+        }
     }
 
     /// A revertible block (MTP verification): a prefill of `tokens` at pos0 (with all their logits when `logits` is not
@@ -418,6 +566,10 @@ impl Model {
         if tokens.len() > crate::rec::LOG_MAX {
             return err("verify block longer than the rollback log");
         }
+        if self.econ_drafts() {
+            return self.econ_verify(tokens, pos0, logits);
+        }
+        self.no_econ("a draft block")?;
         // with a pipeline worker (pipe.rs), this machine's layers end at the split and the worker's layers begin their
         // block there
         let piped = self.pipe().is_some();
@@ -451,6 +603,7 @@ impl Model {
         if n == 0 || n > crate::rec::LOG_MAX {
             return err("verify block empty or longer than the rollback log");
         }
+        self.no_econ("a draft block")?;
         if pos0 as usize + n > self.n_ctx as usize {
             return err("position past the context");
         }
@@ -520,6 +673,19 @@ impl Model {
     /// Keeps the first `kept` tokens of the last verify block, leaving the recurrent state as if only they had been
     /// read (bit for bit: the rolled-back layers replay them from the log).
     pub fn commit(&mut self, kept: usize) {
+        if let Some(toks) = self.econ_open.take() {
+            // economy mode's block: its call is kept when all of it is, and else its kept tokens wait for the next call
+            let all = kept >= toks.len();
+            if let Some(e) = &mut self.econ {
+                e.spec_end(all);
+            }
+            if all {
+                self.econ_pend.1.clear();
+            } else {
+                self.econ_pend.1.extend_from_slice(&toks[..kept]);
+            }
+            return;
+        }
         let h = self.h.clone();
         if self.pipe().is_some() {
             let op = crate::pipe::OP_COMMIT | (kept as u32) << crate::pipe::KEPT_SHIFT;
@@ -551,7 +717,7 @@ impl Model {
         }
         self.hc_embed(&[token], pos)?;
         let s = self.split();
-        self.hc_layers(&[token], pos, 0, s)?;
+        self.econ_layers(&[token], pos, (0, s), &mut [], false)?;
         Ok(self.hcm.as_ref().unwrap().res[..self.hc_width()].to_vec())
     }
 
@@ -638,10 +804,16 @@ impl Model {
     /// A revertible step on this machine's layers only (layers 0..split; the worker never sees a draft).
     pub fn spec_begin(&mut self) {
         let s = self.split();
-        for ly in &mut self.layers[..s] {
-            if let Mixer::Rec(_, st) = &mut ly.mixer {
+        for (l, ly) in self.layers[..s].iter_mut().enumerate() {
+            // (a layer on economy mode's NPU has its state there)
+            if let Mixer::Rec(_, st) = &mut ly.mixer
+                && !crate::npu_hc::holds(l)
+            {
                 st.begin();
             }
+        }
+        if let Some(e) = &mut self.econ {
+            e.spec_begin();
         }
     }
 
@@ -653,6 +825,9 @@ impl Model {
             if let Mixer::Rec(r, st) = &mut ly.mixer {
                 crate::rec::commit(&h, r, st, keep as usize);
             }
+        }
+        if let Some(e) = &mut self.econ {
+            e.spec_end(keep);
         }
     }
 
@@ -729,17 +904,20 @@ impl Model {
     }
 
     /// mtp_fill for prompt rows still in the hidden-row log (log_hidden), which goes on: the rows at pos0 + j with
-    /// tokens[j]. Ok(false), with nothing run, if there is no such block or the log does not hold those rows.
+    /// tokens[j]. Ok(false), with nothing run, if there is no MTP block (of either kind) or the log does not hold those
+    /// rows.
     pub fn mtp_fill_logged(&mut self, tokens: &[u32], pos0: u32) -> Result<bool> {
-        let dm = self.hidden_width();
-        let Model { mtp, w, h, eng, hidden_log, .. } = self;
-        let (Some(b), Some((s, log))) = (mtp.as_mut(), hidden_log.as_ref()) else { return Ok(false) };
-        let (s, a, n) = (*s as usize, pos0 as usize, tokens.len());
-        if a < s || a + n > s + log.len() / dm {
+        if self.mtp.is_none() && self.mtp_hc.is_none() {
             return Ok(false);
         }
-        b.fill(w, h, eng, tokens, &log[(a - s) * dm..(a - s + n) * dm], pos0)?;
-        Ok(true)
+        let dm = self.hidden_width();
+        // the log is taken out for the fill, which borrows the whole model, and put back as it was
+        let Some((s0, log)) = self.hidden_log.take() else { return Ok(false) };
+        let (s, a, n) = (s0 as usize, pos0 as usize, tokens.len());
+        let held = a >= s && a + n <= s + log.len() / dm;
+        let r = if held { self.mtp_fill(tokens, &log[(a - s) * dm..(a - s + n) * dm], pos0) } else { Ok(()) };
+        self.hidden_log = Some((s0, log));
+        r.map(|()| held)
     }
 
     /// The number of floats in a row of `hidden`: the streams (hc x d_model) with qwen4exp's MTP block, else d_model.
@@ -1241,6 +1419,7 @@ impl Model {
         if self.h.rope_sections == [0; 4] {
             return err("this model file has no rope.dimension_sections, so it cannot say where a picture's parts are");
         }
+        self.no_econ("pictures")?;
         // the worker itself, not pipe(): a sequence pulled back to this machine goes through it again after a clear
         let piped = crate::pipe::client().is_some();
         if self.hcm.is_none() {
@@ -1421,7 +1600,7 @@ impl Model {
                 let t = std::time::Instant::now();
                 let st: &[f32] = if self.hcm.is_some() {
                     self.hc_embed(ch, pos)?;
-                    self.hc_layers(ch, pos, 0, s)?;
+                    self.econ_layers(ch, pos, (0, s), &mut [], false)?;
                     &self.hcm.as_ref().unwrap().res
                 } else {
                     self.std_embed_at(ch, pos)?;
@@ -1532,11 +1711,13 @@ impl Model {
             return err("position past the context");
         }
         let nl = self.layers.len();
+        // economy mode's draft blocks: what waits of them is read first
+        self.econ_settle()?;
         self.hc_embed(tokens, pos0)?;
         // two machines as a layer pipeline (pipe.rs): this machine's layers, then the worker's and its head
         if let Some(cl) = self.pipe() {
             let s = self.split();
-            self.hc_layers(tokens, pos0, 0, s)?;
+            self.econ_layers(tokens, pos0, (0, s), &mut [], false)?;
             let want = if logits.is_empty() {
                 0
             } else if all {
@@ -1573,7 +1754,7 @@ impl Model {
             return r;
         }
         self.blind_pass(logits.is_empty() && self.mtp_hc.is_none() && self.hidden_log.is_none());
-        self.hc_layers(tokens, pos0, 0, nl)?;
+        let head_done = self.econ_layers(tokens, pos0, (0, nl), logits, all)?;
         // the MTP head needs the residual streams of every token, taken before the final mixer
         if self.mtp_hc.is_some() {
             let d = self.hc_width();
@@ -1590,11 +1771,202 @@ impl Model {
                 log.extend_from_slice(&self.hidden[..n * d]);
             }
         }
-        self.hc_head(n, logits, all)
+        if head_done { Ok(()) } else { self.hc_head(n, logits, all) }
+    }
+
+    /// Err in economy mode, for what it cannot do.
+    fn no_econ(&self, what: &str) -> Result<()> {
+        if self.econ.is_some() { err(format!("economy mode (TORC_ECONOMY) does not take {what}")) } else { Ok(()) }
+    }
+
+    /// hc_layers for layers l0..l1, with those that economy mode holds on its NPU. When its range ends at l1 with the
+    /// head, the logits come from it too (as hc_head gives them): returns whether they did.
+    fn econ_layers(
+        &mut self,
+        tokens: &[u32],
+        pos0: u32,
+        (l0, l1): (usize, usize),
+        logits: &mut [f32],
+        all: bool,
+    ) -> Result<bool> {
+        self.econ_layers_rows(tokens, pos0, (l0, l1), logits, if all { tokens.len() } else { 1 })
+    }
+
+    /// econ_layers with the logits of the last `rows` rows.
+    fn econ_layers_rows(
+        &mut self,
+        tokens: &[u32],
+        pos0: u32,
+        (l0, l1): (usize, usize),
+        logits: &mut [f32],
+        rows: usize,
+    ) -> Result<bool> {
+        let Some((a, b, head)) = self.econ.as_ref().map(|e| (e.l0, e.l1, e.has_head())) else {
+            self.hc_layers(tokens, pos0, l0, l1)?;
+            return Ok(false);
+        };
+        if a < l0 || b > l1 {
+            return err(format!("economy mode: layers {a}..{b} (TORC_ECONOMY_LAYERS) are not all within {l0}..{l1}"));
+        }
+        self.blind = false;
+        self.hc_layers(tokens, pos0, l0, a)?;
+        let head = head && b == l1 && !logits.is_empty();
+        let (n, dm, d) = (tokens.len(), self.h.d_model as usize, self.hc_width());
+        let h = self.h.clone();
+        let Model { w, hcm, econ, layers, eng, .. } = self;
+        let (Some(e), Some(hm)) = (econ.as_mut(), hcm.as_mut()) else { return err("economy mode: not a Qwen4") };
+        if e.ple_layer().is_some() {
+            let ng = hm.ng.as_mut().ok_or_else(|| format::Error("economy mode: no n-gram layer".into()))?;
+            e.ple_rows.resize(n * dm, 0.0);
+            ng.gather(w, tokens, pos0 as usize, &mut e.ple_rows)?;
+        }
+        let crate::hc::HcModel { res, bufs, .. } = hm;
+        let mut cpu = |l: usize, r: &mut [f32], p: usize| econ_cpu_attn(w, &h, &mut layers[l], eng, bufs, r, p as u32);
+        e.run(n, pos0 as usize, &mut res[..n * d], if head { logits } else { &mut [] }, rows, &mut cpu)?;
+        self.hc_layers(tokens, pos0, b, l1)?;
+        Ok(head)
     }
 
     fn hc_width(&self) -> usize {
         (self.h.hc * self.h.d_model) as usize
+    }
+
+    /// One pass over rows of several sequences: the step that writes n conversations at once, and reads a prompt
+    /// beside them. Run r is `tokens[r]`, consecutive tokens of the sequence `seqs[r]` (held outside the model, as
+    /// seq_fresh and seq_swap hand them out) from position `pos[r]`: one token for a reply being written, a stretch
+    /// of the prompt for one being read. `logits` takes n_vocab numbers for every row of the runs that `want` them,
+    /// in order, each row being what decode gives for that token on that sequence alone. The mixers, the layers'
+    /// products, the routers, the shared experts and the head run over all the rows, so their weights are read once
+    /// for them; each run's DeltaNet states, caches and n-gram rings are its own sequence's, and a row's experts those
+    /// its own router picks. The sequence the model itself holds is not touched.
+    ///
+    /// A qwen4exp model on one machine's CPU, for conversations of words: an error for any other model, through a
+    /// pipeline worker, or with a picture in a sequence. No drafts are checked here (a run cannot be taken back) and
+    /// no hidden rows are kept.
+    pub fn rows(
+        &mut self,
+        seqs: &mut [&mut Seq],
+        tokens: &[&[u32]],
+        pos: &[u32],
+        want: &[bool],
+        logits: &mut [f32],
+    ) -> Result<()> {
+        let lens: Vec<usize> = tokens.iter().map(|t| t.len()).collect();
+        // each run's first row
+        let at: Vec<usize> = lens.iter().scan(0, |a, k| Some(std::mem::replace(a, *a + k))).collect();
+        let n: usize = lens.iter().sum();
+        let wanted: usize = lens.iter().zip(want).filter(|x| *x.1).map(|x| x.0).sum();
+        if self.hcm.is_none() || self.pipe().is_some() {
+            return err("rows of several sequences: a qwen4exp model on one machine only");
+        }
+        if n == 0
+            || lens.contains(&0)
+            || seqs.len() != lens.len()
+            || pos.len() != lens.len()
+            || want.len() != lens.len()
+        {
+            return err("rows of several sequences: a sequence, a position and tokens for each run");
+        }
+        if logits.len() != wanted * self.n_vocab()? {
+            return err("rows of several sequences: a row of logits for each row that wants one");
+        }
+        if pos.iter().zip(&lens).any(|(&p, &k)| p as usize + k > self.n_ctx as usize) {
+            return err("position past the context");
+        }
+        if !self.vision_rows.is_empty() || seqs.iter().any(|s| s.pos4.is_some() || !s.vision_rows.is_empty()) {
+            return err("rows of several sequences: not with a picture in a prompt");
+        }
+        let _w = crate::pool::Width::decode();
+        self.hc_embed(&tokens.concat(), 0)?;
+        let h = self.h.clone();
+        let (dm, hc) = (h.d_model as usize, h.hc as usize);
+        let (d, nb) = (hc * dm, dm / QK);
+        {
+            let Model { w, layers, eng, scratch, hcm, prof, .. } = self;
+            let hm = hcm.as_mut().unwrap();
+            let mut x = vec![0.0f32; n * dm];
+            let mut xn = vec![0.0f32; n * dm];
+            let mut xq = Q8::new(n * nb);
+            use std::time::Instant;
+            let mut tm = Instant::now();
+            let lap = |acc: &mut f64, tm: &mut Instant| {
+                let now = Instant::now();
+                *acc += (now - *tm).as_secs_f64();
+                *tm = now;
+            };
+            let mut p = *prof;
+            for (l, ly) in layers.iter().enumerate() {
+                // the n-gram layer: each row with its own sequence's rings in the model's place
+                if let Some(ng) = hm.ng.as_mut().filter(|g| g.layer as usize == l) {
+                    for (r, sq) in seqs.iter_mut().enumerate() {
+                        let Some((sh, st)) = sq.ng.as_mut() else { return err("a sequence without n-gram rings") };
+                        let swap = |ng: &mut crate::hc::Ngram, sh: &mut Vec<f32>, st: &mut Vec<i32>| {
+                            let (mh, mt) = ng.rings_mut();
+                            std::mem::swap(mh, sh);
+                            std::mem::swap(mt, st);
+                        };
+                        swap(&mut *ng, &mut *sh, &mut *st);
+                        let rows = &mut hm.res[at[r] * d..(at[r] + lens[r]) * d];
+                        let done = ng.apply(w, &h, tokens[r], pos[r] as usize, rows);
+                        swap(&mut *ng, &mut *sh, &mut *st);
+                        done?;
+                    }
+                }
+                let lh = ly.hc.as_ref().unwrap();
+                for part in 0..2 {
+                    crate::hc::hc_mix(w, &h, &lh.mix[part], &hm.res, 0, n, &mut xn, &mut hm.bufs);
+                    crate::hc::prep(dm, &mut xn, xq.view_mut(), n);
+                    x.fill(0.0);
+                    lap(&mut p.norm, &mut tm);
+                    if part == 1 {
+                        if n == 1 {
+                            moe_token(w, &ly.moe, &xn, xq.view(), &mut x, scratch)?;
+                        } else {
+                            crate::moe::moe_tokens(w, &ly.moe, &xn, xq.view(), &mut x, n)?;
+                        }
+                        lap(&mut p.moe, &mut tm);
+                    } else {
+                        match &ly.mixer {
+                            Mixer::Rec(rl, _) => {
+                                let mut sts = Vec::with_capacity(n);
+                                for sq in seqs.iter_mut() {
+                                    let Some(st) = sq.rec[l].as_mut() else {
+                                        return err("a sequence of another model");
+                                    };
+                                    sts.push(st);
+                                }
+                                crate::rec::rec_runs(w, &h, rl, &mut sts, &lens, &xn, xq.view(), &mut x)?;
+                                lap(&mut p.rec, &mut tm);
+                            }
+                            Mixer::Attn(a, _) => {
+                                let mut kvs = Vec::with_capacity(n);
+                                for sq in seqs.iter_mut() {
+                                    let Some(kv) = sq.kv[l].as_mut() else { return err("a sequence of another model") };
+                                    kvs.push(kv);
+                                }
+                                // the indexer (QSA) on each row's own cache, then the attention reads its picks
+                                for (r, kv) in kvs.iter_mut().enumerate() {
+                                    let rows = &xn[at[r] * dm..(at[r] + lens[r]) * dm];
+                                    crate::attn::qsa_prepare(w, &h, a, kv, rows, lens[r], pos[r], None);
+                                }
+                                crate::attn::attn_runs(w, &h, a, eng, &mut kvs, pos, &lens, xq.view(), &mut x)?;
+                                lap(&mut p.attn, &mut tm);
+                            }
+                        }
+                    }
+                    crate::hc::combine(&h, &mut hm.res, &x, &hm.bufs.inj, n);
+                    lap(&mut p.norm, &mut tm);
+                }
+            }
+            *prof = p;
+            // the rows that want logits, moved up to the front of the streams for the head (a run never moves down)
+            let mut k = 0;
+            for r in (0..lens.len()).filter(|&r| want[r]) {
+                hm.res.copy_within(at[r] * d..(at[r] + lens[r]) * d, k * d);
+                k += lens[r];
+            }
+        }
+        self.hc_head(wanted, logits, true)
     }
 
     /// The pipeline worker, unless its layers were pulled back here.
@@ -1787,6 +2159,7 @@ impl Model {
                 st.clear();
             }
         }
+        self.econ_forget();
         // a pipeline worker's layers too (a server's new conversation on the same connection)
         if self.pipe().is_some() {
             let s = self.split();
@@ -1802,6 +2175,19 @@ impl Model {
     /// model loads, so every slot starts as a fresh model would, and by a pipeline worker for a lane it has not seen,
     /// which it clears at once (pipe.rs, Lanes::take).
     pub fn seq_dup(&self) -> Seq {
+        self.seq_as(false)
+    }
+
+    /// seq_dup for a model that has just loaded and read nothing (a server's slots, TORC_SLOTS): the same state, with
+    /// the caches made new and empty rather than copied (KvCache::fresh). A copy touches every page of the model's
+    /// cache and of the slot's, so that each slot held a whole context of memory before its first token; an empty
+    /// cache takes memory as its chat is read.
+    pub fn seq_fresh(&self) -> Seq {
+        self.seq_as(true)
+    }
+
+    fn seq_as(&self, fresh: bool) -> Seq {
+        let cache = |kv: &KvCache| if fresh { kv.fresh() } else { kv.clone() };
         let mut ng = None;
         if let Some(n) = self.hcm.as_ref().and_then(|h| h.ng.as_ref()) {
             let (h, t) = n.ring();
@@ -1811,7 +2197,7 @@ impl Model {
             kv: self
                 .layers
                 .iter()
-                .map(|ly| if let Mixer::Attn(_, kv) = &ly.mixer { Some(kv.clone()) } else { None })
+                .map(|ly| if let Mixer::Attn(_, kv) = &ly.mixer { Some(cache(kv)) } else { None })
                 .collect(),
             rec: self
                 .layers
@@ -1819,8 +2205,8 @@ impl Model {
                 .map(|ly| if let Mixer::Rec(_, st) = &ly.mixer { Some(st.clone()) } else { None })
                 .collect(),
             ng,
-            mtp_kv: self.mtp.as_ref().map(|m| m.kv_ref().clone()),
-            mtp_hc_kv: self.mtp_hc.as_ref().map(|m| m.kv_ref().clone()),
+            mtp_kv: self.mtp.as_ref().map(|m| cache(m.kv_ref())),
+            mtp_hc_kv: self.mtp_hc.as_ref().map(|m| cache(m.kv_ref())),
             hidden: self.hidden.clone(),
             hidden_log: self.hidden_log.clone(),
             vision_rows: self.vision_rows.clone(),
@@ -1835,6 +2221,26 @@ impl Model {
             half_rows: self.half_rows,
             wmark: self.wmark.clone(),
         }
+    }
+
+    /// The bytes of the sequence state the model holds now, which is what one more slot costs (seq_dup copies it):
+    /// the attention layers' keys and values (with the indexer's keys), the DeltaNet layers' states, the draft
+    /// block's cache, and the n-gram rings.
+    pub fn seq_mem(&self) -> [usize; 4] {
+        let (mut kv, mut rec) = (0, 0);
+        for ly in &self.layers {
+            match &ly.mixer {
+                Mixer::Attn(_, c) => kv += c.bytes(),
+                Mixer::Rec(_, st) => rec += st.bytes(),
+            }
+        }
+        let mtp = self.mtp.as_ref().map_or(0, |m| m.kv_ref().bytes())
+            + self.mtp_hc.as_ref().map_or(0, |m| m.kv_ref().bytes());
+        let ng = self.hcm.as_ref().and_then(|h| h.ng.as_ref()).map_or(0, |n| {
+            let (h, t) = n.ring_lens();
+            4 * h + 2 * t
+        });
+        [kv, rec, mtp, ng]
     }
 
     /// Exchanges the sequence state the model holds with `s` (TORC_SLOTS): afterwards the model runs s's sequence and
@@ -1901,6 +2307,9 @@ impl Model {
         // qwen4exp: the n-gram rings too (the last 128 positions; a reply past the mark overwrites them)
         if let Some(ng) = self.hcm.as_ref().and_then(|h| h.ng.as_ref()) {
             v.push(ng.ring());
+        }
+        if let Some(e) = &self.econ {
+            v.push((e.state(), Vec::new()));
         }
         v
     }
@@ -2058,6 +2467,7 @@ impl Model {
     /// A pipeline worker's half of a saved state (pipe KEYOP): layers l0.. at npos positions, saved or loaded under
     /// `key`. Ok(false) means nothing was loaded (no such file, or it does not match).
     pub fn worker_mark(&mut self, op: u32, key: u64, l0: usize, npos: usize) -> Result<bool> {
+        self.no_econ("a saved state")?;
         let nl = self.layers.len();
         if l0 == 0 || l0 >= nl || npos > self.n_ctx as usize {
             return err(format!("bad saved-state request: layers {l0}.., {npos} positions"));
@@ -2131,6 +2541,10 @@ impl Model {
         if let (Some((h, t)), Some(ng)) = (it.next(), self.hcm.as_mut().and_then(|h| h.ng.as_mut())) {
             ng.set_ring(h, t);
         }
+        self.econ_forget();
+        if let (Some((v, _)), Some(e)) = (it.next(), &mut self.econ) {
+            e.set_state(v);
+        }
     }
 
     /// The context this model was loaded with (a pipeline worker's limit on a request's rows).
@@ -2194,6 +2608,7 @@ impl Model {
             return Ok(Vec::new());
         }
         if n == 0 {
+            self.no_econ("a draft block")?;
             let h = self.h.clone();
             for ly in &mut self.layers[l0..] {
                 if let Mixer::Rec(r, st) = &mut ly.mixer {
@@ -2257,11 +2672,7 @@ impl Model {
         }
         self.hcm.as_mut().unwrap().res = res;
         self.blind_pass(want & (3 | crate::pipe::WANT_HIDDEN) == 0);
-        self.hc_layers(tokens, pos0, l0, nl)?;
         let mode = want & 3;
-        // WANT_HIDDEN: every row's streams before the head's mixer (the main machine's MTP block drafts from them)
-        let hid = (want & crate::pipe::WANT_HIDDEN != 0)
-            .then(|| self.hcm.as_ref().unwrap().res[..n * self.hc_width()].to_vec());
         let mut lg = vec![
             0.0f32;
             match mode {
@@ -2275,6 +2686,10 @@ impl Model {
         if v > 0 && !(mode == 1 && k > 0) {
             return err(format!("bad pipeline request: a head split on mode {mode}, top {k}"));
         }
+        let head_done = self.econ_layers(tokens, pos0, (l0, nl), if v > 0 { &mut [] } else { &mut lg }, mode == 2)?;
+        // WANT_HIDDEN: every row's streams before the head's mixer (the main machine's MTP block drafts from them)
+        let hid = (want & crate::pipe::WANT_HIDDEN != 0)
+            .then(|| self.hcm.as_ref().unwrap().res[..n * self.hc_width()].to_vec());
         if v > 0 {
             // the head split (pipe::HEAD_SPLIT): the head's input goes to the main machine at once, then rows r.. are
             // computed here
@@ -2299,19 +2714,18 @@ impl Model {
             }
             return Ok(lg);
         }
+        if !head_done {
+            self.hc_head(n, &mut lg, mode == 2)?;
+        }
         if mode == 1 && k > 0 {
-            self.hc_head(n, &mut lg, false)?;
             lg = crate::pipe::topk(&lg, k);
         } else if mode == 2 && k > 0 {
             // a draft check: each row's top K (values, then ids), row after row
-            self.hc_head(n, &mut lg, true)?;
             let mut out = Vec::with_capacity(n * 2 * k.min(nv));
             for row in lg.chunks_exact(nv) {
                 out.extend(crate::pipe::topk(row, k.min(nv)));
             }
             lg = out;
-        } else {
-            self.hc_head(n, &mut lg, mode == 2)?;
         }
         if let Some(h) = hid {
             lg.extend_from_slice(&h);
@@ -2362,9 +2776,9 @@ impl Model {
         let mut p = *prof;
         let trace = crate::switches::get("TORC_TRACE").is_some_and(|v| v != "0");
         let (ahead_rank, ahead_reads) = read_ahead();
-        // a written token's mixers in one sweep each (hc::mix_token), which also adds the block before's output (x) to
-        // the streams: `owed` while that is still to do
-        let sweep = n == 1 && crate::hc::sweep_on();
+        // the mixers of a written token, or of a pass of a few, in one sweep each (hc::mix_pass), which also adds the
+        // block before's output (x) to the streams: `owed` while that is still to do
+        let sweep = crate::hc::sweep_on(n);
         let mut owed = false;
         for l in l0..l1 {
             let (head, tail) = layers.split_at_mut(l + 1);
@@ -2384,7 +2798,8 @@ impl Model {
                     {
                         let prev = std::mem::take(&mut owed).then_some(&x[..]);
                         let mx = &lh.mix[part];
-                        crate::hc::mix_token(w, &h, mx, &mut hm.res[..d], prev, &mut xn, xq.view_mut(), &mut hm.bufs);
+                        let res = &mut hm.res[..n * d];
+                        crate::hc::mix_pass(w, &h, mx, res, prev, &mut xn, xq.view_mut(), &mut hm.bufs, n);
                     }
                 } else {
                     crate::hc::hc_mix(w, &h, &lh.mix[part], &hm.res, 0, n, &mut xn, &mut hm.bufs);
@@ -2504,13 +2919,57 @@ impl Model {
         let ne = layers.iter().map(|ly| w.layer_experts(ly.moe.group).n_expert as usize).max().unwrap_or(0);
         let (hd, nh, nkv) = (h.head_dim as usize, h.n_head as usize, h.n_head_kv as usize);
         let far = (pos0 as usize + n).div_ceil(256) * 256;
+        // not with an expert cache: the cached road routes for itself and takes no routes given to it
+        // (moe_tokens_inner), so the CPU would run every expert and the hot rows would be added a second time
+        let hot_in = w.cache.is_none()
+            && crate::npu::layer_on("hcl")
+            && crate::npu::layer_on("moe")
+            && crate::npu::layer_on("hot");
+        // TORC_NPU_LAYER=hcl: a DeltaNet layer's graph holds its two mixes too, so the CPU only runs experts
+        let hcl = crate::npu::layer_on("hcl");
+        // TORC_NPU_LAYER=moe (with hcl): the graph also makes the router logits and the shared expert for the experts
+        let moe_on = hcl && crate::npu::layer_on("moe");
+        let att_on = hcl && crate::npu::layer_on("att");
+        // TORC_NPU_ATT_SPAN=n (default 32768, 0 for no limit): an attention layer whose block reaches past n cells runs
+        // on the CPU. The graph attends over every cell, so its cost a token grows with the context, and the CPU
+        // attends over each row's picks only
+        static ATT_SPAN: std::sync::LazyLock<usize> =
+            std::sync::LazyLock::new(|| match crate::switches::num::<usize>("TORC_NPU_ATT_SPAN") {
+                Some(0) => usize::MAX,
+                Some(n) => n,
+                None => 32768,
+            });
+        // the cells a half that ends at row r reads, and whether the block is past the limit from its first half on
+        let span_to = |r: usize| (pos0 as usize + r).div_ceil(256) * 256;
+        let att_far = span_to(m) > *ATT_SPAN;
+        // TORC_NPU_FRONT=1: an attention layer's front (its first mix and the indexer's and q / k / v products) is an
+        // NPU graph too, run beside the other half's experts. In the middle of those the CPU makes the cache rows and
+        // the picks from it and starts the back half (npu::front_begin, moe::MoePre::mid). By layer: the mixer's
+        // matrices and norm, the products' matrices and their rows. A front the NPU refuses turns them off for the
+        // block
+        static FRONT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switches::on("TORC_NPU_FRONT"));
+        let front_of = |l: usize, ly: &Layer| {
+            let Mixer::Attn(a, kv) = &ly.mixer else { return None };
+            let on = *FRONT && att_on && !hot_in && (l0..l1).contains(&l) && span_to(n) <= *ATT_SPAN;
+            if !on || !crate::attn::front_fits(a, kv, n, pos0) {
+                return None;
+            }
+            let names = ["attn_q", "attn_k", "attn_v", "indexer.k_proj", "indexer.q_proj"];
+            let ts = names.map(|name| w.layer(a.l, &format!("{name}.weight")).ok());
+            let at = ts.each_ref().map(|t| t.as_ref().map_or(0, |t| t.data.as_ptr() as usize));
+            let (m0, norm0) = ly.hc.as_ref()?.mix[0].npu_parts(w)?;
+            (!at.contains(&0)).then(|| (m0, norm0, at, ts.map(|t| t.map_or(0, |t| t.shape().1))))
+        };
+        let mut fronts: Vec<_> = layers.iter().enumerate().map(|(l, ly)| front_of(l, ly)).collect();
+        // the most rows of each product, for the memory they are read from
+        let wide = fronts.iter().flatten().fold([0; 5], |m, f| std::array::from_fn(|i| f.3[i].max(m[i])));
         // with memory shared with the NPU (npu::arena), its layer graphs read and write these rows in place
         let mut arena = if crate::npu::layer_on("hcl") {
             use crate::npu::arena_bytes as b;
             let half = |k: usize| 2 * b::<f32>(k * d) + 3 * b::<f32>(k * dm) + b::<f32>(k * ne);
             let att = 2 * b::<f32>((n - m) * nh * hd) + 2 * b::<u16>(far * nkv * hd) + b::<u16>((n - m) * far);
             // (attention past TORC_NPU_ATT_SPAN is the CPU's, so its cells and mask need no room)
-            let att = if far > 32768 { 0 } else { att };
+            let att = if far > 32768 { 0 } else { att + wide.iter().map(|k| b::<f32>((n - m) * k)).sum::<usize>() };
             crate::npu::arena(half(m) + half(n - m) + att)
         } else {
             None
@@ -2518,6 +2977,8 @@ impl Model {
         let shared = arena.is_some();
         let (mut qb, mut gb) = (Rows::<f32>::own(0), Rows::<f32>::own(0));
         let (mut kf, mut vf, mut amask) = (Rows::<u16>::own(0), Rows::<u16>::own(0), Rows::<u16>::own(0));
+        // a front's products: q with the gate, k, v and the indexer's key and query
+        let mut prods = [(); 5].map(|_| Rows::<f32>::own(0));
         let res_at = hm.res.as_mut_ptr();
         let mut mk = |(r0, r1): (usize, usize)| {
             let k = r1 - r0;
@@ -2538,6 +2999,7 @@ impl Model {
             (qb, gb) = (a.rows((n - m) * nh * hd), a.rows((n - m) * nh * hd));
             (kf, vf) = (a.rows(far * nkv * hd), a.rows(far * nkv * hd));
             amask = a.rows((n - m) * far);
+            prods = wide.map(|k| a.rows((n - m) * k));
         }
         // the streams between hm.res, where a step over the whole block uses them, and the halves' own rows
         let whole_out = |hm: &mut crate::hc::HcModel, hs: &[Half; 2]| {
@@ -2584,7 +3046,8 @@ impl Model {
             let (r0, r1) = rows[k];
             let hf = &mut hs[k];
             if hf.pre {
-                let pre = crate::moe::MoePre { logits: Some(&hf.logits), shared: Some(&hf.shared), routes: None };
+                let pre =
+                    crate::moe::MoePre { logits: Some(&hf.logits), shared: Some(&hf.shared), ..Default::default() };
                 crate::moe::moe_tokens_pre(w, &layers[l].moe, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0, &pre)?;
             } else {
                 crate::moe::moe_tokens(w, &layers[l].moe, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0)?;
@@ -2608,12 +3071,6 @@ impl Model {
             hx: Vec<f32>,
             hy: Vec<f32>,
         }
-        // not with an expert cache: the cached road routes for itself and takes no routes given to it
-        // (moe_tokens_inner), so the CPU would run every expert and the hot rows would be added a second time
-        let hot_in = w.cache.is_none()
-            && crate::npu::layer_on("hcl")
-            && crate::npu::layer_on("moe")
-            && crate::npu::layer_on("hot");
         let hot_plan = |layers: &[Layer], hs: &[Half; 2], j: usize, lj: usize| -> Option<HotPlan> {
             let hf = &hs[j];
             if !hot_in || !hf.pre {
@@ -2688,24 +3145,29 @@ impl Model {
             Some(HotPlan { cold, hot: hotr, groups, hx, hy })
         };
         // the other half's experts on the CPU: its cold routes with a plan, else all of them; no combine yet
-        let other_cpu =
-            |layers: &[Layer], hs: &mut [Half; 2], j: usize, lj: usize, plan: Option<&HotPlan>| -> Result<()> {
-                let (r0, r1) = rows[j];
-                let hf = &mut hs[j];
-                let ly = &layers[lj].moe;
-                match plan {
-                    Some(p) => {
-                        let pre = crate::moe::MoePre { logits: None, shared: Some(&hf.shared), routes: Some(&p.cold) };
-                        crate::moe::moe_tokens_pre(w, ly, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0, &pre)
-                    }
-                    None if hf.pre => {
-                        let pre =
-                            crate::moe::MoePre { logits: Some(&hf.logits), shared: Some(&hf.shared), routes: None };
-                        crate::moe::moe_tokens_pre(w, ly, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0, &pre)
-                    }
-                    None => crate::moe::moe_tokens(w, ly, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0),
+        let other_cpu = |layers: &[Layer],
+                         hs: &mut [Half; 2],
+                         j: usize,
+                         lj: usize,
+                         plan: Option<&HotPlan>|
+         -> Result<()> {
+            let (r0, r1) = rows[j];
+            let hf = &mut hs[j];
+            let ly = &layers[lj].moe;
+            match plan {
+                Some(p) => {
+                    let pre =
+                        crate::moe::MoePre { shared: Some(&hf.shared), routes: Some(&p.cold), ..Default::default() };
+                    crate::moe::moe_tokens_pre(w, ly, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0, &pre)
                 }
-            };
+                None if hf.pre => {
+                    let pre =
+                        crate::moe::MoePre { logits: Some(&hf.logits), shared: Some(&hf.shared), ..Default::default() };
+                    crate::moe::moe_tokens_pre(w, ly, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0, &pre)
+                }
+                None => crate::moe::moe_tokens(w, ly, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0),
+            }
+        };
         // after the graph: the plan's hot rows into the other half's output (or, when the graph did not run, its hot
         // pairs on the CPU), then its combine
         let other_end = |layers: &[Layer],
@@ -2728,7 +3190,7 @@ impl Model {
                 } else {
                     // the shared expert is in already: a zero one here
                     let zero = vec![0.0f32; (r1 - r0) * dm];
-                    let pre = crate::moe::MoePre { logits: None, shared: Some(&zero), routes: Some(&p.hot) };
+                    let pre = crate::moe::MoePre { shared: Some(&zero), routes: Some(&p.hot), ..Default::default() };
                     crate::moe::moe_tokens_pre(w, &layers[lj].moe, &hf.xn, hf.xq.view(), &mut hf.x, r1 - r0, &pre)?;
                 }
                 let _ = &p.hx;
@@ -2736,27 +3198,82 @@ impl Model {
             combine(hs, j);
             Ok(())
         };
-        // TORC_NPU_LAYER=hcl: a DeltaNet layer's graph holds its two mixes too, so the CPU only runs experts
-        let hcl = crate::npu::layer_on("hcl");
-        // TORC_NPU_LAYER=moe (with hcl): the graph also makes the router logits and the shared expert for the experts
-        let moe_on = hcl && crate::npu::layer_on("moe");
         // TORC_NPU_LAYER=att (with hcl): an attention layer's back half runs on the NPU per half (att_begin), its front
         // (mixer, indexer, q / k / v, cache rows) on the CPU. Once the NPU has refused one, the block's other attention
         // layers do not ask it again; the next block does, so that no block depends on the ones read before it
         let mut att_refused = false;
-        let att_on = hcl && crate::npu::layer_on("att");
-        // TORC_NPU_ATT_SPAN=n (default 32768, 0 for no limit): an attention layer whose block reaches past n cells runs
-        // on the CPU. The graph attends over every cell, so its cost a token grows with the context, and the CPU
-        // attends over each row's picks only
-        static ATT_SPAN: std::sync::LazyLock<usize> =
-            std::sync::LazyLock::new(|| match crate::switches::num::<usize>("TORC_NPU_ATT_SPAN") {
-                Some(0) => usize::MAX,
-                Some(n) => n,
-                None => 32768,
-            });
-        // the cells a half that ends at row r reads, and whether the block is past the limit from its first half on
-        let span_to = |r: usize| (pos0 as usize + r).div_ceil(256) * 256;
-        let att_far = span_to(m) > *ATT_SPAN;
+        // starts an attention layer's back half on the NPU for nk rows at p0k, from its streams, first inject, queries
+        // and gates and the cache's rows: None when it was not started, else whether the graph has the experts' dense
+        // parts too. `cells_to`: the cells of this layer that kf and vf hold from its half before (0: none)
+        let mut att_back = |hf: &mut Half,
+                            (ml, a, kv): (u32, &crate::attn::AttnLayer, &crate::attn::KvCache),
+                            (m1, norm1): ([usize; 3], *const f32),
+                            (p0k, nk, span): (u32, usize, usize),
+                            (q, gate): (&[f32], &[f32]),
+                            cells_to: &mut usize,
+                            lap: &mut crate::Laps|
+         -> Option<bool> {
+            let end = p0k as usize + nk;
+            // the cache as f16 for the graph: half A converts cells 0..end, half B only the cells A's rows added
+            // (att_begin copied A's buffers before it returned, or A's graph is over). The cells past end are zero, as
+            // a cleared buffer's
+            kf.resize(span * nkv * hd);
+            vf.resize(span * nkv * hd);
+            // (half B can be past the limit where half A is not)
+            if span > *ATT_SPAN || !crate::attn::cells_f16(&h, kv, *cells_to, end, &mut kf, &mut vf) {
+                return None;
+            }
+            kf[end * nkv * hd..].fill(0);
+            vf[end * nkv * hd..].fill(0);
+            *cells_to = end;
+            amask.resize(nk * span);
+            crate::attn::qsa_mask(kv, p0k as usize, nk, span, &mut amask);
+            lap.lap(6);
+            let adr = |l: u32, name: &str| w.layer(l, name).map_or(0, |t| t.data.as_ptr() as usize);
+            let dense =
+                ["ffn_gate_inp.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"]
+                    .map(|name| if moe_on { adr(ml, name) } else { 0 });
+            let (res_out, mixed1) = match &mut hf.next {
+                Some((r, x)) => (r.as_mut_ptr(), x.as_mut_ptr()),
+                None => (std::ptr::null_mut(), hf.xn.as_mut_ptr()),
+            };
+            let mut args = crate::npu::AttArgs {
+                o: adr(a.l, "attn_output.weight"),
+                m1,
+                norm1,
+                router: dense[0],
+                shared: [dense[1], dense[2], dense[3]],
+                hd,
+                nh,
+                nkv,
+                dm,
+                hc,
+                eps: h.eps,
+                n: nk,
+                span,
+                res: hf.res.as_mut_ptr(),
+                res_out,
+                inj0: hf.bufs.inj.as_ptr(),
+                q: q.as_ptr(),
+                gate: gate.as_ptr(),
+                kf: kf.as_ptr(),
+                vf: vf.as_ptr(),
+                mask: amask.as_ptr(),
+                mixed1,
+                inj1: hf.bufs.inj.as_mut_ptr(),
+                logits: hf.logits.as_mut_ptr(),
+                shared_y: hf.shared.as_mut_ptr(),
+            };
+            // SAFETY (both): every buffer holds its rows; the half's streams, mix, inject, logits and shared rows are
+            // not touched until rec_finish (the other half's experts use other rows)
+            if unsafe { crate::npu::att_begin(&args) } {
+                return Some(dense[0] != 0);
+            }
+            // a refused begin may not have taken the staged groups: none go with the second try
+            crate::npu::unstage();
+            (args.router, args.shared) = (0, [0; 3]);
+            (dense[0] != 0 && unsafe { crate::npu::att_begin(&args) }).then_some(false)
+        };
         // the layer whose part 1 (experts) B still owes, and whether its mix is made (xn, xq, inj ready, x zero)
         let mut owed: Option<(usize, bool)> = None;
         for l in l0..l1 {
@@ -2799,140 +3316,171 @@ impl Model {
                         mix(layers, &mut hs, 1, lo, 1);
                         owed = Some((lo, true));
                     }
-                    // the CPU's front: the half's first mix, the indexer's picks, q / gate / K / V (K, V into the
-                    // cache)
-                    mix(layers, &mut hs, k, l, 0);
-                    let ml = layers[l].moe.layer;
-                    let adr = |name: &str| w.layer(ml, name).map_or(0, |t| t.data.as_ptr() as usize);
-                    let (router, shared) = if moe_on {
-                        (
-                            adr("ffn_gate_inp.weight"),
-                            [adr("ffn_gate_shexp.weight"), adr("ffn_up_shexp.weight"), adr("ffn_down_shexp.weight")],
-                        )
-                    } else {
-                        (0, [0; 3])
-                    };
-                    let Mixer::Attn(a, kv) = &mut layers[l].mixer else { unreachable!() };
-                    let o = w.layer(a.l, "attn_output.weight").map_or(0, |t| t.data.as_ptr() as usize);
                     let pos4 = block_planes.as_deref().map(|p| &p[r0..r1]);
-                    crate::attn::qsa_prepare(w, &h, a, kv, &hs[k].xn, nk, p0k, planes);
+                    let (ml, at) = (layers[l].moe.layer, (p0k, nk, span_to(r1)));
                     qb.resize(nk * nh * hd);
                     gb.resize(nk * nh * hd);
-                    {
-                        let hf = &hs[k];
-                        crate::attn::attn_front(w, &h, a, kv, p0k, pos4, &hf.xn, hf.xq.view(), &mut qb, &mut gb, nk)?;
-                    }
-                    lap.lap(5);
-                    let end = p0k as usize + nk;
-                    let span = span_to(r1);
-                    // the cache as f16 for the graph: half A converts cells 0..end, half B only the cells A's rows
-                    // added (the same layer's cache one front later; att_begin copied A's buffers before it returned).
-                    // The cells past end are zero, as a cleared buffer's
-                    let from = if k == 1 { cells_to } else { 0 };
-                    kf.resize(span * nkv * hd);
-                    vf.resize(span * nkv * hd);
-                    // (half B can be past the limit where half A is not)
-                    let cells = span <= *ATT_SPAN && crate::attn::cells_f16(&h, kv, from, end, &mut kf, &mut vf);
-                    if cells {
-                        kf[end * nkv * hd..].fill(0);
-                        vf[end * nkv * hd..].fill(0);
-                        cells_to = end;
-                    }
-                    amask.resize(nk * span);
-                    crate::attn::qsa_mask(kv, p0k as usize, nk, span, &mut amask);
-                    lap.lap(6);
-                    let mut with_dense = moe_on && router != 0;
                     let other =
                         if k == 0 { owed.map(|(lo, _)| (1usize, lo)) } else { (!unread).then_some((0usize, l)) };
-                    let mut plan = other.filter(|_| cells).and_then(|(j, lj)| hot_plan(layers, &hs, j, lj));
-                    let mut tries = 0;
-                    let started = cells && {
+                    let (mut plan, mut dense, mut graph) = (None, None, None);
+                    // the layer's front on the NPU as well
+                    let mut front = fronts[l].and_then(|(m0, norm0, mut mats, rows)| {
+                        let Mixer::Attn(a, _) = &layers[l].mixer else { unreachable!() };
+                        if !crate::attn::qsa_picks(a, nk, p0k) {
+                            mats[4] = 0;
+                        }
+                        prods.iter_mut().zip(rows).for_each(|(y, k)| y.resize(nk * k));
                         let hf = &mut hs[k];
-                        let (res_out, mixed1) = match &mut hf.next {
-                            Some((r, x)) => (r.as_mut_ptr(), x.as_mut_ptr()),
-                            None => (std::ptr::null_mut(), hf.xn.as_mut_ptr()),
-                        };
-                        let args = crate::npu::AttArgs {
-                            o,
-                            m1: p1,
-                            norm1,
-                            router,
-                            shared,
-                            hd,
-                            nh,
-                            nkv,
+                        hf.bufs.inj.resize(nk * hc, 0.0);
+                        let args = crate::npu::FrontArgs {
+                            m0,
+                            norm0,
+                            w: mats,
                             dm,
                             hc,
                             eps: h.eps,
                             n: nk,
-                            span,
-                            res: hf.res.as_mut_ptr(),
-                            res_out,
-                            inj0: hf.bufs.inj.as_ptr(),
-                            q: qb.as_ptr(),
-                            gate: gb.as_ptr(),
-                            kf: kf.as_ptr(),
-                            vf: vf.as_ptr(),
-                            mask: amask.as_ptr(),
-                            mixed1,
-                            inj1: hf.bufs.inj.as_mut_ptr(),
-                            logits: hf.logits.as_mut_ptr(),
-                            shared_y: hf.shared.as_mut_ptr(),
+                            res: hf.res.as_ptr(),
+                            inj0: hf.bufs.inj.as_mut_ptr(),
+                            y: prods.each_mut().map(|y| y.as_mut_ptr()),
+                            #[cfg(all(
+                                any(target_arch = "aarch64", target_arch = "x86_64"),
+                                any(windows, target_os = "linux")
+                            ))]
+                            cpu: crate::rec::cpu_check(w, a.l, "attn_q.weight"),
                         };
-                        loop {
-                            tries += 1;
-                            let mut a2 = args;
-                            if !with_dense {
-                                (a2.router, a2.shared) = (0, [0; 3]);
+                        // SAFETY: the buffers hold the half's rows, and nothing touches them until the finish below
+                        // (the other half's experts have rows of their own)
+                        unsafe { crate::npu::front_begin(&args) }.then(crate::npu::layer_started)
+                    });
+                    let fronted = front.is_some();
+                    // (a graph here waits for its end when an error leaves this function, before anything it writes
+                    // into goes away)
+                    if fronted {
+                        lap.lap(0);
+                        let (before, this) = layers.split_at_mut(l);
+                        let Layer { moe, mixer: Mixer::Attn(a, kv), .. } = &mut this[0] else { unreachable!() };
+                        let (ha, hb) = hs.split_at_mut(1);
+                        let (hf, ho) = if k == 0 { (&mut ha[0], &mut hb[0]) } else { (&mut hb[0], &mut ha[0]) };
+                        // in the middle of the experts: the front's products, the CPU's part, the back half's start
+                        let middle = std::cell::RefCell::new(|must: bool| {
+                            if front.is_none() || !must && !crate::npu::ready() {
+                                return front.is_none();
                             }
-                            // SAFETY: every buffer holds its rows; the half's streams, mix, inject, logits and shared
-                            // rows are not touched until rec_finish below (the other half's experts use other rows)
-                            let ok = unsafe { crate::npu::att_begin(&a2) };
-                            if ok || !with_dense {
-                                break ok;
+                            lap.lap(1);
+                            let ok = front.take().is_some_and(|g| g.finish());
+                            lap.lap(2);
+                            if ok {
+                                let [big, kk, vv, ik, iq] = &mut prods;
+                                crate::attn::qsa_prepare_given(w, &h, a, kv, (ik, iq), nk, p0k, planes);
+                                crate::attn::attn_front_given(
+                                    &h,
+                                    a,
+                                    kv,
+                                    p0k,
+                                    pos4,
+                                    [big, kk, vv],
+                                    &mut qb,
+                                    &mut gb,
+                                    nk,
+                                );
+                                lap.lap(5);
+                                let to = &mut cells_to;
+                                dense = att_back(hf, (ml, a, kv), (p1, norm1), at, (&qb, &gb), to, &mut lap);
+                                graph = dense.map(|_| crate::npu::layer_started());
+                                lap.lap(0);
                             }
-                            // a refused begin may not have taken the staged groups, and the plan they write into is
-                            // dropped below: none go with the second try
-                            crate::npu::unstage();
-                            with_dense = false;
+                            true
+                        });
+                        let ask = |must: bool| (middle.borrow_mut())(must);
+                        if let Some((j, lj)) = other {
+                            let lm = if lj == l { &*moe } else { &before[lj].moe };
+                            let (logits, shared) = (ho.pre.then_some(&ho.logits[..]), ho.pre.then_some(&ho.shared[..]));
+                            let pre = crate::moe::MoePre { logits, shared, routes: None, mid: Some(&ask) };
+                            let nj = rows[j].1 - rows[j].0;
+                            crate::moe::moe_tokens_pre(w, lm, &ho.xn, ho.xq.view(), &mut ho.x, nj, &pre)?;
                         }
-                    };
-                    crate::npu::unstage();
-                    if !started || tries > 1 {
-                        plan = None;
-                    }
-                    if !started && k == 0 {
-                        // refused: the CPU's path for the whole layer below (A's front is redone with the same bits)
-                        static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                        if !OFF.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                            eprintln!(
-                                "npu: an attention layer left to the CPU (layer {l}, cells {cells}, rows {nk}, span {span})"
-                            );
+                        // (experts that have no middle)
+                        ask(true);
+                    } else {
+                        // refused, with nothing changed: none is asked for again in this block
+                        fronts.fill(None);
+                        // the CPU's front: the half's first mix, the indexer's picks, q / gate / K / V (K, V into the
+                        // cache)
+                        mix(layers, &mut hs, k, l, 0);
+                        let Mixer::Attn(a, kv) = &mut layers[l].mixer else { unreachable!() };
+                        crate::attn::qsa_prepare(w, &h, a, kv, &hs[k].xn, nk, p0k, planes);
+                        {
+                            let hf = &hs[k];
+                            crate::attn::attn_front(
+                                w,
+                                &h,
+                                a,
+                                kv,
+                                p0k,
+                                pos4,
+                                &hf.xn,
+                                hf.xq.view(),
+                                &mut qb,
+                                &mut gb,
+                                nk,
+                            )?;
                         }
-                        layer_ok = false;
-                        break;
+                        lap.lap(5);
+                        plan = other.and_then(|(j, lj)| hot_plan(layers, &hs, j, lj));
+                        let Mixer::Attn(a, kv) = &layers[l].mixer else { unreachable!() };
+                        let to = &mut cells_to;
+                        dense = att_back(&mut hs[k], (ml, a, kv), (p1, norm1), at, (&qb, &gb), to, &mut lap);
+                        crate::npu::unstage();
+                        // (the staged groups went with the first try's graph, or with none)
+                        if dense != Some(moe_on) {
+                            plan = None;
+                        }
+                        if dense.is_none() && k == 0 {
+                            // refused: the CPU's path for the whole layer below (A's front is redone with the same
+                            // bits)
+                            static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !OFF.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                eprintln!(
+                                    "npu: an attention layer left to the CPU (layer {l}, rows {nk}, span {})",
+                                    at.2
+                                );
+                            }
+                            layer_ok = false;
+                            break;
+                        }
+                        graph = dense.map(|_| crate::npu::layer_started());
+                        lap.lap(0);
+                        if graph.is_some()
+                            && let Some((j, lj)) = other
+                        {
+                            other_cpu(layers, &mut hs, j, lj, plan.as_ref())?;
+                        }
                     }
-                    // from here to its finish an error waits for the graph, before anything it writes into goes away
-                    let graph = started.then(crate::npu::layer_started);
-                    lap.lap(0);
                     if k == 0 {
                         owed = None;
                     }
-                    if started && let Some((j, lj)) = other {
-                        other_cpu(layers, &mut hs, j, lj, plan.as_ref())?;
-                    }
                     lap.lap(1);
+                    // the other half's experts are done, or are the CPU's below
+                    let ran = fronted || dense.is_some();
                     let done = graph.is_some_and(|g| g.finish());
                     after(&mut hs, k, done);
                     lap.lap(2);
-                    if started && let Some((j, lj)) = other {
+                    if ran && let Some((j, lj)) = other {
                         other_end(layers, &mut hs, j, lj, plan.as_ref(), done)?;
+                    }
+                    if fronted && !done {
+                        // the CPU starts this half from its streams, which are as they were
+                        fronts.fill(None);
+                        mix(layers, &mut hs, k, l, 0);
+                        let Mixer::Attn(a, kv) = &mut layers[l].mixer else { unreachable!() };
+                        crate::attn::qsa_prepare(w, &h, a, kv, &hs[k].xn, nk, p0k, planes);
                     }
                     if done {
                         let hf = &mut hs[k];
                         crate::hc::prep(dm, &mut hf.xn, hf.xq.view_mut(), nk);
                         hf.x.fill(0.0);
-                        hf.pre = with_dense;
+                        hf.pre = dense == Some(true);
                     } else {
                         // this half on the CPU: its attention (from its mix, with the indexer's picks already made),
                         // the combine and the experts' mix
@@ -2944,7 +3492,7 @@ impl Model {
                         }
                         combine(&mut hs, k);
                         mix(layers, &mut hs, k, l, 1);
-                        if !started && let Some((j, lj)) = other {
+                        if !ran && let Some((j, lj)) = other {
                             other_cpu(layers, &mut hs, j, lj, None)?;
                             other_end(layers, &mut hs, j, lj, None, false)?;
                         }
@@ -3208,11 +3756,11 @@ impl Model {
         let tm = std::time::Instant::now();
         {
             let first = if all { 0 } else { n - 1 };
-            if n == 1 && crate::hc::sweep_on() {
+            if first == 0 && crate::hc::sweep_on(n) {
                 #[cfg(target_arch = "aarch64")]
                 {
-                    let res = &mut hm.res[..h.hc as usize * dm];
-                    crate::hc::mix_token(w, &h, &hm.head, res, None, &mut xn, xq.view_mut(), &mut hm.bufs);
+                    let res = &mut hm.res[..n * h.hc as usize * dm];
+                    crate::hc::mix_pass(w, &h, &hm.head, res, None, &mut xn, xq.view_mut(), &mut hm.bufs, n);
                 }
             } else {
                 crate::hc::hc_mix(w, &h, &hm.head, &hm.res, first, n, &mut xn, &mut hm.bufs);
@@ -3263,7 +3811,8 @@ impl crate::pipe::Worker for Model {
         self.seq_swap(s.downcast_mut::<Seq>().expect("a sequence of this model"))
     }
     fn has_seqs(&self) -> bool {
-        true
+        // (economy mode's NPU holds one)
+        self.econ.is_none()
     }
     fn res_len(&self, _l0: usize, n: usize) -> usize {
         n * self.stream_width()

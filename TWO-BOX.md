@@ -51,8 +51,8 @@ memory for its half streams its experts from its own disk.
 `TORC_NPU=1` is set on each machine for itself. With Qwen4 (not Flash Next, unless `TORC_NPU_PIPE=1`) each machine then
 works on a prompt block's two halves at the same time, one on its NPU and one on its CPU ([GUIDE.md](GUIDE.md), Making
 it fast, step 5), and torc-server reads prompts of 3,000 tokens or more in blocks of 2,048 (`TORC_BLOCK_LONG` overrides
-it). Two Snapdragon X boxes over USB4 read the GSQ IQ3_XXS file at 635 tokens a second at 4k and 718 at 16k, and Q4_K_M at
-680 and 757 (ToRc 0.1.18; 0.1.17: 396 and 422, 297 and 310).
+it). Two Snapdragon X boxes over USB4 read the GSQ IQ3_XXS file at 701 tokens a second at 4k and 802 at 16k, and Q4_K_M at
+753 and 830 (ToRc 0.1.19; 0.1.18: 635 and 718, 680 and 757).
 
 ## Settings
 

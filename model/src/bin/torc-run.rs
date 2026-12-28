@@ -49,6 +49,345 @@ fn clear_phases() {
     }
 }
 
+/// seqs=K: K conversations written at once. The tokens file is cut into K prompts of the same length, and each is read
+/// twice, into two sets of K sequences held outside the model. Then `gen` tokens are written for every conversation,
+/// greedy: in one set by one pass a round over all K (Model::rows), in the other one conversation after another, each
+/// swapped into the model for its token (decode), which is how a server's slots take turns. Every token's
+/// logits are compared bit for bit between the two. After that, for each size in rows= (K alone when it is empty),
+/// `reps` more rounds of each kind over the first n conversations are timed in turn.
+///
+/// With doc = (D, chunks): the file's last D tokens are a document that one more conversation reads while the K write.
+/// For each chunk size c, `reps` rounds are timed three ways: one pass with the K writers' tokens and c rows of the
+/// document; the K writers one at a time and then the c rows as a block of their own (what turns do); and the
+/// writers' logits are compared again. At the end the document's reader in the shared passes and the one that read
+/// alone each write one token, and those logits are compared: whether the shared passes left the same state.
+#[allow(clippy::too_many_arguments)]
+fn seqs_cost(
+    m: &mut model::Model,
+    tokens: &[u32],
+    k: usize,
+    gen_n: usize,
+    sizes: &[usize],
+    reps: usize,
+    block: usize,
+    doc: (usize, &[usize]),
+) -> Result<(), String> {
+    let es = |e: format::Error| e.to_string();
+    let nv = m.n_vocab().map_err(es)?;
+    let argmax = model::ops::argmax;
+    let (doc_n, chunks) = (doc.0.min(tokens.len() / 2), doc.1);
+    let (tokens, doc_text) = tokens.split_at(tokens.len() - doc_n);
+    let np = tokens.len() / k.max(1);
+    if k == 0 || np < 2 {
+        return Err(format!("seqs={k} needs at least {} tokens", 2 * k.max(1)));
+    }
+    let blk = if block > 0 { block } else { model::tune::block() };
+    let hash = |row: &[f32]| {
+        row.iter().fold(0xcbf29ce484222325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3))
+    };
+    eprintln!("seqs: {k} conversations, a prompt of {np} tokens each, {gen_n} tokens written for each and compared");
+    // two sets of K sequences, each read from its prompt alone; the model's own sequence stays unused
+    let mut one = vec![0.0f32; nv];
+    let mut first = vec![0u32; k];
+    let mut sets = Vec::new();
+    let t0 = Instant::now();
+    for set in 0..2 {
+        let mut seqs: Vec<_> = (0..k).map(|_| m.seq_fresh()).collect();
+        for (i, sq) in seqs.iter_mut().enumerate() {
+            let text = &tokens[i * np..(i + 1) * np];
+            m.seq_swap(sq);
+            let r = m
+                .prefill_blocks(&text[..np - 1], blk, false, &mut |_, _| {})
+                .and_then(|_| m.prefill(&text[np - 1..], (np - 1) as u32, &mut one));
+            m.seq_swap(sq);
+            r.map_err(es)?;
+            let t = argmax(&one) as u32;
+            if set == 1 && t != first[i] {
+                return Err(format!("conversation {i}: the same prompt read twice gave two first tokens"));
+            }
+            first[i] = t;
+        }
+        sets.push(seqs);
+    }
+    eprintln!("prompts read (twice) in {:.1} s", t0.elapsed().as_secs_f64());
+    let mut alone = sets.pop().unwrap();
+    let mut together = sets.pop().unwrap();
+    let (mut ta, mut tt) = (first.clone(), first.clone());
+    let mut lg = vec![0.0f32; k * nv];
+    let mut pos = np;
+    // a round of n conversations in one pass: the next token of each
+    let mut round_together = |m: &mut model::Model, n: usize, toks: &mut [u32], pos: usize, lg: &mut [f32]| {
+        let mut v: Vec<&mut _> = together[..n].iter_mut().collect();
+        let runs: Vec<&[u32]> = toks[..n].chunks(1).collect();
+        m.rows(&mut v, &runs, &vec![pos as u32; n], &vec![true; n], &mut lg[..n * nv])?;
+        let h: Vec<u64> = lg[..n * nv].chunks_exact(nv).map(hash).collect();
+        for (t, row) in toks.iter_mut().zip(lg[..n * nv].chunks_exact(nv)) {
+            *t = argmax(row) as u32;
+        }
+        Ok::<_, format::Error>(h)
+    };
+    // the same round, one conversation after another
+    let mut round_alone = |m: &mut model::Model, n: usize, toks: &mut [u32], pos: usize, one: &mut [f32]| {
+        let mut h = Vec::with_capacity(n);
+        for (sq, t) in alone[..n].iter_mut().zip(toks.iter_mut()) {
+            m.seq_swap(sq);
+            let r = m.decode(*t, pos as u32, one);
+            m.seq_swap(sq);
+            r?;
+            h.push(hash(&one[..]));
+            *t = argmax(&one[..]) as u32;
+        }
+        Ok::<_, format::Error>(h)
+    };
+    let (mut differ, mut other_token) = (0usize, 0usize);
+    for _ in 0..gen_n {
+        let (before_a, before_t) = (ta.clone(), tt.clone());
+        let ht = round_together(&mut *m, k, &mut tt, pos, &mut lg).map_err(es)?;
+        let ha = round_alone(&mut *m, k, &mut ta, pos, &mut one).map_err(es)?;
+        differ += ht.iter().zip(&ha).filter(|(a, b)| a != b).count();
+        other_token += before_a.iter().zip(&before_t).filter(|(a, b)| a != b).count();
+        pos += 1;
+    }
+    eprintln!(
+        "seqs {k}: {differ} of {} rows of logits differ between one pass for all and one conversation at a time \
+        ({other_token} went in with another token)",
+        gen_n * k
+    );
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    // the largest size first: a conversation left out of the later rounds just stops, and none ever skips a position
+    let mut sizes = if sizes.is_empty() { vec![k] } else { sizes.to_vec() };
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    for &n in &sizes {
+        let (mut st, mut sa) = (Vec::new(), Vec::new());
+        let mut parts = Vec::new();
+        for _ in 0..reps.max(1) {
+            m.prof = Default::default();
+            let t = Instant::now();
+            round_together(&mut *m, n, &mut tt, pos, &mut lg).map_err(es)?;
+            st.push(t.elapsed().as_secs_f64());
+            let p = m.prof;
+            parts.push([p.rec, p.attn, p.moe, p.out, p.norm]);
+            let t = Instant::now();
+            round_alone(&mut *m, n, &mut ta, pos, &mut one).map_err(es)?;
+            sa.push(t.elapsed().as_secs_f64());
+            pos += 1;
+        }
+        let ph: Vec<f64> = (0..5).map(|i| median(&mut parts.iter().map(|p| p[i]).collect()) * 1e3).collect();
+        let (t, a) = (median(&mut st) * 1e3, median(&mut sa) * 1e3);
+        eprintln!(
+            "seqs {n}: one pass for all {t:.2} ms a round = {:.1} tokens/s; one at a time {a:.2} ms a round = {:.1} \
+            tokens/s; x{:.2}. The pass: DeltaNet {:.2}, attention {:.2}, experts {:.2}, head {:.2}, mixers and the \
+            rest {:.2} ms",
+            n as f64 * 1e3 / t,
+            n as f64 * 1e3 / a,
+            a / t,
+            ph[0],
+            ph[1],
+            ph[2],
+            ph[3],
+            ph[4]
+        );
+    }
+    if chunks.is_empty() || doc_n == 0 {
+        return Ok(());
+    }
+    // the document beside the K writers (the rounds written out: the closures above are done with the two sets)
+    let mut reader = m.seq_fresh();
+    let mut reader_alone = m.seq_fresh();
+    let mut at = 0usize;
+    let (mut differ, mut rounds) = (0usize, 0usize);
+    for &c in chunks {
+        let (mut shared, mut turns_w, mut turns_d) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..reps.max(1) {
+            if at + c + 1 > doc_text.len() {
+                break;
+            }
+            let chunk = &doc_text[at..at + c];
+            // one pass: every writer's token and the document's chunk
+            let t = Instant::now();
+            let mut v: Vec<&mut _> = together.iter_mut().collect();
+            v.push(&mut reader);
+            let mut runs: Vec<&[u32]> = tt.chunks(1).collect();
+            runs.push(chunk);
+            let mut ps = vec![pos as u32; k];
+            ps.push(at as u32);
+            let mut wn = vec![true; k];
+            wn.push(false);
+            m.rows(&mut v, &runs, &ps, &wn, &mut lg[..k * nv]).map_err(es)?;
+            shared.push(t.elapsed().as_secs_f64());
+            let ht: Vec<u64> = lg[..k * nv].chunks_exact(nv).map(hash).collect();
+            for (t, row) in tt.iter_mut().zip(lg[..k * nv].chunks_exact(nv)) {
+                *t = argmax(row) as u32;
+            }
+            // by turns: the writers one at a time, then the chunk as a block of its own
+            let t = Instant::now();
+            let mut ha = Vec::with_capacity(k);
+            for (sq, t) in alone.iter_mut().zip(ta.iter_mut()) {
+                m.seq_swap(sq);
+                let r = m.decode(*t, pos as u32, &mut one);
+                m.seq_swap(sq);
+                r.map_err(es)?;
+                ha.push(hash(&one[..]));
+                *t = argmax(&one[..]) as u32;
+            }
+            turns_w.push(t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            m.seq_swap(&mut reader_alone);
+            let r = m.prefill_blocks_at(chunk, at as u32, c, false, &mut |_, _| {});
+            m.seq_swap(&mut reader_alone);
+            r.map_err(es)?;
+            turns_d.push(t.elapsed().as_secs_f64());
+            differ += ht.iter().zip(&ha).filter(|(a, b)| a != b).count();
+            rounds += k;
+            pos += 1;
+            at += c;
+        }
+        if shared.is_empty() {
+            eprintln!("doc {c}: the document is too short for this chunk");
+            continue;
+        }
+        let (s, w, d) = (median(&mut shared) * 1e3, median(&mut turns_w) * 1e3, median(&mut turns_d) * 1e3);
+        eprintln!(
+            "doc {c}: one pass for {k} writers and {c} rows of the document {s:.2} ms; by turns {:.2} ms ({w:.2} for \
+            the writers one at a time and {d:.2} for the {c} rows alone); x{:.2}",
+            w + d,
+            (w + d) / s
+        );
+    }
+    eprintln!("doc: {differ} of {rounds} writers' rows of logits differ between the shared passes and one at a time");
+    // the two readers: the next token of the document on each
+    if at > 0 && at < doc_text.len() {
+        let tok = doc_text[at];
+        m.rows(&mut [&mut reader], &[&[tok][..]], &[at as u32], &[true], &mut lg[..nv]).map_err(es)?;
+        let shared = hash(&lg[..nv]);
+        m.seq_swap(&mut reader_alone);
+        let r = m.decode(tok, at as u32, &mut one);
+        m.seq_swap(&mut reader_alone);
+        r.map_err(es)?;
+        let same = if shared == hash(&one[..]) { "the same" } else { "NOT the same" };
+        eprintln!("doc: after {at} tokens the reader of the shared passes and the reader alone give {same} logits");
+    }
+    Ok(())
+}
+
+/// rows=: the cost of a pass over n rows, for each n asked for. A slice of the tokens file is read as a prompt (all
+/// but its last rows), then the rows after it go through the model as one revertible block of n (Model::verify, the
+/// pass that checks drafts: every row's logits) and are taken back (commit(0)), `reps` times for each n, the sizes in
+/// turn so that a drift of the machine falls on all of them. With slices=S the same is done from S places in the file,
+/// each from the zero state. A block of n rows of one text reads the dense matrices, the shared experts and the head
+/// once for all its rows and each row's own experts, as a pass over one token of each of n conversations would: its
+/// time against n times a pass of one is what such a pass could gain at most (the rows here share a text, and n
+/// conversations do not: TORC_DUMP_ROUTER's files, kept per slice, say how many experts each case reads). Each row's
+/// logits are also compared, bit for bit, with the same row's in the largest block: whether a token's numbers depend
+/// on the rows it shares a pass with.
+fn rows_cost(
+    m: &mut model::Model,
+    tokens: &[u32],
+    sizes: &[usize],
+    reps: usize,
+    slices: usize,
+    block: usize,
+) -> Result<(), String> {
+    let nv = m.n_vocab().map_err(|e| e.to_string())?;
+    let most = sizes.iter().copied().max().ok_or("rows= needs sizes")?;
+    let (slices, reps) = (slices.max(1), reps.max(1));
+    if tokens.len() < most + 2 * slices {
+        return Err(format!("rows={most} with {slices} slices needs more than {} tokens", tokens.len()));
+    }
+    // the prompt of each slice: what the slices leave of the file, all the same length
+    let np = (tokens.len() - most) / slices;
+    let blk = if block > 0 { block } else { model::tune::block() };
+    let mem = m.seq_mem();
+    eprintln!(
+        "a sequence's state at this context: keys and values {:.1} MB, DeltaNet {:.2} MB, draft block {:.1} MB, \
+        n-gram rings {:.2} MB",
+        mem[0] as f64 / 1e6,
+        mem[1] as f64 / 1e6,
+        mem[2] as f64 / 1e6,
+        mem[3] as f64 / 1e6
+    );
+    eprintln!("rows: {slices} slices, a prompt of {np} tokens each, then blocks of {sizes:?} rows, {reps} passes each");
+    // per size: every pass's seconds, and its phases' (DeltaNet, attention, experts, head, the rest)
+    let mut secs: Vec<Vec<f64>> = vec![Vec::new(); sizes.len()];
+    let mut parts: Vec<Vec<[f64; 5]>> = vec![Vec::new(); sizes.len()];
+    let mut lg = vec![0.0f32; most * nv];
+    let dir = model::switches::get("TORC_DUMP_ROUTER");
+    // a row's logits as one FNV-1a hash of their bits
+    let hash = |row: &[f32]| {
+        row.iter().fold(0xcbf29ce484222325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3))
+    };
+    // per size: the rows compared with the largest block's, and how many of them differed
+    let mut bits = vec![(0usize, 0usize); sizes.len()];
+    for s in 0..slices {
+        let text = &tokens[s * np..s * np + np + most];
+        m.clear_states();
+        let t0 = Instant::now();
+        m.prefill_blocks(&text[..np], blk, false, &mut |_, _| {}).map_err(|e| e.to_string())?;
+        eprintln!("slice {s}: prompt read in {:.1} s", t0.elapsed().as_secs_f64());
+        // two passes that are not counted: the first after a prompt pays for what the prompt left cold
+        for _ in 0..2 {
+            m.verify(&text[np..np + most], np as u32, &mut lg[..most * nv]).map_err(|e| e.to_string())?;
+            m.commit(0);
+        }
+        let whole: Vec<u64> = lg.chunks_exact(nv).map(hash).collect();
+        for _ in 0..reps {
+            for (i, &n) in sizes.iter().enumerate() {
+                m.prof = Default::default();
+                let t = Instant::now();
+                m.verify(&text[np..np + n], np as u32, &mut lg[..n * nv]).map_err(|e| e.to_string())?;
+                secs[i].push(t.elapsed().as_secs_f64());
+                m.commit(0);
+                let p = m.prof;
+                parts[i].push([p.rec, p.attn, p.moe, p.out, p.norm]);
+                bits[i].0 += n;
+                bits[i].1 += lg.chunks_exact(nv).take(n).zip(&whole).filter(|(row, h)| hash(row) != **h).count();
+            }
+        }
+        // the router's logits of this slice's largest block, a file a layer, under the slice's own name
+        if let Some(d) = &dir {
+            m.verify(&text[np..np + most], np as u32, &mut lg[..most * nv]).map_err(|e| e.to_string())?;
+            m.commit(0);
+            for l in 0..m.h.n_layer {
+                let _ = std::fs::rename(format!("{d}/router{l}.f32"), format!("{d}/s{s}-router{l}.f32"));
+            }
+        }
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    eprintln!("experts: {} a layer, {} a token", m.h.n_expert, m.h.n_used);
+    let mut one = 0.0;
+    for (i, &n) in sizes.iter().enumerate() {
+        let ph: Vec<f64> = (0..5).map(|k| median(&mut parts[i].iter().map(|p| p[k]).collect()) * 1e3).collect();
+        let least = secs[i].iter().copied().fold(f64::INFINITY, f64::min) * 1e3;
+        let t = median(&mut secs[i]) * 1e3;
+        if i == 0 {
+            one = t / n as f64;
+        }
+        eprintln!(
+            "rows {n}: median {t:.2} ms a pass (least {least:.2}), {:.2} ms a row, {:.1} rows/s, x{:.2} of the first \
+            size; DeltaNet {:.2}, attention {:.2}, experts {:.2}, head {:.2}, mixers and the rest {:.2}",
+            t / n as f64,
+            n as f64 * 1e3 / t,
+            one * n as f64 / t,
+            ph[0],
+            ph[1],
+            ph[2],
+            ph[3],
+            ph[4]
+        );
+        eprintln!(
+            "rows {n}: {} of {} rows' logits differ from the same rows of the largest block",
+            bits[i].1, bits[i].0
+        );
+    }
+    Ok(())
+}
+
 fn main() {
     model::set_npu_env();
     model::pool::timer_1ms_if_asked();
@@ -64,7 +403,13 @@ fn main() {
     // else the tuned value, else the rule: 512 on one machine's CPU); block=1 asks for the token-by-token read
     let block: usize = args.iter().find_map(|a| a.strip_prefix("block=")).and_then(|v| v.parse().ok()).unwrap_or(0);
     // the positional arguments are what is left once the name=value options and the flags are taken out
-    const OPTIONS: [&str; 16] = [
+    const OPTIONS: [&str; 22] = [
+        "doc=",
+        "chunks=",
+        "seqs=",
+        "rows=",
+        "reps=",
+        "slices=",
         "dump=",
         "block=",
         "reads=",
@@ -177,6 +522,41 @@ fn main() {
     if let Some(port) = args.iter().find_map(|a| a.strip_prefix("serve-pipe=")).and_then(|v| v.parse::<u16>().ok()) {
         if let Err(e) = model::pipe::serve(&mut m, port) {
             eprintln!("torc-run: {e}");
+        }
+        return;
+    }
+    // seqs=K [gen=G] [rows=1,2,4] [reps=R]: K conversations written at once, one pass for all of them (Model::rows)
+    // against one after another (seqs_cost)
+    if let Some(k) = args.iter().find_map(|a| a.strip_prefix("seqs=")).and_then(|v| v.parse::<usize>().ok()) {
+        let num =
+            |k: &str, d: usize| args.iter().find_map(|a| a.strip_prefix(k)).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let list = args.iter().find_map(|a| a.strip_prefix("rows=")).unwrap_or("");
+        let sizes: Vec<usize> = list.split(',').filter_map(|v| v.parse().ok()).filter(|&n| n > 0 && n <= k).collect();
+        // doc=D chunks=16,64: the file's last D tokens are a document, read beside the K writers in those chunks
+        let chunks: Vec<usize> = args
+            .iter()
+            .find_map(|a| a.strip_prefix("chunks="))
+            .unwrap_or("")
+            .split(',')
+            .filter_map(|v| v.parse().ok())
+            .filter(|&n| n > 0)
+            .collect();
+        let doc = (num("doc=", 0), &chunks[..]);
+        if let Err(e) = seqs_cost(&mut m, &tokens, k, num("gen=", 16), &sizes, num("reps=", 12), block, doc) {
+            eprintln!("torc-run: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // rows=1,2,4,8 [reps=R] [slices=S]: what one pass over n rows costs (rows_cost), the upper bound of what writing
+    // n conversations' tokens in one pass could gain
+    if let Some(list) = args.iter().find_map(|a| a.strip_prefix("rows=")) {
+        let num =
+            |k: &str, d: usize| args.iter().find_map(|a| a.strip_prefix(k)).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let sizes: Vec<usize> = list.split(',').filter_map(|v| v.parse().ok()).filter(|&n| n > 0).collect();
+        if let Err(e) = rows_cost(&mut m, &tokens, &sizes, num("reps=", 5), num("slices=", 1), block) {
+            eprintln!("torc-run: {e}");
+            std::process::exit(1);
         }
         return;
     }
@@ -658,6 +1038,40 @@ fn main() {
                 lapt(3, &mut tk);
             }
             ids.truncate(ng);
+            // TORC_ECONOMY_PROVE=1 (a diagnostic): the reply again from the zero state, a token a call, to see whether
+            // the draft blocks left the states a plain read leaves. The NPU's products differ in their last bits with
+            // the block, so a pick may differ where two tokens are nearly level: the lines say how many did and by how
+            // much the plain read preferred its own
+            if model::switches::on("TORC_ECONOMY_PROVE") {
+                if let Some(k) = pending.take() {
+                    m.commit(k);
+                }
+                m.clear_states();
+                let again = if last {
+                    m.prefill_blocks(&tokens[..np - 1], blk, false, &mut |_, _| {})
+                        .and_then(|_| m.prefill(&tokens[np - 1..], (np - 1) as u32, &mut lg))
+                } else {
+                    m.prefill(&tokens, 0, &mut lg)
+                };
+                again.expect("prove: the prompt");
+                let mut l1 = vec![0.0f32; nv];
+                let (mut miss, mut worst, mut first) = (0usize, 0.0f32, None);
+                for i in 0..ids.len() - 1 {
+                    m.decode(ids[i], (np + i) as u32, &mut l1).expect("prove: decode");
+                    let a = argmax(&l1);
+                    if a as u32 != ids[i + 1] {
+                        miss += 1;
+                        worst = worst.max(l1[a] - l1[ids[i + 1] as usize]);
+                        first.get_or_insert(i + 1);
+                    }
+                }
+                eprintln!(
+                    "prove: a plain read picks {} of the reply's {} tokens too; where not, it prefers its own by at \
+                     most {worst:.3} (first at {first:?})",
+                    ids.len() - 1 - miss,
+                    ids.len() - 1
+                );
+            }
             eprintln!(
                 "ms a pass: chain {:.2}, verify {:.2}, commit {:.2}, mtp rows {:.2}",
                 tm[0] * 1e3 / passes as f64,

@@ -421,6 +421,52 @@ fn iq3xxs_lay_matches_iqg() {
     }
 }
 
+/// The other grid types laid out as nibbles (iq2_lay4) through iq2_lay_matmul give iqg_matmul's bits for 1-3 vectors,
+/// and through gemm_iq2_lay gemm_iqg's.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn iq2_lay_matches_iqg() {
+    if !native() {
+        return;
+    }
+    use kernels::neon;
+    let mut rng = Rng(0x22_1d7a_40e6_93b5);
+    let lb = neon::IQ2_LAY_BLOCK;
+    for (nb, rows) in [(1usize, 4usize), (2, 20), (3, 8), (8, 36), (18, 8)] {
+        for ty in [16u32, 17, 22, 29] {
+            let (w, rb) = weights(&mut rng, ty, rows, nb);
+            let mut lay = vec![0u8; rows * nb * lb];
+            for (q, o) in lay.chunks_mut(4 * nb * lb).enumerate() {
+                let src = &w[4 * q * rb..];
+                match ty {
+                    16 => neon::iq2_lay4::<16>(src, rb, nb, o),
+                    17 => neon::iq2_lay4::<17>(src, rb, nb, o),
+                    22 => neon::iq2_lay4::<22>(src, rb, nb, o),
+                    _ => neon::iq2_lay4::<29>(src, rb, nb, o),
+                }
+            }
+            for nv in [1usize, 2, 3, 4, 5, 7, 9, 11, 16, 17] {
+                let xq = quantized(&mut rng, nv, nb);
+                let (mut want, mut y) = (vec![0f32; nv * rows], vec![0f32; nv * rows]);
+                // SAFETY: DotProd (native); the kernels assert the sizes; both outputs hold nv x rows
+                unsafe { neon::iqg_matmul(ty, &w, rb, rows, &xq.k, nv, want.as_mut_ptr(), rows) };
+                if nv <= 3 {
+                    // SAFETY: as above
+                    unsafe { neon::iq2_lay_matmul(ty, &lay, rows, &xq.k, nv, y.as_mut_ptr(), rows) };
+                    assert_eq!(bits(&y), bits(&want), "iq2_lay type {ty} nb {nb} rows {rows} nv {nv}");
+                }
+                if std::arch::is_aarch64_feature_detected!("i8mm") {
+                    let mut pk = vec![neon::PackedQ6::default(); neon::pack_q6_len(nv, nb)];
+                    neon::pack_q6(&xq.k, nv, &mut pk);
+                    // SAFETY: I8MM checked; rows a multiple of 4; pk packs xq
+                    unsafe { neon::gemm_iq2_lay(ty, &lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows) };
+                    assert_eq!(bits(&y), bits(&want), "gemm_iq2_lay type {ty} nb {nb} rows {rows} nv {nv}");
+                }
+            }
+        }
+    }
+}
+
 /// The correctness check has teeth: Q4_0 products against the IQ4_NL reading of the same bytes (the same block
 /// layout, other values) must fail it.
 #[cfg(any(

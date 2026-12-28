@@ -28,9 +28,10 @@ pub use models::gemma::npu_gemma;
 pub use models::gemma::{gemma, gemma_mtp};
 pub use models::gptoss::gptoss;
 pub use models::qwen::hparams::Hparams;
-pub use models::qwen::{forward, hc, hparams, mtp, mtp_hc, picture};
+pub use models::qwen::{forward, hc, hparams, mtp, mtp_hc, npu_hc, picture};
 pub use runtime::{
-    ecache, ecache_own, ep, markfile, pipe, plan, pool, preflight, profile, repack, scratch, stop, tune, weights,
+    ecache, ecache_own, ep, markfile, pipe, plan, pool, preflight, profile, recipe, repack, scratch, stop, tune,
+    weights,
 };
 #[cfg(feature = "gpu")]
 pub use tiers::gpu;
@@ -106,7 +107,9 @@ pub fn set_npu_env() {
 /// mode asked for a run is bit-identical to the release before it.
 /// - TORC_CPU_FAST=1: the changes that are faster for a rounding-level cost (ACCURACY.md): Qwen4's indexer in int8
 ///   (TORC_QSA_IX=i8), its attention over an int8 copy of the cache (TORC_ATTN_Q8=1), and the Qwen4 mixers' input on
-///   one 8-bit plane (TORC_MIX_PLANES=1, ARM; as llama.cpp's Q8_0 activations).
+///   one 8-bit plane (TORC_MIX_PLANES=1, ARM; as llama.cpp's Q8_0 activations). And one that costs more than rounding
+///   (ACCURACY.md has the figure): a Qwen4 file's matrices that every written token reads, held in fewer bits
+///   (TORC_RECIPE=fast, recipe.rs).
 /// - TORC_NPU=1: the indexer and the attention as above (not the mixers' plane: that is fast mode's alone, and both
 ///   modes may be on together), since a run with the NPU is not bit-exact anyway and they are worth more there, and
 ///   Qwen4's delta-net state held scaled (TORC_REC_SIGMA=1), which gains nothing on the CPU alone and stays off there.
@@ -122,6 +125,7 @@ fn set_modes() {
     }
     if switches::on("TORC_CPU_FAST") {
         default("TORC_MIX_PLANES", "1");
+        default("TORC_RECIPE", "fast");
     }
     if switches::on("TORC_NPU") {
         default("TORC_REC_SIGMA", "1");

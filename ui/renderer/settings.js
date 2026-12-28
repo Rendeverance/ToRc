@@ -201,6 +201,10 @@ function openSettings() {
   saveSet.onclick = saveProfile;
   const readSet = el('button', 'btn', 'Choose a file…');
   readSet.onclick = readProfile;
+  const showCommand = el('button', 'btn', 'Show');
+  const command = el('div', 'row explain');
+  command.hidden = true;
+  showCommand.onclick = () => serverCommand(command, showCommand);
   body.append(
     group('Share settings', [
       row(
@@ -219,8 +223,38 @@ function openSettings() {
           'then loads the model again with them. They stay until you run Auto-tune, which measures this machine’s ' +
           'own (the NPU’s hot experts stay as read in). Settings measured on a different model file are refused.',
       ),
+      row(
+        'Run it from a terminal',
+        'The torc-server command for what Load starts',
+        showCommand,
+        'Shows the command that starts torc-server by itself with the settings saved here: the model last chosen, ' +
+          'the port, the threads, the context and every switch, the ones in Advanced included. Paste it into ' +
+          'PowerShell on Windows, or a terminal on Linux and macOS. Unload the model here first: two servers cannot ' +
+          'share a port.',
+      ),
+      command,
     ]),
   );
+}
+
+// The saved settings as a torc-server command (the shell's serverCommand), shown under its row with Copy and Save;
+// pressed again, it is put away.
+async function serverCommand(place, button) {
+  if (!place.hidden) {
+    place.hidden = true;
+    button.textContent = 'Show';
+    return;
+  }
+  const r = await window.torc.serverCommand();
+  if (!r.ok) return toast(r.error);
+  const parts = [codeBlock(r.text, r.shell)];
+  if (r.key) {
+    const text = 'This command carries your API key. Pass it on only to people you would give the key to.';
+    parts.unshift(el('div', 'note warn', text));
+  }
+  place.replaceChildren(...parts);
+  place.hidden = false;
+  button.textContent = 'Hide';
 }
 
 // The engine's status page: the same switches as in Advanced, where people look for them. `keyChanged` runs when

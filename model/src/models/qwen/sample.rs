@@ -1,15 +1,18 @@
 //! sample.rs - how the Qwen engine picks the next token: greedy at temperature 0, or sampled at temperature t from
-//! the top_k / top_p set, with a seeded generator so a seed repeats a reply. Presence and frequency penalties (as
-//! OpenAI defines them) first lower the logits of tokens the reply has already picked, so every pick (decode's, and
+//! the top_k / top_p / min_p set, with a seeded generator so a seed repeats a reply. Presence and frequency penalties
+//! (as OpenAI defines them) first lower the logits of tokens the reply has already picked, so every pick (decode's, and
 //! each position of a draft check, in order) sees exactly the tokens picked before it.
 
-/// How the next token is picked: greedy (temperature 0), or sampled at temperature t from the top_k / top_p set.
+/// How the next token is picked: greedy (temperature 0), or sampled at temperature t from the top_k / top_p / min_p
+/// set.
 #[derive(Clone)]
 pub struct Sampling {
     pub temp: f32,
     pub top_p: f32,
     pub top_k: usize,
     pub rng: u64,
+    /// a token less likely than this share of the likeliest one is left out (0 for off)
+    min_p: f32,
     presence: f32,
     frequency: f32,
     /// how many times each token has been picked (kept only with a penalty)
@@ -21,7 +24,13 @@ pub struct Sampling {
 impl Sampling {
     pub fn new(temp: f32, top_p: f32, top_k: usize, rng: u64) -> Sampling {
         let (presence, frequency, counts, row) = (0.0, 0.0, Default::default(), Vec::new());
-        Sampling { temp, top_p, top_k, rng, presence, frequency, counts, row }
+        Sampling { temp, top_p, top_k, rng, min_p: 0.0, presence, frequency, counts, row }
+    }
+
+    /// min_p (0 for off): after temperature, as top_p is, a token stays only if its probability is at least min_p times
+    /// the likeliest token's. Both cut the unlikely end of the same sorted list, so it doesn't matter which goes first.
+    pub fn min_p(&mut self, min_p: f32) {
+        self.min_p = min_p;
     }
 
     /// Presence and frequency penalties (0 for none).
@@ -67,6 +76,10 @@ impl Sampling {
         let z: f64 = ps.iter().sum();
         let (mut cum, mut n) = (0.0f64, 0usize);
         for p in ps.iter_mut() {
+            // sorted, and the likeliest is still exp(0) = 1 here, so its share is the value itself
+            if n > 0 && *p < self.min_p as f64 {
+                break;
+            }
             *p /= z;
             cum += *p;
             n += 1;
@@ -113,6 +126,9 @@ mod tests {
                 break;
             }
         }
+        let best = ps[0];
+        let n = ps.iter().take(n).filter(|&&p| p >= s.min_p as f64 * best).count().max(1);
+        let cum: f64 = ps.iter().take(n).sum();
         s.rng ^= s.rng >> 12;
         s.rng ^= s.rng << 25;
         s.rng ^= s.rng >> 27;
@@ -148,19 +164,48 @@ mod tests {
         for (n, coarse) in [(1000usize, false), (1000, true), (248_320, false), (248_320, true)] {
             let l = logits(&mut seed, n, coarse);
             for &k in &[1usize, 2, 5, 20, 40, 64, 65, 200] {
-                for &(temp, top_p) in &[(0.7f32, 0.8f32), (1.0, 1.0), (0.2, 0.95), (1.5, 0.3)] {
+                for &(temp, top_p, min_p) in &[
+                    (0.7f32, 0.8f32, 0.0f32),
+                    (1.0, 1.0, 0.0),
+                    (0.2, 0.95, 0.0),
+                    (1.5, 0.3, 0.0),
+                    (1.0, 1.0, 0.05),
+                    (1.5, 0.95, 0.3),
+                    (0.7, 1.0, 1.0),
+                ] {
                     let mut a = Sampling::new(temp, top_p, k, 0x1234_5678 ^ k as u64);
+                    a.min_p(min_p);
                     let mut b = a.clone();
                     for d in 0..(if n > 10_000 { 8 } else { 40 }) {
                         assert_eq!(
                             a.pick(&l),
                             pick_full(&mut b, &l),
-                            "n {n} coarse {coarse} k {k} t {temp} p {top_p} draw {d}"
+                            "n {n} coarse {coarse} k {k} t {temp} p {top_p} min {min_p} draw {d}"
                         );
                     }
                 }
             }
         }
+    }
+
+    /// min_p by hand: probabilities 0.5, 0.3, 0.15 and 0.05. At 0.25 the line is 0.125, which leaves three; at 0.7 it
+    /// is 0.35, which leaves the likeliest alone, as does any value of 1 or more.
+    #[test]
+    fn min_p_cuts_by_the_likeliest() {
+        let l: Vec<f32> = [0.05f32, 0.5, 0.15, 0.3].iter().map(|p| p.ln()).collect();
+        let seen = |min_p: f32| {
+            let mut s = Sampling::new(1.0, 1.0, 0, 7);
+            s.min_p(min_p);
+            let mut n = [0usize; 4];
+            (0..4000).for_each(|_| n[s.pick(&l) as usize] += 1);
+            n
+        };
+        assert!(seen(0.0).iter().all(|&n| n > 0));
+        let n = seen(0.25);
+        assert!(n[0] == 0 && n[1] > n[3] && n[3] > n[2] && n[2] > 0, "{n:?}");
+        assert_eq!(seen(0.7), [0, 4000, 0, 0]);
+        assert_eq!(seen(1.0), [0, 4000, 0, 0]);
+        assert_eq!(seen(2.0), [0, 4000, 0, 0]);
     }
 
     /// Ignored by default: one sampled pick over the 35B's 248,320 logits (top_k 20), the full

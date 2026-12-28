@@ -138,8 +138,8 @@ pub(super) struct RecPend {
     /// outputs whose destination holds what the CPU's path starts from (the streams, and an attention layer's mix):
     /// copied once everything else has been read
     pub(super) over: Vec<(T, *mut f32, usize)>,
-    /// the experts' mixer's inject product, written with over
-    pub(super) inj: Option<Narrow>,
+    /// the narrow products (the experts' mixer's inject; what a front has of them), written with over
+    pub(super) narrow: Vec<Narrow>,
     /// the convolution window and the recurrent state (null for an attention layer's graph, att.rs)
     pub(super) last: T,
     pub(super) new_s: T,
@@ -153,13 +153,32 @@ pub(super) struct RecPend {
     pub(super) check: Option<Check>,
 }
 
-/// To check a DeltaNet layer's q|k|v product and run its graph again: the graph, its inputs (tensor, source, bytes),
-/// the product's own input for the block's last taps - 1 rows, and the CPU's product.
+impl RecPend {
+    /// Of a graph without a DeltaNet layer's state.
+    pub(super) fn of(
+        c: Ctx,
+        plain: Vec<(T, *mut f32, usize)>,
+        over: Vec<(T, *mut f32, usize)>,
+        narrow: Vec<Narrow>,
+    ) -> RecPend {
+        let (t, p, wt, sl) = (std::ptr::null_mut(), std::ptr::null_mut(), Vec::new(), Vec::new());
+        let (last, new_s, conv, ssm) = (t, t, p, p);
+        RecPend { c, plain, over, narrow, last, new_s, conv, ssm, taps: 0, channels: 0, wt, sl, check: None }
+    }
+}
+
+/// To check a graph's largest product (a DeltaNet layer's q|k|v, a front's q) and run the graph again: the graph, its
+/// kind and its inputs (tensor, source, bytes), the product's input and output for the block's last n rows, the output
+/// `turned` ([row] fastest) where it is a convolution's window, and the CPU's product.
 pub(super) struct Check {
-    gf: ggml::Graph,
-    ins: Vec<(T, *const u8, usize)>,
-    x: T,
-    cpu: CpuMul,
+    pub(super) gf: ggml::Graph,
+    pub(super) kind: super::Kind,
+    pub(super) ins: Vec<(T, *const u8, usize)>,
+    pub(super) n: usize,
+    pub(super) x: T,
+    pub(super) y: T,
+    pub(super) turned: bool,
+    pub(super) cpu: CpuMul,
 }
 
 impl Npu {
@@ -551,7 +570,7 @@ impl Npu {
             let yt = (f.ggml_mul_mat)(c, wo, o); // [out rows, n]
             let mut plain: Vec<(T, *mut f32, usize)> = Vec::new();
             let mut over: Vec<(T, *mut f32, usize)> = Vec::new();
-            let mut inj_out = None;
+            let mut narrow = Vec::new();
             match (hcs, norms) {
                 (Some(h), Some((_, n1))) => {
                     // the combine (qwen4exp build_hc_combine: every stream adds the output times 2 sigmoid(inj / hc)),
@@ -564,7 +583,7 @@ impl Npu {
                         over.push((r1, if h.res_out.is_null() { h.res } else { h.res_out }, len));
                     }
                     let wide = self.w[h.m1.inj as usize].wide();
-                    inj_out = Some(Narrow { t: inj1, dst: h.inj1, n, cols: h.hc, wide });
+                    narrow.push(Narrow { t: inj1, dst: h.inj1, n, cols: h.hc, wide });
                     let mut outs = vec![(mixed1, h.mixed1, n * h.dm)];
                     if h.router >= 0 && !h.logits.is_null() {
                         let w = &self.w[h.router as usize];
@@ -680,7 +699,7 @@ impl Npu {
                 c,
                 plain,
                 over,
-                inj: inj_out,
+                narrow,
                 last,
                 new_s,
                 conv,
@@ -690,7 +709,16 @@ impl Npu {
                 wt,
                 sl,
                 // (wt's and sl's values stay where they are when the vectors move)
-                check: checked_x.zip(cpu).map(|(x, cpu)| Check { gf, ins, x, cpu }),
+                check: checked_x.zip(cpu).map(|(x, cpu)| Check {
+                    gf,
+                    kind: super::Kind::Rec,
+                    ins,
+                    n: s.taps - 1,
+                    x,
+                    y: last,
+                    turned: true,
+                    cpu,
+                }),
             });
         }
         // the helper flushes the graph to the DSP and waits; rec_finish waits for the helper, at most TORC_NPU_WAIT_S
@@ -730,8 +758,8 @@ impl Npu {
         ok
     }
 
-    /// Checks a computed DeltaNet layer's q|k|v product by its last rows, and runs the graph again when they are wrong.
-    /// False when that failed (as wait).
+    /// Checks a computed graph's largest product (Check) by its last rows, and runs the graph again when they are
+    /// wrong. False when that failed (as wait).
     ///
     /// GenieX 0.13 can give 32 neighbouring outputs of the product wrong, by a few percent, in every row of a block.
     /// Run again, the same graph is right. The rows kept for the next block's convolution show it, so the CPU makes
@@ -740,14 +768,13 @@ impl Npu {
     fn right(&mut self, p: &mut RecPend) -> bool {
         const F: usize = 4;
         let Some(ck) = p.check.take() else { return true };
-        let tl = p.taps - 1;
+        let (tl, rows) = (ck.n, ck.cpu.rows);
         let mut x = vec![0f32; tl * ck.cpu.cols];
-        let mut want = vec![0f32; tl * p.channels];
+        let mut want = vec![0f32; tl * rows];
         let mut before: Vec<u32> = Vec::new();
         for _ in 0..3 {
-            let mut w = vec![0f32; tl * p.channels];
-            let outs =
-                [(p.last, w.as_mut_ptr() as *mut u8, w.len() * F), (ck.x, x.as_mut_ptr() as *mut u8, x.len() * F)];
+            let mut w = vec![0f32; tl * rows];
+            let outs = [(ck.y, w.as_mut_ptr() as *mut u8, w.len() * F), (ck.x, x.as_mut_ptr() as *mut u8, x.len() * F)];
             // SAFETY: the graph is computed, and each destination holds its tensor's bytes
             if let Err(e) = unsafe { self.get_all(&outs) } {
                 self.fail(e);
@@ -756,8 +783,9 @@ impl Npu {
             (ck.cpu.mul)(&ck.cpu, &x, &mut want);
             let off = (0..tl)
                 .map(|r| {
-                    let got: Vec<f32> = (0..p.channels).map(|ch| w[ch * tl + r]).collect();
-                    off_by(&got, &want[r * p.channels..(r + 1) * p.channels])
+                    let at = |ch: usize| if ck.turned { ch * tl + r } else { r * rows + ch };
+                    let got: Vec<f32> = (0..rows).map(|ch| w[at(ch)]).collect();
+                    off_by(&got, &want[r * rows..(r + 1) * rows])
                 })
                 .fold(0.0, f32::max);
             let bits: Vec<u32> = w.iter().map(|v| v.to_bits()).collect();
@@ -775,7 +803,7 @@ impl Npu {
                 self.fail(e);
                 return false;
             }
-            if !self.queue(ck.gf, super::Kind::Rec) {
+            if !self.queue(ck.gf, ck.kind) {
                 self.drain();
                 return false;
             }
@@ -806,9 +834,9 @@ impl Npu {
         // p.over comes straight from the tensors' host addresses: that is the copy ggml_backend_tensor_get makes of a
         // graph's own tensor, and it cannot throw. Where the library gives no addresses it goes through the stage
         let at = self.g.get_data;
-        let mut inj = vec![0f32; p.inj.as_ref().map_or(0, |i| i.n * i.wide)];
-        if let Some(i) = &p.inj {
-            outs.push((i.t, inj.as_mut_ptr() as *mut u8, inj.len() * F));
+        let mut rows: Vec<Vec<f32>> = p.narrow.iter().map(|i| vec![0f32; i.n * i.wide]).collect();
+        for (i, rows) in p.narrow.iter().zip(&mut rows) {
+            outs.push((i.t, rows.as_mut_ptr() as *mut u8, rows.len() * F));
         }
         let need: usize = p.over.iter().map(|o| o.2).sum();
         if at.is_none() && self.stage.len() < need {
@@ -834,8 +862,8 @@ impl Npu {
             for (&(_, dst, len), src) in p.over.iter().zip(from) {
                 std::ptr::copy_nonoverlapping(src, dst, len);
             }
-            if let Some(i) = &p.inj {
-                for (r, row) in inj.chunks_exact(i.wide).enumerate() {
+            for (i, rows) in p.narrow.iter().zip(&rows) {
+                for (r, row) in rows.chunks_exact(i.wide).enumerate() {
                     std::ptr::copy_nonoverlapping(super::agreed(row, i.cols).as_ptr(), i.dst.add(r * i.cols), i.cols);
                 }
             }

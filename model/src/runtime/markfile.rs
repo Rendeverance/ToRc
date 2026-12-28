@@ -14,7 +14,7 @@ const MAGIC: &[u8; 8] = b"TORCMRK1";
 
 /// The switches that change the numbers a state holds, so that the same tokens read with another value of one leave
 /// another state. A new switch of that kind (SWITCHES.md: "not bit-identical", "changes the bits") belongs here.
-const NUMERICS: [&str; 32] = [
+const NUMERICS: [&str; 34] = [
     // the fast modes and what each of them turns on, which can also be set alone (lib.rs set_modes)
     "TORC_CPU_FAST",
     "TORC_QSA_IX",
@@ -30,6 +30,7 @@ const NUMERICS: [&str; 32] = [
     "TORC_REC_F32",
     "TORC_GDN_CHUNK",
     "TORC_MIX",
+    "TORC_RECIPE",
     "TORC_KV16",
     "TORC_KV",
     // the GPU and NPU tiers, and which rows the NPU computes and in what form
@@ -47,6 +48,7 @@ const NUMERICS: [&str; 32] = [
     "TORC_NPU_LAYER",
     "TORC_NPU_PIPE",
     "TORC_NPU_ATT_SPAN",
+    "TORC_NPU_FRONT",
     "TORC_NPU_PROFILE",
     "TORC_GEMMA_NPU",
     // not a number but the state's shape: without drafts it lacks the MTP block's rows
@@ -98,7 +100,8 @@ fn fingerprint_of(get: impl Fn(&str) -> Option<String>) -> u64 {
 
 /// How many files a machine keeps (TORC_MARKS, default 16; 0 turns it off).
 pub fn keep() -> usize {
-    crate::switches::num("TORC_MARKS").unwrap_or(16)
+    // economy mode's caches are in the NPU's memory, which these files do not hold
+    if crate::npu_hc::held().is_some() { 0 } else { crate::switches::num("TORC_MARKS").unwrap_or(16) }
 }
 
 fn dir() -> PathBuf {

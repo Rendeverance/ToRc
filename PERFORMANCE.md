@@ -22,13 +22,14 @@ A **fast mode** row has `TORC_CPU_FAST=1` (the Fast mode switch on the app's Loa
 and indexer score in 8-bit integers and its mixers read their input at 8 bits, a rounding-level change (on x86 only
 the indexer changes). An **NPU** row has the NPU on, which
 is not bit-exact either: against Qwen's own BF16 weights on a 4,096-token text the GSQ file measures a KL divergence
-of 0.372 on the CPU, 0.382 with the NPU on and 0.382 in fast mode (one text, one file). Qwen4 files write with their
-own draft block on (it checks every drafted token, so the default mode's replies are the same text as without it).
+of 0.372 on the CPU, 0.382 with the NPU on and 0.382 in fast mode (one text, one file). A Qwen4 file with a
+draft block of its own writes with it on (it checks every drafted token, so the default mode's replies are the same
+text as without it); a file without one writes without drafts, unless a row says **draft file**.
 A **drafts off** row has `TORC_MTP=0`: the prompt reads a little faster, because the draft block no longer reads it
 too, and the reply writes slower.
 
 The **Version** column is the ToRc release each row was measured with. Rows from an earlier release have not been
-measured again since; most Snapdragon rows of the Qwen4 files were measured with 0.1.18. A llama.cpp row gives the date
+measured again since; most Snapdragon rows of the Qwen4 files were measured with 0.1.18 or 0.1.19. A llama.cpp row gives the date
 it was measured instead. A cell with "-" is a size that was not measured for that row.
 
 ## Qwen4-35B-A3B GSQ-RCO (IQ3_XXS)
@@ -40,10 +41,10 @@ ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF (experts mostly IQ3_S and IQ2_S, attention K 
 
 | | short | 1k | 4k | 8k | 16k | 32k | Version |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| CPU + NPU | 382 / 27.6 | 436 / 33.8 | 485 / 32.4 | 462 / 29.7 | 420 / 33.1 | 344 / 26.9 | ToRc 0.1.18 |
+| CPU + NPU | 425 / 33.7 | 491 / 43.7 | 542 / 47.3 | 517 / 36.5 | 465 / 53.6 | 380 / 31.6 | ToRc 0.1.19 |
 | CPU | 112 / 26.2 | 113 / 31.0 | 106 / 35.7 | 102 / 27.8 | 98.4 / 31.3 | 91.0 / 24.0 | ToRc 0.1.18 |
 | CPU, drafts off | 102 / 25.2 | 104 / 25.2 | 99.3 / 24.3 | 96.4 / 24.1 | 93.2 / 23.8 | 87.9 / 22.7 | ToRc 0.1.16 |
-| CPU, fast mode | 123 / 29.0 | 126 / 37.7 | 122 / 40.2 | 122 / 32.0 | 120 / 32.3 | 119 / 26.9 | ToRc 0.1.18 |
+| CPU, fast mode | 130 / 32.8 | 131 / 46.5 | 127 / 43.4 | 126 / 39.6 | 125 / 39.6 | 123 / 30.8 | ToRc 0.1.19 |
 | llama.cpp (CPU, 8 threads) | 49.8 / 20.7 | 50.0 / 20.4 | 48.9 / 19.0 | 47.2 / 18.1 | 44.5 / 17.0 | 39.9 / 16.9 | llama.cpp, 11 Dec |
 
 With the NPU a 64k prompt reads at 314 and writes at 24.5 (ToRc 0.1.18, two runs).
@@ -54,7 +55,7 @@ With the NPU a 64k prompt reads at 314 and writes at 24.5 (ToRc 0.1.18, two runs
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | CPU | 131 / 31.2 | 153 / 43.1 | 170 / 40.0 | 168 / 37.9 | 165 / 38.8 | 156 / 30.4 | ToRc 0.1.16 |
 | CPU, fast mode | 143 / 34.5 | 172 / 40.4 | 191 / 41.5 | 194 / 37.5 | 194 / 39.9 | 193 / 32.4 | ToRc 0.1.16 |
-| CPU + NPU | 383 / 41.0 | 458 / 45.0 | 635 / 41.4 | 714 / 37.4 | 718 / 40.7 | 627 / 32.0 | ToRc 0.1.18 |
+| CPU + NPU | 410 / 38.6 | 502 / 45.0 | 701 / 45.5 | 801 / 40.8 | 802 / 44.8 | 698 / 34.2 | ToRc 0.1.19 |
 | CPU, drafts off | 130 / 24.8 | 162 / 25.2 | 173 / 24.2 | 169 / 24.3 | 167 / 22.1 | 158 / 23.1 | ToRc 0.1.16 |
 
 Two conversations at once on the pair (`TORC_SLOTS=2`, two 512-token code replies at the same time), tokens per
@@ -64,12 +65,12 @@ second written between them. By the clock (1,024 tokens over the time both took)
 
 **Laptop: Snapdragon X2 Elite X2E-88-100 (12 + 6 cores), 32 GB, Hexagon NPU**
 
-On mains, Windows' power mode at Best performance, five runs a size with the NPU and two without. ToRc uses the 12 faster cores.
+On mains, Windows' power mode at Best performance, five runs a size. ToRc uses the 12 faster cores.
 
 | | short | 1k | 4k | 8k | 16k | 32k | Version |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | CPU + NPU | 522 / 37.4 | 620 / 48.6 | 762 / 46.8 | 682 / 38.8 | 619 / 38.1 | 564 / 27.9 | ToRc 0.1.18 |
-| CPU | 144 / 30.0 | 148 / 43.1 | 140 / 39.8 | - | 131 / 40.6 | - | ToRc 0.1.18 |
+| CPU | 151 / 37.6 | 153 / 51.0 | 145 / 53.7 | 141 / 43.7 | 135 / 42.5 | 129 / 32.3 | ToRc 0.1.19 |
 
 **Workstation: Core i9-13900K (8P + 16E), 96 GB DDR5-6000**
 
@@ -92,13 +93,21 @@ This laptop's runs scatter by about 8% from one to the next.
 Qwen's Q4_K_M GGUF, converted with `torc convert-gguf`. Tuned with Auto-tune on each machine (where the defaults were
 already the best it found, the rows are the same as untuned).
 
+This file has no draft block. The **draft file** rows draft with the block of ggml-org's
+`mtp-Qwen4-35B-A3B-Q8_0.gguf`, converted the same way and named by `TORC_MTP_FILE`, with `TORC_MTP=8`: the reply is
+the same text, written faster, and the prompt reads slower because the draft block reads it too. Every other row of
+this section writes without drafts.
+
 **One Snapdragon X mini PC: X1-26-100 (8 Oryon cores), 32 GB, Hexagon NPU, Adreno X1-45**
 
 | | short | 1k | 4k | 8k | 16k | 32k | Version |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| CPU + NPU | 430 / 23.2 | 488 / 23.3 | 537 / 21.6 | 511 / 21.2 | 452 / 21.2 | 355 / 20.7 | ToRc 0.1.18 |
+| CPU + NPU, draft file | 446 / 29.8 | 500 / 38.4 | 550 / 32.1 | 523 / 33.7 | 469 / 32.0 | 374 / 25.7 | ToRc 0.1.19 |
+| CPU, draft file | 115 / 31.2 | 116 / 36.1 | 109 / 33.3 | 105 / 32.5 | 102 / 31.7 | 95.5 / 25.3 | ToRc 0.1.19 |
+| CPU, fast mode, draft file | 132 / 34.5 | 135 / 40.3 | 130 / 38.7 | 129 / 38.0 | 128 / 36.4 | 126 / 30.7 | ToRc 0.1.19 |
+| CPU + NPU | 484 / 25.2 | 554 / 25.4 | 610 / 23.7 | 580 / 23.4 | 515 / 23.2 | 420 / 22.9 | ToRc 0.1.19 |
 | CPU | 120 / 25.8 | 121 / 25.9 | 114 / 24.7 | 109 / 24.6 | 106 / 24.2 | 99.2 / 23.2 | ToRc 0.1.18 |
-| CPU, fast mode | 126 / 26.5 | 127 / 26.5 | 124 / 24.7 | 123 / 24.4 | 122 / 24.3 | 121 / 23.7 | ToRc 0.1.18 |
+| CPU, fast mode | 138 / 30.1 | 139 / 30.3 | 135 / 27.7 | 134 / 27.7 | 132 / 27.3 | 131 / 26.7 | ToRc 0.1.19 |
 | CPU + GPU (Adreno X1-45) | 90.0 / 24.3 | 91.8 / 24.6 | 86.6 / 24.2 | 84.5 / 23.9 | 80.2 / 23.3 | 75.1 / 21.9 | ToRc 0.1.12 |
 | llama.cpp (CPU, 8 threads) | 79.0 / 18.9 | 87.7 / 19.8 | 88.2 / 19.3 | 84.0 / 18.0 | 76.0 / 16.5 | 63.6 / 17.1 | llama.cpp, 6 Dec |
 
@@ -108,17 +117,20 @@ With the NPU a 64k prompt reads at 352 and writes at 22.5 (ToRc 0.1.18, two runs
 
 | | short | 1k | 4k | 8k | 16k | 32k | Version |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| CPU + NPU, draft file | 374 / 31.2 | 416 / 39.9 | 713 / 36.7 | 798 / 38.2 | 802 / 36.5 | 696 / 30.0 | ToRc 0.1.19 |
 | CPU | 142 / 22.9 | 156 / 23.0 | 159 / 21.5 | 156 / 21.3 | 147 / 21.1 | 138 / 19.8 | ToRc 0.1.12 |
-| CPU + NPU | 316 / 22.8 | 403 / 22.9 | 680 / 21.3 | 770 / 21.0 | 757 / 20.9 | 657 / 20.5 | ToRc 0.1.18 |
+| CPU + NPU | 322 / 23.2 | 424 / 23.1 | 753 / 21.6 | 846 / 21.4 | 830 / 21.1 | 730 / 21.0 | ToRc 0.1.19 |
 
 **Laptop: Snapdragon X2 Elite X2E-88-100 (12 + 6 cores), 32 GB, Hexagon NPU**
 
-On mains, Windows' power mode at Best performance, five runs a size with the NPU and two without.
+On mains, Windows' power mode at Best performance, five runs a size.
 
 | | short | 1k | 4k | 8k | 16k | 32k | Version |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| CPU + NPU | 464 / 25.6 | 567 / 25.5 | 710 / 23.7 | 690 / 24.3 | 655 / 22.5 | 550 / 21.9 | ToRc 0.1.18 |
-| CPU | 127 / 25.7 | 138 / 24.9 | 128 / 24.4 | - | 120 / 24.2 | - | ToRc 0.1.18 |
+| CPU + NPU, draft file | 569 / 31.7 | 670 / 53.3 | 734 / 38.7 | 672 / 38.7 | 567 / 38.0 | 547 / 25.8 | ToRc 0.1.19 |
+| CPU, draft file | 135 / 31.0 | 138 / 43.9 | 130 / 41.3 | 129 / 36.5 | 123 / 42.5 | 113 / 26.9 | ToRc 0.1.19 |
+| CPU + NPU | 520 / 26.6 | 618 / 26.4 | 742 / 25.0 | 714 / 24.2 | 706 / 24.6 | 613 / 23.5 | ToRc 0.1.19 |
+| CPU | 145 / 26.6 | 147 / 26.5 | 139 / 25.5 | 134 / 25.4 | 131 / 24.8 | 123 / 24.1 | ToRc 0.1.19 |
 
 **Laptop: Ryzen 7 7840HS (8 cores), 32 GB DDR5-5600, Radeon 780M (integrated), RTX 4070 Laptop 8 GB**
 
@@ -152,7 +164,7 @@ later: 0.1.14 stops at the first token on this file.
 
 | | short | 1k | 4k | 8k | 16k | 32k | Version |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| CPU + NPU | 377 / 25.9 | 432 / 32.1 | 486 / 33.7 | 465 / 27.9 | 422 / 25.1 | 351 / 23.5 | ToRc 0.1.18 |
+| CPU + NPU | 430 / 35.3 | 488 / 44.3 | 534 / 39.9 | 503 / 36.2 | 463 / 32.1 | 385 / 29.1 | ToRc 0.1.19 |
 | CPU | 98.3 / 24.4 | 100 / 30.8 | 89.7 / 31.7 | 91.0 / 27.3 | 90.1 / 29.0 | 84.9 / 22.5 | ToRc 0.1.18 |
 | CPU, fast mode | 85.3 / 26.2 | 86.9 / 31.0 | 85.1 / 27.4 | 84.8 / 27.8 | 84.3 / 25.7 | 83.6 / 22.4 | ToRc 0.1.16 |
 

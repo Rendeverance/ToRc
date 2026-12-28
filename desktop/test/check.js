@@ -395,6 +395,14 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
   await page('openSettings()');
   const sheetText = await page("document.querySelector('.sheet').textContent");
   check('Settings has the Share settings group', /Share settings/.test(sheetText));
+  // the command for a terminal names the engine and the loaded model, and its row shows it
+  const cmd = await page('window.torc.serverCommand()');
+  const names = !!cmd && cmd.ok && cmd.text.includes('torc-server') && cmd.text.includes(path.basename(model));
+  await page("[...document.querySelectorAll('.sheet .row')].find((r) => /from a terminal/.test(r.textContent))" +
+    ".querySelector('button.btn').click()");
+  await sleep(500);
+  const cmdShown = await page("(document.querySelector('.sheet pre.code') || {}).textContent || ''");
+  check('Settings shows the torc-server command for a terminal', names && cmdShown === cmd.text, cmd && cmd.error);
   const look = JSON.parse(await page('window.torc.updateCheck().then((r) => JSON.stringify(r))'));
   const put = JSON.parse(await page('window.torc.updateInstall().then((r) => JSON.stringify(r))'));
   check('with the update check off, the app asks GitHub nothing', look.off === true && put.off === true);

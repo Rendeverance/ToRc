@@ -219,12 +219,15 @@ pub fn klay_kind(ty: u32) -> Option<(usize, usize)> {
         // laid-out blocks
         21 => Some((kernels::IQ3_S_BLOCK, 4 * kernels::neon::IQ3S_LAY_BLOCK)),
         18 => Some((kernels::IQ3_XXS_BLOCK, 4 * kernels::neon::IQ3S_LAY_BLOCK)),
+        // the other grid types the same way, with a scale a run of 16 (lay.rs iq2_lay4)
+        16 | 17 | 22 | 29 => Some((kernels::iqg_block_bytes(ty), 4 * kernels::neon::IQ2_LAY_BLOCK)),
         _ => None,
     }
 }
 
 /// Whether matrices of type ty are laid out: it must be a klay_kind; for Q6_K, TORC_KLAY_Q6 must not be 0;
-/// IQ4_NL only with TORC_KLAY_IQ4=1; IQ3_S as iq3_nibbles says, IQ3_XXS as iq3xxs_nibbles says.
+/// IQ4_NL only with TORC_KLAY_IQ4=1; IQ3_S as iq3_nibbles says, IQ3_XXS as iq3xxs_nibbles says, the other grid types
+/// as iq2_nibbles says.
 #[cfg(target_arch = "aarch64")]
 pub fn klay_type_on(ty: u32) -> bool {
     static Q6: LazyLock<bool> = LazyLock::new(|| crate::switches::get("TORC_KLAY_Q6").as_deref() != Some("0"));
@@ -234,13 +237,14 @@ pub fn klay_type_on(ty: u32) -> bool {
         20 => *IQ4,
         21 => iq3_nibbles(),
         18 => iq3xxs_nibbles(),
+        16 | 17 | 22 | 29 => iq2_nibbles(),
         _ => klay_kind(ty).is_some(),
     }
 }
 
 /// TORC_KLAY_IQ3: Some(true) for 1, Some(false) for 0, None unset.
 #[cfg(target_arch = "aarch64")]
-fn iq3_set() -> Option<bool> {
+pub fn iq3_set() -> Option<bool> {
     static SET: LazyLock<Option<bool>> = LazyLock::new(|| match crate::switches::get("TORC_KLAY_IQ3").as_deref() {
         Some("1") => Some(true),
         Some("0") => Some(false),
@@ -249,18 +253,19 @@ fn iq3_set() -> Option<bool> {
     *SET
 }
 
-/// Whether IQ3_XXS matrices are laid out as nibbles: only when TORC_KLAY_IQ3=1. Unset it stays off, as the copy gains
-/// nothing once warm and takes time to make on the first prompt after a load.
+/// Whether IQ3_XXS matrices are laid out as nibbles: TORC_KLAY_IQ3=1 or 0 decides; unset, when the load found room for
+/// them and the IQ2 copies (set_iq2_room). Against one token a laid-out row is read twice as fast (8 cores of a
+/// Snapdragon X, streaming from RAM: 190 GMAC/s against 84 for a gate, 134 against 70 for a down).
 #[cfg(target_arch = "aarch64")]
 pub fn iq3xxs_nibbles() -> bool {
-    iq3_set() == Some(true)
+    iq3_set().unwrap_or_else(|| IQ2_ROOM.load(Ordering::Relaxed))
 }
 
 #[cfg(target_arch = "aarch64")]
 static IQ3_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// What the load found for the IQ3_S and IQ3_XXS nibble copies (weights.rs): whether the model still fits with them in
-/// place of those matrices. Call it before the first layer is laid out.
+/// What the load found for the IQ3_S nibble copies (weights.rs): whether the model still fits with them in place of
+/// those matrices. Call it before the first layer is laid out.
 #[cfg(target_arch = "aarch64")]
 pub fn set_iq3_room(fits: bool) {
     IQ3_ROOM.store(fits, Ordering::Relaxed);
@@ -274,6 +279,35 @@ pub fn iq3_nibbles() -> bool {
     iq3_set().unwrap_or_else(|| IQ3_ROOM.load(Ordering::Relaxed))
 }
 
+#[cfg(target_arch = "aarch64")]
+static IQ2_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// set_iq3_room for the IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M and IQ3_XXS copies, judged together with the IQ3_S ones in place.
+#[cfg(target_arch = "aarch64")]
+pub fn set_iq2_room(fits: bool) {
+    IQ2_ROOM.store(fits, Ordering::Relaxed);
+}
+
+/// Whether IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M matrices are laid out as nibbles: TORC_KLAY_IQ2=1 or 0 decides; unset, only
+/// when the load found room for the copies (2.1x, 1.9x, 1.7x and 2.5x the source). Against one to three tokens, which
+/// is what most experts of a written token or a short pass have, the grid kernels spend three times as long on a block
+/// as its nibbles take to come from memory.
+#[cfg(target_arch = "aarch64")]
+pub fn iq2_nibbles() -> bool {
+    iq2_set().unwrap_or_else(|| IQ2_ROOM.load(Ordering::Relaxed))
+}
+
+/// TORC_KLAY_IQ2, as iq3_set.
+#[cfg(target_arch = "aarch64")]
+pub fn iq2_set() -> Option<bool> {
+    static SET: LazyLock<Option<bool>> = LazyLock::new(|| match crate::switches::get("TORC_KLAY_IQ2").as_deref() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    *SET
+}
+
 /// 4 rows of type ty (a klay_kind), laid out.
 #[cfg(target_arch = "aarch64")]
 fn lay4(ty: u32, src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
@@ -284,6 +318,10 @@ fn lay4(ty: u32, src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
         11 => kernels::neon::q3k_lay4(src, row_bytes, nb, out),
         21 => kernels::neon::iq3s_lay4(src, row_bytes, nb, out),
         18 => kernels::neon::iq3xxs_lay4(src, row_bytes, nb, out),
+        16 => kernels::neon::iq2_lay4::<16>(src, row_bytes, nb, out),
+        17 => kernels::neon::iq2_lay4::<17>(src, row_bytes, nb, out),
+        22 => kernels::neon::iq2_lay4::<22>(src, row_bytes, nb, out),
+        29 => kernels::neon::iq2_lay4::<29>(src, row_bytes, nb, out),
         _ => unreachable!("klay type {ty}"),
     }
 }

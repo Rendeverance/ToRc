@@ -13,6 +13,7 @@ pub mod plan;
 pub mod pool;
 pub mod preflight;
 pub mod profile;
+pub mod recipe;
 pub mod repack;
 pub mod rows;
 pub mod scratch;

@@ -4,6 +4,7 @@
 pub mod bf16;
 pub mod dequant;
 pub mod dots;
+pub mod enc;
 pub mod f16;
 pub mod iq1_m;
 pub mod iq1s_grid;

@@ -423,6 +423,16 @@ struct Job {
 
 /// The loaded model's name and context, for the routes answered off the model's thread.
 static SERVED: std::sync::OnceLock<(String, usize)> = std::sync::OnceLock::new();
+
+/// The name the API gives the model: the one asked for (TORC_MODEL_NAME) when it has one, else its file's name.
+fn name_for(file: &str, asked: Option<String>) -> String {
+    asked.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| file.to_string())
+}
+
+/// The model's name in /v1/models, the status page and every reply (name_for with TORC_MODEL_NAME).
+fn served_name(e: &dyn Serve) -> String {
+    name_for(e.name(), model::switches::get("TORC_MODEL_NAME"))
+}
 /// Whether the served model reads pictures (Serve::sees): /v1/models carries it as `vision`
 static VISION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
@@ -706,8 +716,8 @@ impl Serve for Noted<'_> {
             sl.task = task;
             sl.decoded = 0;
             sl.params = json!({"n_predict": c.max, "max_tokens": c.max, "seed": c.seed, "temperature": c.temperature,
-                "top_k": c.top_k.unwrap_or(40), "top_p": c.top_p, "presence_penalty": c.presence_penalty,
-                "frequency_penalty": c.frequency_penalty, "stream": c.stream});
+                "top_k": c.top_k.unwrap_or(40), "top_p": c.top_p, "min_p": c.min_p,
+                "presence_penalty": c.presence_penalty, "frequency_penalty": c.frequency_penalty, "stream": c.stream});
             // what was asked, for the page, which drops it again unless TORC_STATUS_TEXT is on, and who asked it,
             // which TORC_STATUS_CLIENT decides in the same way
             (task, model::status::asked(&c.msgs), sl.client.clone())
@@ -1127,7 +1137,7 @@ fn status(e: &format::Error) -> &'static str {
 /// Runs a request and writes its reply in the shape of the API it came in by: one JSON body, or that API's stream of
 /// events.
 fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, mut c: api::Chat) {
-    let name = e.name().to_string();
+    let name = served_name(&*e);
     // pictures this model cannot read: refused with a status of its own, which a stream already begun cannot carry
     if c.stream && model::chat::serve::refuse_unseen(&*e, &c).is_err() {
         c.stream = false;
@@ -1374,6 +1384,23 @@ fn main() {
     if n_slots > 1 && !shared {
         eprintln!("torc-server: TORC_SLOTS={n_slots}: this model's engine holds one conversation; one slot");
     }
+    if !shared && model::switches::given("TORC_CHAT_TEMPLATE") {
+        eprintln!("torc-server: TORC_CHAT_TEMPLATE is not read for this model: its engine writes its own prompt");
+    }
+    // the server's own sampling defaults are read here, so that a number out of range is named at the start
+    let own = api::defaults();
+    if own != api::Defaults::FIXED {
+        eprintln!(
+            "torc-server: a request that sends none gets temperature {}, top_p {}, top_k {}, min_p {}, presence \
+             penalty {}, frequency penalty {}",
+            own.temperature,
+            own.top_p,
+            own.top_k.map_or("40 when sampling".to_string(), |k| k.to_string()),
+            own.min_p,
+            own.presence_penalty,
+            own.frequency_penalty
+        );
+    }
     let mut e: Box<dyn Serve> = match arch.as_deref() {
         Some("gemma4") => model::models::gemma::serve::open(path, ctx, name),
         Some("gpt-oss") => model::models::gptoss::serve::open(path, ctx, name),
@@ -1406,7 +1433,7 @@ fn apply_tune() {
 /// its own thread (handle), and the model works on one request at a time here, on the main thread, in the order their
 /// requests arrive in full.
 fn listen(e: &mut dyn Serve, port: u16, ctx: usize) {
-    let queue = open_ports(e.name(), e.sees(), port, ctx);
+    let queue = open_ports(&served_name(&*e), e.sees(), port, ctx);
     // between requests: after TORC_IDLE_SAVE seconds without one (default 60, 0 = never) the current chat goes to disk
     // as well (save_leaving), so a reload or a restart comes back to it warm
     let idle = model::switches::num::<u64>("TORC_IDLE_SAVE").unwrap_or(60);
@@ -1565,7 +1592,7 @@ fn pick(msgs: &Option<Vec<Value>>, slots: &[SlotRun]) -> Option<usize> {
 /// this thread hands each request to a slot (pick) and keeps the others waiting in order.
 fn listen_slots(engines: Vec<Box<dyn Serve + Send>>, port: u16, ctx: usize) {
     let n = engines.len();
-    let queue = open_ports(engines[0].name(), engines[0].sees(), port, ctx);
+    let queue = open_ports(&served_name(&*engines[0]), engines[0].sees(), port, ctx);
     let _ = state().slot(n - 1);
     let idle = model::switches::num::<u64>("TORC_IDLE_SAVE").unwrap_or(60);
     let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
@@ -1996,6 +2023,17 @@ mod guards {
         // a bad or cut-off escape stays as written
         for s in ["100%", "%zz", "a%2", "%"] {
             assert_eq!(unescape(s), s, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_name_asked_for_replaces_the_files() {
+        assert_eq!(name_for("qwen4-q4km", None), "qwen4-q4km");
+        assert_eq!(name_for("qwen4-q4km", Some("my-model".into())), "my-model");
+        assert_eq!(name_for("qwen4-q4km", Some(" gpt-4o ".into())), "gpt-4o");
+        // set but empty is no name
+        for empty in ["", "  "] {
+            assert_eq!(name_for("qwen4-q4km", Some(empty.into())), "qwen4-q4km");
         }
     }
 

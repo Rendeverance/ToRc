@@ -82,6 +82,7 @@ pub fn sampling(c: &Chat) -> crate::models::qwen::sample::Sampling {
     // the generator's state can't be 0, so seed 0 starts from a fixed constant instead
     let rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
     let mut sp = crate::models::qwen::sample::Sampling::new(c.temperature, c.top_p, c.top_k.unwrap_or(40), rng);
+    sp.min_p(c.min_p);
     sp.penalties(c.presence_penalty, c.frequency_penalty);
     sp
 }

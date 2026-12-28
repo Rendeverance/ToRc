@@ -33,6 +33,110 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// o[i] = sigmoid(x[i]), with sigmoid's bits. On ARM four at a time where the system's exp is the one exp4 computes
+/// (exp4_is_exp): a Qwen4 token takes 650,000 of these in its mixers' gates alone.
+pub fn sigmoids(x: &[f32], o: &mut [f32]) {
+    assert_eq!(x.len(), o.len());
+    #[allow(unused_mut)]
+    let mut done = 0;
+    #[cfg(target_arch = "aarch64")]
+    if *exp4_is_exp() {
+        use std::arch::aarch64::*;
+        for (x, o) in x.chunks_exact(4).zip(o.chunks_exact_mut(4)) {
+            // SAFETY: NEON is baseline on aarch64, and the slices are four long
+            unsafe {
+                let v = vnegq_f32(vld1q_f32(x.as_ptr()));
+                // (false for a NaN too)
+                if vminvq_u32(vcleq_f32(vabsq_f32(v), vdupq_n_f32(EXP4_MOST))) != 0 {
+                    let one = vdupq_n_f32(1.0);
+                    vst1q_f32(o.as_mut_ptr(), vdivq_f32(one, vaddq_f32(one, exp4(v))));
+                } else {
+                    o.iter_mut().zip(x).for_each(|(o, &x)| *o = sigmoid(x));
+                }
+            }
+        }
+        done = x.len() / 4 * 4;
+    }
+    o[done..].iter_mut().zip(&x[done..]).for_each(|(o, &x)| *o = sigmoid(x));
+}
+
+/// y[i] *= sigmoid(z[i]).
+pub fn gate(y: &mut [f32], z: &[f32]) {
+    assert_eq!(y.len(), z.len());
+    let mut s = [0.0f32; 128];
+    for (y, z) in y.chunks_mut(s.len()).zip(z.chunks(s.len())) {
+        let s = &mut s[..z.len()];
+        sigmoids(z, s);
+        y.iter_mut().zip(s).for_each(|(y, s)| *y *= *s);
+    }
+}
+
+/// The largest magnitude exp4 takes.
+#[cfg(target_arch = "aarch64")]
+const EXP4_MOST: f32 = 87.0;
+
+/// 2^(i / 32) for i in 0..32, less i in the bits exp4 adds back with the exponent.
+#[cfg(target_arch = "aarch64")]
+static EXP4_TABLE: std::sync::LazyLock<[u64; 32]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| (i as f64 / 32.0).exp2().to_bits().wrapping_sub((i as u64) << 47))
+});
+
+/// e^x for four floats of at most EXP4_MOST, the way ARM's optimized-routines, and after them the C libraries, compute
+/// a float's: in f64, with 32 table entries and a cubic, rounded once at the end.
+///
+/// # Safety
+/// None beyond its arguments (unsafe for the intrinsics it calls).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn exp4(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    const N: f64 = 32.0;
+    const C: [f64; 3] = [
+        f64::from_bits(0x3fac_6af8_4b91_2394) / N / N / N,
+        f64::from_bits(0x3fce_bfce_50fa_c4f3) / N / N,
+        f64::from_bits(0x3fe6_2e42_ff0c_52d6) / N,
+    ];
+    let table = &*EXP4_TABLE;
+    // SAFETY: NEON is baseline on aarch64, and every table index is masked to its 32 entries
+    unsafe {
+        let half = |x: float64x2_t| {
+            let z = vmulq_n_f64(x, std::f64::consts::LOG2_E * N);
+            let k = vrndnq_f64(z);
+            let r = vsubq_f64(z, k);
+            let k = vcvtq_s64_f64(k);
+            let at = |i: i64| vld1_u64(table.as_ptr().add(i as usize & 31));
+            let t = vcombine_u64(at(vgetq_lane_s64::<0>(k)), at(vgetq_lane_s64::<1>(k)));
+            let s = vreinterpretq_f64_u64(vaddq_u64(t, vreinterpretq_u64_s64(vshlq_n_s64::<47>(k))));
+            let p = vfmaq_n_f64(vdupq_n_f64(C[1]), r, C[0]);
+            let y = vfmaq_n_f64(vdupq_n_f64(1.0), r, C[2]);
+            vmulq_f64(vfmaq_f64(y, p, vmulq_f64(r, r)), s)
+        };
+        let (lo, hi) = (half(vcvt_f64_f32(vget_low_f32(x))), half(vcvt_high_f64_f32(x)));
+        vcvt_high_f32_f64(vcvt_f32_f64(lo), hi)
+    }
+}
+
+/// Whether exp4 gives the bits of this system's f32::exp: found out once, over some 270,000 floats spread through its
+/// range. (On Windows on ARM all 2,237,399,042 floats up to 87 were compared once: none differs.) Where it does not,
+/// sigmoids goes one at a time.
+#[cfg(target_arch = "aarch64")]
+fn exp4_is_exp() -> &'static bool {
+    static SAME: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        use std::arch::aarch64::*;
+        (0..EXP4_MOST.to_bits()).step_by(4 * 4099).all(|b| {
+            let x: [f32; 4] = std::array::from_fn(|i| {
+                let v = f32::from_bits(b + 4099 * i as u32).min(EXP4_MOST);
+                if (b >> 3) % 2 == i as u32 % 2 { v } else { -v }
+            });
+            let mut e = [0.0f32; 4];
+            // SAFETY: four floats in range each way
+            unsafe { vst1q_f32(e.as_mut_ptr(), exp4(vld1q_f32(x.as_ptr()))) };
+            e.iter().zip(&x).all(|(e, x)| e.to_bits() == x.exp().to_bits())
+        })
+    });
+    &SAME
+}
+
 /// TORC_TRACE: one line about a hidden state after a layer (its root mean square, largest magnitude and first three
 /// values), enough to see where two runs part.
 pub fn trace_state(layer: usize, v: &[f32]) {
@@ -209,6 +313,22 @@ pub fn argmax(l: &[f32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// sigmoids and gate have sigmoid's bits, whatever the length, past exp4's range and for what is not a number.
+    #[test]
+    fn sigmoids_same_bits() {
+        let mut x: Vec<f32> = (0..200_000).map(|i| (i as f32 - 100_000.0) * 1.1e-3).collect();
+        x.extend([0.0, -0.0, 1e-30, -1e-30, 87.0, -87.0, 87.1, -87.1, 104.0, -104.0, 1e9, -1e9]);
+        x.extend([f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MIN_POSITIVE, 3.0]);
+        let mut o = vec![0.0f32; x.len()];
+        sigmoids(&x, &mut o);
+        let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
+        assert!(o.iter().zip(&x).all(|(&o, &x)| same(o, sigmoid(x))));
+        let mut y: Vec<f32> = x.iter().map(|x| x * 0.37 + 1.0).collect();
+        let want: Vec<f32> = y.iter().zip(&x).map(|(&y, &x)| y * sigmoid(x)).collect();
+        gate(&mut y, &x);
+        assert!(y.iter().zip(&want).all(|(&a, &b)| same(a, b)));
+    }
 
     /// Equal planes over the section path give rope_row's table bit for bit, and {11, 11, 10, 0} puts every pair on the
     /// plane its section names: pairs 0..11 the first, 11..22 the second, 22..32 the third.

@@ -111,6 +111,117 @@ fn main() {
                 (f.ggml_cont)(ctx, un1("ggml_transpose")(ctx, x))
             }
             "rmsnorm" => (f.ggml_rms_norm)(ctx, leaf(f32, [2048, 4, n, 1]), 1e-6),
+            // one layer's routed experts: 256 of them, 8 a token, tokens spread evenly (Q4_K is ggml type 12)
+            "mmid" => {
+                let env = |k: &str, d: i32| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+                // the weights in a buffer of their own, as the engine holds them (zeros)
+                let wc = g.meta_ctx(4, false);
+                let w = (f.ggml_new_tensor_3d)(wc, env("NPUOPS_WT", 12), 2048, 1024, 256);
+                let wb = (f.ggml_backend_alloc_ctx_tensors_from_buft)(wc, g.buft);
+                assert!(!wb.is_null(), "no memory for the experts");
+                let zeros = vec![0u8; (f.ggml_nbytes)(w)];
+                (f.ggml_backend_tensor_set)(w, zeros.as_ptr().cast(), 0, zeros.len());
+                let x = leaf(env("NPUOPS_XT", f32), [2048, 1, n, 1]);
+                let ids = leaf(ggml::I32, [8, n, 1, 1]);
+                (f.ggml_mul_mat_id)(ctx, w, x, ids)
+            }
+            // QSA's mask of picked cells from each token's top pools, the two ways npu_hc.rs can build it
+            // (NPUOPS_NEW=1: a mask of pools, repeated into cells; else cell by cell): 1024 pools of 4, 512 kept
+            "mask" => {
+                let (np, kp, top) = (nkv / 4, 4i64, 512i64);
+                let cast: unsafe extern "C" fn(Ctx, T, i32) -> T = std::mem::transmute(sym("ggml_cast"));
+                let fill: unsafe extern "C" fn(Ctx, T, f32) -> T = std::mem::transmute(sym("ggml_fill"));
+                // NPUOPS_TOPK=1: the pools come from the backend's own top_k over scores, as in the engine
+                let mut scores: T = null;
+                let top_i = if std::env::var_os("NPUOPS_TOPK").is_some() {
+                    let topk: unsafe extern "C" fn(Ctx, T, i32) -> T = std::mem::transmute(sym("ggml_top_k"));
+                    scores = leaf(f32, [np, n, 1, 1]);
+                    topk(ctx, scores, top as i32)
+                } else {
+                    leaf(ggml::I32, [top, n, 1, 1])
+                };
+                if std::env::var_os("NPUOPS_NEW").is_some_and(|v| v == "5") {
+                    // as 4, with each step in the form that was cheap in the engine's own profile: one score a token
+                    // gathered, the threshold repeated along the pools, a plain subtraction, the cells by concat
+                    assert!(!scores.is_null(), "NPUOPS_NEW=5 needs NPUOPS_TOPK=1");
+                    type F2 = unsafe extern "C" fn(Ctx, T, T) -> T;
+                    type F1 = unsafe extern "C" fn(Ctx, T) -> T;
+                    let get: F2 = std::mem::transmute(sym("ggml_get_rows"));
+                    let sub: F2 = std::mem::transmute(sym("ggml_sub"));
+                    let step: F1 = std::mem::transmute(sym("ggml_step"));
+                    let view2: unsafe extern "C" fn(Ctx, T, i64, i64, usize, usize) -> T =
+                        std::mem::transmute(sym("ggml_view_2d"));
+                    let concat: unsafe extern "C" fn(Ctx, T, T, i32) -> T = std::mem::transmute(sym("ggml_concat"));
+                    let s3 = (f.ggml_reshape_3d)(ctx, scores, 1, np, n);
+                    let last = view2(ctx, top_i, 1, n, 4 * top as usize, 4 * (top as usize - 1));
+                    let thr = get(ctx, s3, last);
+                    let thr = (f.ggml_repeat_4d)(ctx, thr, 1, np, n, 1);
+                    let below = step(ctx, (f.ggml_scale)(ctx, sub(ctx, s3, thr), -1.0));
+                    let pools = (f.ggml_scale)(ctx, below, -65504.0);
+                    let two = concat(ctx, pools, pools, 0);
+                    concat(ctx, two, two, 0)
+                } else if std::env::var_os("NPUOPS_NEW").is_some_and(|v| v == "4") {
+                    // by threshold (needs NPUOPS_TOPK): the token's last kept score, then every pool below it masked,
+                    // and the pools' mask repeated over their kpool cells. No row is written
+                    assert!(!scores.is_null(), "NPUOPS_NEW=4 needs NPUOPS_TOPK=1");
+                    type F2 = unsafe extern "C" fn(Ctx, T, T) -> T;
+                    type F1 = unsafe extern "C" fn(Ctx, T) -> T;
+                    let get: F2 = std::mem::transmute(sym("ggml_get_rows"));
+                    let sub: F2 = std::mem::transmute(sym("ggml_sub"));
+                    let step: F1 = std::mem::transmute(sym("ggml_step"));
+                    let s3 = (f.ggml_reshape_3d)(ctx, scores, 1, np, n);
+                    let kept = get(ctx, s3, top_i);
+                    let last =
+                        std::env::var("NPUOPS_THR_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(top as usize - 1);
+                    let thr = (f.ggml_view_3d)(ctx, kept, 1, 1, n, 4, 4 * top as usize, 4 * last);
+                    let below = step(ctx, (f.ggml_scale)(ctx, sub(ctx, s3, thr), -1.0));
+                    let pools = (f.ggml_scale)(ctx, below, -65504.0);
+                    (f.ggml_repeat_4d)(ctx, pools, kp, np, n, 1)
+                } else if std::env::var_os("NPUOPS_NEW").is_some_and(|v| v == "3") {
+                    // rows of kpool cells: a pool is one row of the mask, written whole
+                    let all = fill(ctx, new4(ctx, f32, kp, np, n, 1), -65504.0);
+                    let zeros = fill(ctx, new4(ctx, f32, kp, top, n, 1), 0.0);
+                    (f.ggml_set_rows)(ctx, all, zeros, (f.ggml_reshape_3d)(ctx, top_i, top, n, 1))
+                } else if std::env::var_os("NPUOPS_NEW").is_some() {
+                    let all = fill(ctx, new4(ctx, f32, 1, np, n, 1), -65504.0);
+                    let zeros = fill(ctx, new4(ctx, f32, 1, top, n, 1), 0.0);
+                    let pools = (f.ggml_set_rows)(ctx, all, zeros, (f.ggml_reshape_3d)(ctx, top_i, top, n, 1));
+                    let pools = (f.ggml_reshape_3d)(ctx, pools, 1, np, n);
+                    if std::env::var_os("NPUOPS_NEW").is_some_and(|v| v == "2") {
+                        // no repeat: the pools' mask added to a [cells, n] input, each pool over its kpool cells
+                        // (the backend refuses a broadcast add of 2^23 cells or more: in pieces of pools then)
+                        let qc = (f.ggml_reshape_3d)(ctx, leaf(f32, [np * kp, n, 1, 1]), kp, np, n);
+                        let concat: unsafe extern "C" fn(Ctx, T, T, i32) -> T = std::mem::transmute(sym("ggml_concat"));
+                        // pieces of whole tokens (each a plain slice of both operands), joined along the tokens
+                        let piece = (((1i64 << 23) - 1) / (kp * np)).max(1);
+                        let mut sum: T = null;
+                        let mut a = 0;
+                        while a < n {
+                            let c = piece.min(n - a);
+                            let (q4, p4) = ((kp * 4) as usize, 4usize);
+                            let (qo, po) = (a as usize * q4 * np as usize, a as usize * p4 * np as usize);
+                            let q = (f.ggml_view_3d)(ctx, qc, kp, np, c, q4, q4 * np as usize, qo);
+                            let p = (f.ggml_view_3d)(ctx, pools, 1, np, c, p4, p4 * np as usize, po);
+                            let s = (f.ggml_add)(ctx, q, p);
+                            sum = if sum.is_null() { s } else { concat(ctx, sum, s, 2) };
+                            a += c;
+                        }
+                        sum
+                    } else {
+                        (f.ggml_repeat_4d)(ctx, pools, kp, np, n, 1)
+                    }
+                } else {
+                    let offs = leaf(f32, [kp, 1, 1, 1]);
+                    let tf = (f.ggml_reshape_3d)(ctx, cast(ctx, top_i, f32), 1, top, n);
+                    let tf = (f.ggml_scale)(ctx, (f.ggml_repeat_4d)(ctx, tf, kp, top, n, 1), kp as f32);
+                    let cells = (f.ggml_add)(ctx, tf, offs);
+                    let ci = cast(ctx, (f.ggml_reshape_2d)(ctx, cells, kp * top, n), ggml::I32);
+                    let ci = (f.ggml_reshape_3d)(ctx, ci, kp * top, n, 1);
+                    let all = fill(ctx, new4(ctx, f32, 1, np * kp, n, 1), -65504.0);
+                    let zeros = fill(ctx, new4(ctx, f32, 1, kp * top, n, 1), 0.0);
+                    (f.ggml_set_rows)(ctx, all, zeros, ci)
+                }
+            }
             "mm" => {
                 let w = leaf(ggml::Q8_0, [2048, 8192, 1, 1]);
                 (f.ggml_mul_mat)(ctx, w, leaf(f32, [2048, n, 1, 1]))
@@ -137,6 +248,22 @@ fn main() {
         for &(t, ty) in &leaves {
             let bytes = (f.ggml_nbytes)(t);
             let data: Vec<u8> = match ty {
+                // token t's slot j keeps pool (3 j + 7 t) mod 1024: 512 different pools a token
+                ggml::I32 if case == "mask" => {
+                    let npu = nkv as usize / 4;
+                    let pool = |i: usize| (((i % 512) * 3 + (i / 512) * 7) % 1024 % npu) as i32;
+                    (0..bytes / 4).flat_map(|i| pool(i).to_le_bytes()).collect()
+                }
+                // the scores (1,024 pools a token): the kept pools score 2000 + pool, the others their own number
+                ggml::F32 if case == "mask" && bytes > 16 => (0..bytes / 4)
+                    .flat_map(|i| {
+                        let (p, t) = (i % 1024, i / 1024);
+                        let kept = ((p + 1024 * 8 - (t * 7) % 1024) % 1024) * 683 % 1024 < 512;
+                        (if kept { 2000.0 + p as f32 } else { p as f32 }).to_le_bytes()
+                    })
+                    .collect(),
+                ggml::F32 if case == "mask" => (0..bytes / 4).flat_map(|i| (i as f32).to_le_bytes()).collect(),
+                ggml::I32 if case == "mmid" => (0..bytes / 4).flat_map(|i| ((i % 256) as i32).to_le_bytes()).collect(),
                 ggml::I32 => (0..bytes / 4).flat_map(|i| (i as i32).to_le_bytes()).collect(),
                 ggml::F32 => (0..bytes / 4).flat_map(|_| 0.01f32.to_le_bytes()).collect(),
                 _ => vec![0u8; bytes],
@@ -145,6 +272,29 @@ fn main() {
         }
         let rc = (f.ggml_backend_graph_compute)(g.be, graph);
         assert_eq!(rc, 0, "compute failed");
+        if case == "mask" {
+            // the whole mask back, against the same pick made here
+            let mut got = vec![0u8; (f.ggml_nbytes)(out)];
+            (f.ggml_backend_tensor_get)(out, got.as_mut_ptr().cast(), 0, got.len());
+            let got: Vec<f32> = got.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let (npu, cells) = (nkv as usize / 4, nkv as usize);
+            let mut want = vec![-65504.0f32; cells * n as usize];
+            for t in 0..n as usize {
+                for j in 0..512 {
+                    let pool = (j * 3 + t * 7) % 1024 % npu;
+                    want[t * cells + pool * 4..][..4].fill(0.0);
+                }
+            }
+            if std::env::var_os("NPUOPS_NEW").is_some_and(|v| v == "2") {
+                for (i, w) in want.iter_mut().enumerate() {
+                    let (p, t) = (i % 1024, i / 1024);
+                    let kept = ((p + 1024 * 8 - (t * 7) % 1024) % 1024) * 683 % 1024 < 512;
+                    *w += if kept { 2000.0 + p as f32 } else { p as f32 };
+                }
+            }
+            let bad = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            println!("mask rows {n}: {} cells, {bad} differ from the pick made on the CPU", got.len());
+        }
         let mut best = f64::MAX;
         let mut sum = 0.0;
         const RUNS: usize = 10;

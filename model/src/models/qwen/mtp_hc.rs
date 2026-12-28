@@ -339,9 +339,23 @@ impl MtpHc {
         let mut x = vec![0.0f32; n * dm];
         let mut xn = vec![0.0f32; n * dm];
         let mut xq = Q8::new(n * nb);
+        // a draft step or a short pass: the mixers in one sweep each, which also adds the block before's output to the
+        // streams (`owed` while that is still to do), as the main model's (forward.rs hc_layers)
+        let sweep = crate::hc::sweep_on(n);
+        let mut owed = false;
         for part in 0..2 {
-            hc_mix(ow, h, &self.mix.mix[part], &res, 0, n, &mut xn, &mut self.bufs);
-            prep(dm, &mut xn, xq.view_mut(), n);
+            if sweep {
+                // (never without it: sweep_on)
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let prev = std::mem::take(&mut owed).then_some(&x[..]);
+                    let (mx, q) = (&self.mix.mix[part], xq.view_mut());
+                    crate::hc::mix_pass(ow, h, mx, &mut res, prev, &mut xn, q, &mut self.bufs, n);
+                }
+            } else {
+                hc_mix(ow, h, &self.mix.mix[part], &res, 0, n, &mut xn, &mut self.bufs);
+                prep(dm, &mut xn, xq.view_mut(), n);
+            }
             x.fill(0.0);
             if part == 1 {
                 moe_tokens(ow, &self.moe, &xn, xq.view(), &mut x, n)?;
@@ -354,12 +368,30 @@ impl MtpHc {
                 }
                 attn_block(ow, h, &self.attn, eng, &mut self.kv, pos0, pos4, &xn, xq.view(), &mut x, n)?;
             }
+            if sweep {
+                owed = true;
+            } else {
+                combine(h, &mut res, &x, &self.bufs.inj, n);
+            }
+        }
+        // the head's sweep adds a lone row's output too
+        let owed = owed && n == 1 && !logits.is_empty();
+        if sweep && !owed {
             combine(h, &mut res, &x, &self.bufs.inj, n);
         }
         if !logits.is_empty() {
             // the head: the block's own final mixer on the last row, then the main model's vocabulary product
-            hc_mix(ow, h, &self.head, &res, n - 1, n, &mut xn, &mut self.bufs);
-            kops::q8k_quantize_gg(&xn[(n - 1) * dm..n * dm], xq.sub_mut((n - 1) * nb..n * nb));
+            if sweep {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let (row, q) = (&mut xn[(n - 1) * dm..], xq.sub_mut((n - 1) * nb..n * nb));
+                    let prev = owed.then_some(&x[..]);
+                    crate::hc::mix_pass(ow, h, &self.head, &mut res[(n - 1) * d..], prev, row, q, &mut self.bufs, 1);
+                }
+            } else {
+                hc_mix(ow, h, &self.head, &res, n - 1, n, &mut xn, &mut self.bufs);
+                kops::q8k_quantize_gg(&xn[(n - 1) * dm..n * dm], xq.sub_mut((n - 1) * nb..n * nb));
+            }
             let last = xq.sub((n - 1) * nb..n * nb);
             let out = w.head()?;
             let k = self.noted.len();

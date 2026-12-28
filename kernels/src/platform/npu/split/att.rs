@@ -249,22 +249,7 @@ impl Npu {
             }
             self.graphs += 1;
             self.busy = true;
-            let (nt, nf): (T, *mut f32) = (std::ptr::null_mut(), std::ptr::null_mut());
-            self.rec_pend = Some(RecPend {
-                c,
-                plain,
-                over,
-                inj: Some(inj_out),
-                last: nt,
-                new_s: nt,
-                conv: nf,
-                ssm: nf,
-                taps: 0,
-                channels: 0,
-                wt: Vec::new(),
-                sl: Vec::new(),
-                check: None,
-            });
+            self.rec_pend = Some(RecPend::of(c, plain, over, vec![inj_out]));
         }
         // the helper flushes the graph to the DSP and waits; rec_finish waits for the helper, at most TORC_NPU_WAIT_S
         if self.waiter.start() {

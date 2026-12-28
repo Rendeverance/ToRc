@@ -564,7 +564,7 @@ pub mod neon {
     unsafe fn h2f(p: *const u8) -> f32 {
         // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
-            let h = vdup_n_u16(u16::from_le_bytes([*p, *p.add(1)]));
+            let h = vld1_dup_u16(p.cast());
             let o: float32x4_t;
             asm!("fcvtl {o:v}.4s, {h:v}.4h", h = in(vreg) h, o = out(vreg) o, options(pure, nomem, nostack));
             vgetq_lane_f32(o, 0)
@@ -649,11 +649,53 @@ pub mod neon {
         }
     }
 
+    /// R rows (their bytes from w) against NV vectors (their blocks from x), n blocks of each, added to the
+    /// accumulators as `blocks` adds one row and one vector, so each has its bits. A (row, vector) pair's two fused
+    /// steps a block wait on each other and on the last block's, some 8 cycles in which one pair fills a third of the
+    /// core: several pairs side by side fill it.
+    ///
+    /// # Safety
+    /// The CPU has FEAT_DotProd; every pointer has n whole blocks behind it (the rows' of type TY).
+    #[inline(always)]
+    unsafe fn tile<const TY: u32, const ONE: bool, const R: usize, const NV: usize>(
+        w: [*const u8; R],
+        x: [*const BlockX; NV],
+        n: usize,
+        acc: &mut [[float32x4_t; NV]; R],
+    ) {
+        let bs = if TY == Q8_0 { 34 } else { 18 };
+        // SAFETY: within this function's contract (its # Safety section above)
+        unsafe {
+            let z = vdupq_n_s32(0);
+            for b in 0..n {
+                for (w, acc) in w.iter().zip(acc.iter_mut()) {
+                    let p = w.add(b * bs);
+                    let (w0, w1) = weights::<TY>(p);
+                    let d = h2f(p);
+                    for (x, acc) in x.iter().zip(acc.iter_mut()) {
+                        let xb = &*x.add(b);
+                        let dot = |from: int32x4_t, q: &[i8; 32]| {
+                            sdot(sdot(from, w0, vld1q_s8(q.as_ptr())), w1, vld1q_s8(q.as_ptr().add(16)))
+                        };
+                        let i1 = dot(z, &xb.q1);
+                        let sc = d * xb.c;
+                        *acc = vfmaq_n_f32(*acc, vcvtq_f32_s32(i1), sc * 65536.0);
+                        if !ONE {
+                            // q2's sums times 256 plus q3's
+                            let c = dot(vshlq_n_s32::<8>(dot(z, &xb.q2)), &xb.q3);
+                            *acc = vfmaq_n_f32(*acc, vcvtq_f32_s32(c), sc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Rows r0..r1 (row r at w[r * rb..]) against nv input vectors of nb blocks (vector j = x[j * nb..]), into y[j *
-    /// ys + r]. Each is a row's dot product, with the same bits. With kb > 0 and at most 256 (row, vector) pairs, the
-    /// rows are walked kb blocks at a time, with every pair's accumulator kept between pieces, so each piece's inputs
-    /// and rows stay in L1 instead of every row re-reading all nv inputs from L2 (a prompt's 16 inputs to a 10240-wide
-    /// row are 512 KB).
+    /// ys + r]. Each is a row's dot product, with the same bits, several (row, vector) pairs at a time (tile). With a
+    /// kb and at most 256 pairs, the rows are walked kb blocks at a time, with every pair's accumulator kept between
+    /// pieces, so each piece's inputs and rows stay in L1 instead of every row re-reading all nv inputs from L2 (a
+    /// prompt's 16 inputs to a 10240-wide row are 512 KB).
     ///
     /// # Safety
     /// FEAT_DotProd; y must be valid for those writes, with nothing else touching them in the meantime.
@@ -674,50 +716,108 @@ pub mod neon {
     ) {
         let bs = block_bytes(ty).expect("mixer type");
         assert!(rb >= bs * nb && w.len() >= rb * r1 && x.len() >= nb * nv);
-        let one = super::one_plane();
-        const MAXP: usize = 256;
-        if kb > 0 && kb < nb && (r1 - r0) * nv <= MAXP {
-            // SAFETY: within this function's contract (its # Safety section above)
-            unsafe {
-                let mut acc = [vdupq_n_f32(0.0); MAXP];
-                let mut b0 = 0;
-                while b0 < nb {
-                    let b1 = (b0 + kb).min(nb);
-                    for r in r0..r1 {
-                        let p = w.as_ptr().add(r * rb + b0 * bs);
-                        let a = &mut acc[(r - r0) * nv..(r - r0 + 1) * nv];
-                        for (j, a) in a.iter_mut().enumerate() {
-                            let xs = &x[j * nb + b0..j * nb + b1];
-                            *a = match (ty == Q8_0, one) {
-                                (true, false) => blocks::<Q8_0, false>(*a, p, xs),
-                                (true, true) => blocks::<Q8_0, true>(*a, p, xs),
-                                (false, false) => blocks::<IQ4_NL, false>(*a, p, xs),
-                                (false, true) => blocks::<IQ4_NL, true>(*a, p, xs),
-                            };
-                        }
-                    }
-                    b0 = b1;
-                }
-                for r in r0..r1 {
-                    for j in 0..nv {
-                        *y.add(j * ys + r) = hsum(acc[(r - r0) * nv + j]);
-                    }
-                }
-            }
-            return;
-        }
         // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
-            for r in r0..r1 {
-                let p = w.as_ptr().add(r * rb);
-                for j in 0..nv {
-                    let xs = &x[j * nb..(j + 1) * nb];
-                    *y.add(j * ys + r) = match (ty == Q8_0, one) {
-                        (true, false) => row::<Q8_0, false>(p, xs),
-                        (true, true) => row::<Q8_0, true>(p, xs),
-                        (false, false) => row::<IQ4_NL, false>(p, xs),
-                        (false, true) => row::<IQ4_NL, true>(p, xs),
-                    };
+            match (ty == Q8_0, super::one_plane()) {
+                (true, false) => rows_t::<Q8_0, false>(w, rb, r0, r1, x, nb, nv, y, ys, kb),
+                (true, true) => rows_t::<Q8_0, true>(w, rb, r0, r1, x, nb, nv, y, ys, kb),
+                (false, false) => rows_t::<IQ4_NL, false>(w, rb, r0, r1, x, nb, nv, y, ys, kb),
+                (false, true) => rows_t::<IQ4_NL, true>(w, rb, r0, r1, x, nb, nv, y, ys, kb),
+            }
+        }
+    }
+
+    /// rows for one type and number of planes.
+    ///
+    /// # Safety
+    /// As rows, which checks the sizes.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn rows_t<const TY: u32, const ONE: bool>(
+        w: &[u8],
+        rb: usize,
+        r0: usize,
+        r1: usize,
+        x: &[BlockX],
+        nb: usize,
+        nv: usize,
+        y: *mut f32,
+        ys: usize,
+        kb: usize,
+    ) {
+        const MAXP: usize = 256;
+        assert!(nv <= MAXP);
+        let bs = if TY == Q8_0 { 34 } else { 18 };
+        // rows at a time, whose accumulators are kept together: all of them when they are walked in pieces, else four
+        let split = kb > 0 && kb < nb && (r1 - r0) * nv <= MAXP;
+        let (group, piece) = if split { (r1 - r0, kb) } else { ((MAXP / nv).min(4), nb) };
+        // SAFETY: within rows' contract
+        unsafe {
+            let mut acc = [vdupq_n_f32(0.0); MAXP];
+            for ra in (r0..r1).step_by(group.max(1)) {
+                let n = group.min(r1 - ra);
+                acc[..n * nv].fill(vdupq_n_f32(0.0));
+                for b0 in (0..nb).step_by(piece) {
+                    let len = piece.min(nb - b0);
+                    let wp = |r: usize| w.as_ptr().add((ra + r) * rb + b0 * bs);
+                    let xp = |j: usize| x.as_ptr().add(j * nb + b0);
+                    // rows r.. (R of them) against vectors j.. (NV)
+                    macro_rules! tile {
+                        ($r:literal, $nv:literal, $at:expr, $j:expr) => {{
+                            let (at, j): (usize, usize) = ($at, $j);
+                            let slot = |r: usize, v: usize| (at + r) * nv + j + v;
+                            let mut a: [[float32x4_t; $nv]; $r] =
+                                core::array::from_fn(|r| core::array::from_fn(|v| acc[slot(r, v)]));
+                            let (w, x) = (core::array::from_fn(|r| wp(at + r)), core::array::from_fn(|v| xp(j + v)));
+                            tile::<TY, ONE, $r, $nv>(w, x, len, &mut a);
+                            for (r, a) in a.iter().enumerate() {
+                                for (v, a) in a.iter().enumerate() {
+                                    acc[slot(r, v)] = *a;
+                                }
+                            }
+                        }};
+                    }
+                    let mut r = 0;
+                    while r < n {
+                        if nv == 1 && r + 4 <= n {
+                            tile!(4, 1, r, 0);
+                            r += 4;
+                            continue;
+                        }
+                        if nv == 2 && r + 2 <= n {
+                            tile!(2, 2, r, 0);
+                            r += 2;
+                            continue;
+                        }
+                        let mut j = 0;
+                        while j < nv {
+                            // threes and fours, so that none is left alone
+                            j += match nv - j {
+                                1 => {
+                                    tile!(1, 1, r, j);
+                                    1
+                                }
+                                2 => {
+                                    tile!(1, 2, r, j);
+                                    2
+                                }
+                                3 | 5 | 6 | 9 => {
+                                    tile!(1, 3, r, j);
+                                    3
+                                }
+                                _ => {
+                                    tile!(1, 4, r, j);
+                                    4
+                                }
+                            };
+                        }
+                        r += 1;
+                    }
+                }
+                for r in 0..n {
+                    for j in 0..nv {
+                        *y.add(j * ys + ra + r) = hsum(acc[r * nv + j]);
+                    }
                 }
             }
         }
@@ -812,6 +912,113 @@ pub mod neon {
                 vreinterpretq_s8_s64(vzip1q_s64(za2, zb2)),
                 vreinterpretq_s8_s64(vzip2q_s64(za2, zb2)),
             ]
+        }
+    }
+
+    /// rows_mm for the few vectors of a short pass: a row pair's operands go from the zips straight into the products
+    /// of up to two vector pairs, with nothing kept in memory, and a whole row at a time. The same bits, by the same
+    /// steps as rows_mm's. Against rows it takes about a third off a short row (the mixers' up) and a tenth or more off
+    /// a long one.
+    ///
+    /// # Safety
+    /// As rows_mm.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "i8mm,dotprod")]
+    pub unsafe fn rows_pairs(
+        ty: u32,
+        w: &[u8],
+        rb: usize,
+        r0: usize,
+        r1: usize,
+        x: &[BlockX],
+        xi: &[i8],
+        nb: usize,
+        nv: usize,
+        y: *mut f32,
+        ys: usize,
+    ) {
+        let bs = block_bytes(ty).expect("mixer type");
+        let (nrp, nvp) = ((r1 - r0) / 2, nv / 2);
+        assert!(rb >= bs * nb && w.len() >= rb * r1 && x.len() >= nb * nv && xi.len() >= nvp * nb * PAIR_BLOCK);
+        // SAFETY: within this function's contract (its # Safety section above)
+        unsafe {
+            for rp in 0..nrp {
+                let ra = r0 + 2 * rp;
+                let wp = w.as_ptr().add(ra * rb);
+                let mut vp = 0;
+                while vp < nvp {
+                    let at = (x.as_ptr().add(2 * vp * nb), xi.as_ptr().add(vp * nb * PAIR_BLOCK));
+                    let yp = y.add(2 * vp * ys + ra);
+                    let two = vp + 1 < nvp;
+                    match (ty == Q8_0, two) {
+                        (true, true) => pair_tile::<Q8_0, 2>(wp, rb, at, nb, yp, ys),
+                        (true, false) => pair_tile::<Q8_0, 1>(wp, rb, at, nb, yp, ys),
+                        (false, true) => pair_tile::<IQ4_NL, 2>(wp, rb, at, nb, yp, ys),
+                        (false, false) => pair_tile::<IQ4_NL, 1>(wp, rb, at, nb, yp, ys),
+                    }
+                    vp += if two { 2 } else { 1 };
+                }
+            }
+            // an odd last vector (the paired rows) and an odd last row (every vector), as rows does them
+            if nv % 2 == 1 {
+                let last = &x[(nv - 1) * nb..nv * nb];
+                rows(ty, w, rb, r0, r0 + 2 * nrp, last, nb, 1, y.add((nv - 1) * ys), ys, 0);
+            }
+            if (r1 - r0) % 2 == 1 {
+                rows(ty, w, rb, r1 - 1, r1, x, nb, nv, y, ys, 0);
+            }
+        }
+    }
+
+    /// rows_pairs' step: the row at w and the next one (rb on) against P pairs of vectors, x their blocks and xi the
+    /// pairs as interleave_pair makes them. Vector v's two outputs go to y[v * ys] and the next element.
+    ///
+    /// # Safety
+    /// As rows_pairs, for these rows and pairs.
+    #[inline]
+    #[target_feature(enable = "i8mm,dotprod")]
+    unsafe fn pair_tile<const TY: u32, const P: usize>(
+        w: *const u8,
+        rb: usize,
+        (x, xi): (*const BlockX, *const i8),
+        nb: usize,
+        y: *mut f32,
+        ys: usize,
+    ) {
+        use crate::neon::smmla;
+        let bs = if TY == Q8_0 { 34 } else { 18 };
+        // SAFETY: within this function's contract (its # Safety section above)
+        unsafe {
+            let z = vdupq_n_s32(0);
+            // [pair][SDOT lane l], lanes [ra va, ra vb, rb va, rb vb] as in rows_mm
+            let mut acc = [[vdupq_n_f32(0.0); 4]; P];
+            for b in 0..nb {
+                let (pa, pb) = (w.add(b * bs), w.add(rb + b * bs));
+                let g = pair_weights(TY, pa, pb);
+                let dv = vcombine_f32(vdup_n_f32(h2f(pa)), vdup_n_f32(h2f(pb)));
+                for (p, acc) in acc.iter_mut().enumerate() {
+                    let (ca, cb) = (&(*x.add(2 * p * nb + b)).c, &(*x.add((2 * p + 1) * nb + b)).c);
+                    let c = vld1_lane_f32::<1>(cb, vld1_dup_f32(ca));
+                    let sc = vmulq_f32(dv, vcombine_f32(c, c));
+                    let sc1 = vmulq_n_f32(sc, 65536.0);
+                    let xp = xi.add((p * nb + b) * PAIR_BLOCK);
+                    for (l, acc) in acc.iter_mut().enumerate() {
+                        let i1 = smmla(z, g[l], vld1q_s8(xp.add(16 * l)));
+                        let i2 = smmla(z, g[l], vld1q_s8(xp.add(64 + 16 * l)));
+                        let c = smmla(vshlq_n_s32::<8>(i2), g[l], vld1q_s8(xp.add(128 + 16 * l)));
+                        *acc = vfmaq_f32(*acc, vcvtq_f32_s32(i1), sc1);
+                        *acc = vfmaq_f32(*acc, vcvtq_f32_s32(c), sc);
+                    }
+                }
+            }
+            for (p, a) in acc.iter().enumerate() {
+                let s = vaddq_f32(vaddq_f32(a[0], a[1]), vaddq_f32(a[2], a[3]));
+                let (ya, yb) = (y.add(2 * p * ys), y.add((2 * p + 1) * ys));
+                *ya = vgetq_lane_f32::<0>(s);
+                *yb = vgetq_lane_f32::<1>(s);
+                *ya.add(1) = vgetq_lane_f32::<2>(s);
+                *yb.add(1) = vgetq_lane_f32::<3>(s);
+            }
         }
     }
 
@@ -1260,6 +1467,10 @@ mod tests {
                     neon::rows(ty, &w, rb, r0, r1, &xb, nb, nv, want.as_mut_ptr(), ys, kb);
                     neon::rows_mm(ty, &w, rb, r0, r1, &xb, &xi, nb, nv, got.as_mut_ptr(), ys, kb);
                 }
+                let mut few = vec![f32::NAN; nv * ys];
+                // SAFETY: as above
+                unsafe { neon::rows_pairs(ty, &w, rb, r0, r1, &xb, &xi, nb, nv, few.as_mut_ptr(), ys) };
+                assert!(few.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "pairs: type {ty} nv {nv}");
                 for j in 0..nv {
                     for r in r0..r1 {
                         assert_eq!(

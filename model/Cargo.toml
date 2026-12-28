@@ -1,6 +1,6 @@
 [package]
 name = "torc-model"
-version = "0.1.18"
+version = "0.1.19"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -16,6 +16,12 @@ blake3 = { version = "1", features = ["rayon", "pure"] }
 rayon = "1"
 memmap2 = "0.9"
 serde_json = { version = "1", features = ["preserve_order"] }
+# a chat template of the user's own (chat/template.rs): Apache-2.0. Its maps keep their order as serde_json's do,
+# and the companion crate gives templates the Python methods the model makers' templates call (strip, split, items)
+minijinja = { version = "3.1", default-features = false, features = [
+    "builtins", "macros", "adjacent_loop_items", "std_collections", "loop_controls", "serde", "json", "preserve_order",
+] }
+minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 # the opt-in GPU attention tier (gpu.rs): MIT / Apache-2.0
 wgpu = { version = "30", default-features = false, features = ["vulkan", "wgsl"], optional = true }
 pollster = { version = "0.4", optional = true }
@@ -33,6 +39,10 @@ path = "src/bin/dev/npubench.rs"
 [[bin]]
 name = "npucheck"
 path = "src/bin/dev/npucheck.rs"
+
+[[bin]]
+name = "passbench"
+path = "src/bin/dev/passbench.rs"
 
 [[bin]]
 name = "poolbench"
@@ -84,6 +94,10 @@ path = "src/bin/dev/torc-tok.rs"
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "torc-recipe"
+path = "src/bin/dev/torc-recipe.rs"
 
 [[bin]]
 name = "torc-repeat"

@@ -12,5 +12,6 @@ pub mod json_calls;
 pub mod saved;
 pub mod serve;
 pub mod status;
+pub mod template;
 pub mod tok;
 pub(crate) mod uniflags;

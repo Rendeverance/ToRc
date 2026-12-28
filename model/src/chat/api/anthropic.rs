@@ -97,6 +97,7 @@ pub fn from_messages(req: &Value) -> Chat {
         Some("disabled") => Some(false),
         _ => None,
     };
+    let d = super::defaults();
     Chat {
         msgs: with_system(system, msgs),
         tools,
@@ -105,12 +106,15 @@ pub fn from_messages(req: &Value) -> Chat {
         think,
         effort: None,
         show_reasoning: think == Some(true),
-        temperature: req["temperature"].as_f64().unwrap_or(0.0) as f32,
-        top_p: req["top_p"].as_f64().unwrap_or(1.0) as f32,
-        top_k: req["top_k"].as_u64().map(|k| k as usize),
+        temperature: super::number(&req["temperature"], d.temperature),
+        top_p: super::number(&req["top_p"], d.top_p),
+        top_k: super::top_k(&req["top_k"], d.top_k),
+        min_p: super::number(&req["min_p"], d.min_p),
         seed: None,
-        presence_penalty: 0.0,
-        frequency_penalty: 0.0,
+        // the Messages API has no penalties; a request that sends them all the same has them used, and otherwise
+        // the server's own apply, when it has any
+        presence_penalty: super::number(&req["presence_penalty"], d.presence_penalty),
+        frequency_penalty: super::number(&req["frequency_penalty"], d.frequency_penalty),
         parallel: !req["tool_choice"]["disable_parallel_tool_use"].as_bool().unwrap_or(false),
         stops: stop_list(&req["stop_sequences"]),
     }

@@ -615,14 +615,22 @@ impl Engine {
         None
     }
 
-    /// The tokens of the prompt's system turn (its first message, when that is the system's, up to and including
+    /// The tokens of the prompt's system turns (the system blocks it opens with, up to and including the last one's
     /// <|im_end|> and the newline), if they are a prefix of the prompt's tokens and long enough to be worth a mark.
-    fn system_tokens(&self, base: &str, bt: &[u32]) -> Option<Vec<u32>> {
+    /// With them, how many of those tokens the first block is when there are several and it is worth a state of its
+    /// own (Qwen4's tools, which chats with different system messages share).
+    fn system_tokens(&self, base: &str, bt: &[u32]) -> Option<(Vec<u32>, Option<usize>)> {
         const MIN: usize = 64;
-        let rest = base.strip_prefix("<|im_start|>system\n")?;
-        let end = "<|im_start|>system\n".len() + rest.find("<|im_end|>\n")? + "<|im_end|>\n".len();
-        let st = self.tok.encode(&base[..end], true).ok()?;
-        (st.len() >= MIN && st.len() < bt.len() && bt[..st.len()] == st[..]).then_some(st)
+        let (first, end) = super::chat::system_ends(base);
+        let st = self.tok.encode(&base[..end?], true).ok()?;
+        if st.len() < MIN || st.len() >= bt.len() || bt[..st.len()] != st[..] {
+            return None;
+        }
+        let pre = first
+            .and_then(|f| self.tok.encode(&base[..f], true).ok())
+            .filter(|t| t.len() >= MIN && t.len() < st.len() && st[..t.len()] == t[..])
+            .map(|t| t.len());
+        Some((st, pre))
     }
 
     fn run_seq(
@@ -657,7 +665,7 @@ impl Engine {
             return Err(crate::chat::serve::too_long(ids.len(), self.ctx));
         }
         let max = max.min(self.ctx - ids.len());
-        let st = self.system_tokens(base, &kt);
+        let (st, pre) = self.system_tokens(base, &kt).map_or((None, None), |(s, p)| (Some(s), p));
         // its characters were counted above
         let _ = self.tok.take_dropped();
         // an empty `seen` (a new server, or after an error) is read from zero below: the states are cleared first (an
@@ -712,6 +720,10 @@ impl Engine {
                 Some(c) => {
                     if st.as_ref() == Some(&c) {
                         self.sysmark = Some((c.clone(), self.m.try_save_mark(1)?));
+                    } else if st.as_ref().is_some_and(|s| s.len() > c.len()) {
+                        // a state that ends inside the system turns (the tools alone, say): the mark is still to
+                        // take, where they end
+                        sys_at = st.as_ref().map(|s| s.len());
                     }
                     eprintln!("torc-server: {} tokens loaded from disk", c.len());
                     self.metric(json!({"event": "state_loaded", "tokens": c.len()}));
@@ -759,8 +771,13 @@ impl Engine {
         let cut = bt.len().clamp(start, last);
         // also stop at the system prompt's end when its mark is taken there (it is inside the base: 0 < s < cut)
         let sys = sys_at.filter(|&s| s > start && s < cut).unwrap_or(start);
-        let segs: &[(usize, usize)] =
-            if sys > start { &[(start, sys), (sys, cut), (cut, last)] } else { &[(start, cut), (cut, last)] };
+        // and before it at the end of the system turns' first block, whose state goes to disk for the chats that share
+        // that block and not the rest
+        let pre = pre.filter(|&p| p > start && p < sys);
+        let mut segs: Vec<(usize, usize)> = Vec::with_capacity(4);
+        for b in [pre, (sys > start).then_some(sys), Some(cut), Some(last)].into_iter().flatten() {
+            segs.push((segs.last().map_or(start, |s| s.1), b));
+        }
         // a long stretch read through a pipeline worker has the sequence's state saved every TORC_CHECKPOINT tokens
         // (default 16384) on both machines (mark slot CK_SLOT). If the link breaks mid-prompt, the server reconnects
         // with the worker keeping its state (reconnect_resume), goes back to the last checkpoint both machines took and
@@ -778,7 +795,7 @@ impl Engine {
         let mut gone_at = start;
         // the first prompt row whose MTP keys and values are still to fill
         let mut mtp_from = start;
-        for &(a, b) in segs {
+        for (a, b) in segs {
             let piped_ck = ckn > 0 && self.m.piped();
             // the tries from the checkpoint at tries_at (a newer checkpoint starts them again)
             let (mut p, mut tries, mut tries_at) = (a, 0, usize::MAX);
@@ -884,7 +901,18 @@ impl Engine {
                             r = Err(crate::chat::serve::gone_error());
                             break;
                         }
-                        let q0 = (p0 + bs).min(q);
+                        // TORC_SLOT_BLOCK=n (unset: the prompt's own block): while another slot waits for the model
+                        // the prompt goes n tokens at a time, so that a waiting reply is never held up for longer
+                        // than n tokens take to read. On the CPU a token's bits do not depend on its block; the NPU's
+                        // and the GPU's products do, so with either on a prompt read beside other chats may then
+                        // differ from the same prompt read alone
+                        static SLOT_BLOCK: std::sync::LazyLock<usize> =
+                            std::sync::LazyLock::new(|| crate::switches::num::<usize>("TORC_SLOT_BLOCK").unwrap_or(0));
+                        let step = match &self.slot {
+                            Some((t, _)) if *SLOT_BLOCK > 0 && t.others() => bs.min(*SLOT_BLOCK),
+                            _ => bs,
+                        };
+                        let q0 = (p0 + step).min(q);
                         r = self
                             .m
                             .prefill_blocks_at(&ids[p0..q0], p0 as u32, bs, false, &mut |_, _| progress(q0, q0 - p0));
@@ -938,22 +966,21 @@ impl Engine {
                     break;
                 }
             }
-            if b == sys && sys > start {
+            let at_sys = b == sys && sys > start;
+            if at_sys {
                 self.sysmark = Some((key[..sys].to_vec(), self.m.try_save_mark(1)?));
-                // already on disk (read again after its state was dropped from RAM), so it is not written again
-                if !self.saved.iter().any(|x| x[..] == key[..sys]) {
-                    mtp_from = self.mtp_fill_to(&ids, start, sys)?;
-                    let t = std::time::Instant::now();
-                    match self.m.mark_save(&key[..sys]) {
-                        Ok(()) => {
-                            eprintln!(
-                                "torc-server: system prompt ({sys} tokens) saved in {:.2} s",
-                                t.elapsed().as_secs_f64()
-                            );
-                            self.note_saved(&key[..sys]);
-                        }
-                        Err(e) => eprintln!("torc-server: saving the system prompt's state: {e}"),
+            }
+            // already on disk (read again after its state was dropped from RAM), so it is not written again
+            if (at_sys || Some(b) == pre) && !self.saved.iter().any(|x| x[..] == key[..b]) {
+                mtp_from = self.mtp_fill_to(&ids, mtp_from, b)?;
+                let t = std::time::Instant::now();
+                match self.m.mark_save(&key[..b]) {
+                    Ok(()) => {
+                        let what = if at_sys { "system prompt" } else { "system prompt's first block" };
+                        eprintln!("torc-server: {what} ({b} tokens) saved in {:.2} s", t.elapsed().as_secs_f64());
+                        self.note_saved(&key[..b]);
                     }
+                    Err(e) => eprintln!("torc-server: saving the system prompt's state: {e}"),
                 }
             }
             if b == cut && cut == bt.len() {
@@ -1155,6 +1182,8 @@ impl Engine {
             // the open pass keeps what the reply took of it (a stop token or the length limit can end the reply inside
             // a pass)
             self.mtp_close(d);
+            // (economy mode: what the reply kept of dropped blocks is read now, so the states hold the whole reply)
+            self.m.econ_settle()?;
             let halves = if d.there > 0.0 && d.passes > 0 {
                 let p = d.passes as f64;
                 let [b, t, w] = d.parts.map(|x| x * 1e3 / p);
@@ -1383,7 +1412,15 @@ impl Engine {
         Ok(key)
     }
 
+    /// The prompt's text up to the reply's opening, as it will be read: the user's own template's, or the family's.
     fn prompt_of(&self, c: &api::Chat) -> String {
+        match self.own_prompt(c) {
+            Some(Ok(r)) => r.base,
+            _ => self.family_prompt(c),
+        }
+    }
+
+    fn family_prompt(&self, c: &api::Chat) -> String {
         let d: &dyn Fn(&str) -> std::borrow::Cow<str> = &|t| self.tok.defuse(t, MARKERS);
         Engine::prompt(
             &defused(&c.msgs, d),
@@ -1392,7 +1429,23 @@ impl Engine {
             c.effort.as_deref(),
         )
     }
+
+    /// The prompt as the user's own chat template writes it (TORC_CHAT_TEMPLATE, chat/template.rs), when there is
+    /// one: the same messages and tools the family's format would get, with thinking as the request asks for it. The
+    /// first token is the engine's to add (run_seq), so the template's `bos_token` is empty. A template's own error
+    /// is the request's.
+    fn own_prompt(&self, c: &api::Chat) -> Option<format::Result<crate::chat::template::Rendered>> {
+        let t = crate::chat::template::own()?.as_ref().ok()?;
+        let d: &dyn Fn(&str) -> std::borrow::Cow<str> = &|t| self.tok.defuse(t, MARKERS);
+        let think = c.think.unwrap_or(self.think_default) && self.reasons;
+        let eos = EOS_TEXT.get().map_or("", String::as_str);
+        let r = t.render(&defused(&c.msgs, d), &defused_tools(&c.tools, d), think, c.effort.as_deref(), ("", eos));
+        Some(r.map_err(|e| bad_request(format!("the chat template ({}) refused the request: {e}", t.path))))
+    }
 }
+
+/// The model's end-of-sequence token as text, for a chat template of the user's own (`eos_token`).
+static EOS_TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 impl Engine {
     /// The reply (Serve::reply), with the turn held when the model is shared.
@@ -1406,8 +1459,9 @@ impl Engine {
         // the generator's state can't be 0, so seed 0 starts from a fixed constant instead
         let rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
         let mut sp = Sampling::new(c.temperature, c.top_p, c.top_k.unwrap_or(40), rng);
+        sp.min_p(c.min_p);
         sp.penalties(c.presence_penalty, c.frequency_penalty);
-        let text = self.prompt_of(c);
+        let text = self.family_prompt(c);
         let think = c.think.unwrap_or(self.think_default) && self.reasons;
         // Qwen4: effort off is thinking off, however it was asked for
         let think =
@@ -1431,8 +1485,16 @@ impl Engine {
         } else {
             "<think>\n\n</think>\n\n"
         };
+        // a chat template of the user's own writes all three: the prompt, the reply's opening and whether it reasons
+        let (text, opener, think) = match self.own_prompt(c) {
+            Some(r) => {
+                let r = r?;
+                (r.base, r.opener, r.thinks)
+            }
+            None => (text, opener.to_string(), think),
+        };
         self.one_call = !c.parallel;
-        let (prompt, output, reasoning, finish, calls) = self.run(&text, opener, c.max, think, &mut sp, emit)?;
+        let (prompt, output, reasoning, finish, calls) = self.run(&text, &opener, c.max, think, &mut sp, emit)?;
         let calls = match chat() {
             Chat::Qwen | Chat::Qwen4 => super::chat::read(&calls, &c.tools),
             Chat::Glm => crate::models::glm::chat::read(&calls, &c.tools),
@@ -1674,9 +1736,10 @@ fn tokenizer(path: &str) -> crate::tok::Tokenizer {
 
 /// TORC_SLOTS=n: n conversations held at once on one model, each in a slot of its own that the server runs on a thread
 /// of its own (slots.rs). The first is the engine open() makes; the others share its model, each with a state of its
-/// own (a copy of the loaded model's, taken now: a slot costs one context's keys and values). With n below 2, one slot:
-/// the server as it always was. Only the slot holding the turn calls the NPU or the GPU, as the main thread did; the
-/// GPU keeps its copy of each cache on the card by the cache's address, so each slot has its own there too (gpu.rs).
+/// own (the loaded model's, with empty caches: Model::seq_fresh, so a slot's keys and values take memory as its chat is
+/// read, up to one context's). With n below 2, one slot: the server as it always was. Only the slot holding the turn
+/// calls the NPU or the GPU, as the main thread did; the GPU keeps its copy of each cache on the card by the cache's
+/// address, so each slot has its own there too (gpu.rs).
 /// Over two machines each slot has a connection of its own to the worker, which keeps a sequence per connection
 /// (pipe.rs, protocol 12).
 pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n: usize) -> Vec<Box<dyn Serve + Send>> {
@@ -1690,8 +1753,16 @@ pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n: usize) -> Vec
     // the model lives as long as the server, shared by the slots through the turn
     let p: *mut crate::Model = Box::into_raw(model);
     // SAFETY: no slot runs yet; p is the model just loaded
-    let parked = std::iter::once(None).chain((1..n).map(|_| Some(unsafe { &*p }.seq_dup()))).collect();
-    let turn = Arc::new(Turn::new(p, parked, std::mem::take(&mut lead.saved)));
+    let parked = std::iter::once(None).chain((1..n).map(|_| Some(unsafe { &*p }.seq_fresh()))).collect();
+    let turn = Turn::new(p, parked, std::mem::take(&mut lead.saved));
+    // TORC_SLOT_FAIR=1: the model is shared out by time, not by turns (slots.rs), and a request starts
+    // TORC_SLOT_START ms (default 2000) ahead of the slots already at work, for its own first words
+    let fair = crate::switches::on("TORC_SLOT_FAIR")
+        .then(|| crate::switches::num::<f64>("TORC_SLOT_START").unwrap_or(2000.0).max(0.0) / 1e3);
+    let turn = Arc::new(match fair {
+        Some(start) => turn.fair(start),
+        None => turn,
+    });
     // a piped prompt gives way between its blocks when another slot is waiting (Model::yield_to)
     let waiting = turn.clone();
     // SAFETY: no slot runs yet; p is the model just loaded
@@ -1737,6 +1808,9 @@ pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n: usize) -> Vec
     }
     v.insert(0, Box::new(lead));
     eprintln!("torc-server: {n} slots: {n} conversations held at once, taking turns on the model");
+    if let Some(start) = fair {
+        eprintln!("torc-server: the model is shared out by time (TORC_SLOT_FAIR); a request starts {start:.1} s ahead");
+    }
     v
 }
 
@@ -1770,6 +1844,18 @@ fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
         .chain(kimi_eos)
         .collect();
     let (reason_start, reason_end) = (tok.find("<think>"), tok.find("</think>"));
+    // a chat template of the user's own (TORC_CHAT_TEMPLATE) is read before the model is: a file that is no template
+    // ends the server here. It gets the model's end-of-sequence token as `eos_token`
+    match crate::chat::template::own() {
+        Some(Ok(t)) => eprintln!("torc-server: prompts are written by {} (TORC_CHAT_TEMPLATE)", t.path),
+        Some(Err(e)) => {
+            eprintln!("torc-server: TORC_CHAT_TEMPLATE: {e}");
+            std::process::exit(1)
+        }
+        None => {}
+    }
+    let eos = meta.as_ref().and_then(|mm| mm.u32("tokenizer.ggml.eos_token_id"));
+    let _ = EOS_TEXT.set(eos.map(|id| String::from_utf8_lossy(&tok.decode(id)).into_owned()).unwrap_or_default());
     // the tokens a tool call is written between. ERNIE's and Moonlight's vocabularies have none: their calls are found
     // in the text (json_calls::TextCalls)
     let (open_tag, close_tag) = match chat() {

@@ -59,6 +59,26 @@ Q6_K_L and Q8_0 read about the same (0.07 to 0.09), so near the top this compari
 - Machines: two Snapdragon X1-26-100 boxes, 32 GB each, one quant at a time on each. Every quant's GGUF sha256 was
   checked against Hugging Face's.
 
+## Fast mode on a Qwen4 file
+
+`TORC_CPU_FAST=1` trades a little closeness for speed. On a Qwen4 file it also holds the matrices every written token
+reads in fewer bits (`TORC_RECIPE=fast`: the BF16 mixers in Q8_0, the head in Q6_K, the DeltaNet's q|k|v in Q5_K, its
+gate and attention's q in Q4_K), requantised in memory at load from the file's own weights.
+
+Our Q4_K_M file, CPU, one Snapdragon X1-26-100 box, the same text and scoring as above:
+
+| Setting | KL | PPL | A written token, ms | Load, s |
+|---|---|---|---|---|
+| Default | 0.157 | 9.96 | 43.9 | 40 |
+| Fast mode, `TORC_RECIPE=0` | 0.163 | 9.97 | 43.8 | 38 |
+| Fast mode | 0.162 | 9.92 | 37.2 | 48 |
+
+With the NPU on, through torc-server, the same file writes 27 tokens a second in fast mode against 23 with
+`TORC_RECIPE=0` after a short prompt, and 25 against 22 after 4,000 tokens; reading is unchanged. This is one text of
+2,047 positions, where a difference of 0.01 in KL is within what the choice of text moves; the recipe's matrices by
+themselves, each against the default, cost between nothing and 0.016 there. A file made with these types from the
+original weights and an importance matrix would lose less than requantising at load does; that file has not been made.
+
 ## Which weight types the NPU takes
 
 The Snapdragon NPU (Hexagon, through GenieX's ggml backend) gets each matrix in a type it can run. ToRc picks it in

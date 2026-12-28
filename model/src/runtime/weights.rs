@@ -226,7 +226,7 @@ pub fn unsupported_message(name: &str, ty: u32) -> String {
     )
 }
 
-fn type_name(ty: u32) -> String {
+pub(crate) fn type_name(ty: u32) -> String {
     let n = match ty {
         0 => "F32",
         1 => "F16",
@@ -441,21 +441,22 @@ pub(crate) fn fit_need(file: &File) -> (u64, Option<u64>) {
     (file.header.file_bytes.saturating_sub(table), total_phys().map(|_| fit_room().0))
 }
 
-/// The IQ3_S and IQ3_XXS nibble copies (repack::iq3_nibbles), when TORC_KLAY_IQ3 is unset: made only if what this
-/// machine touches, with the copies in place of those matrices, still fits the way the mapping is judged to (80% of
-/// the installed memory). A pipeline machine (pipe::own_layers) counts its own layers: their IQ3 matrices, and their
-/// share of the file plus 1 GB for the embeddings and the head, as the expert cache's budget does. The same file gives
-/// the same answer at any point of the load.
+/// The nibble copies of the IQ3_S matrices (repack::iq3_nibbles), and of the IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M and IQ3_XXS
+/// ones (iq2_nibbles, iq3xxs_nibbles), when their switches are unset: made only if what this machine touches, with the
+/// copies in place of those matrices, still fits the way the mapping is judged to (80% of the installed memory), the
+/// IQ3_S ones first. A pipeline machine (pipe::own_layers) counts its own layers: their matrices, and their share of
+/// the file plus 1 GB for the embeddings and the head, as the expert cache's budget does. The same file gives the same
+/// answer at any point of the load.
 #[cfg(target_arch = "aarch64")]
 struct Iq3Room {
-    /// the bytes of IQ3_S and IQ3_XXS matrices that would be copied (IQ3_XXS only under TORC_KLAY_IQ3=1)
+    /// the bytes of IQ3_S matrices that would be copied, how many more the copies take, and whether they fit
     s3: u64,
-    x3: u64,
-    /// the file has IQ3_XXS experts, left as they are (TORC_KLAY_IQ3 is not 1)
-    x3_off: bool,
-    /// how many more bytes the copies take than the matrices they stand in for
     extra: u64,
     room: bool,
+    /// the same for the other grid types, with the IQ3_S copies in place
+    s2: u64,
+    extra2: u64,
+    room2: bool,
     own: Option<(usize, usize)>,
 }
 
@@ -501,17 +502,31 @@ fn iq3_room(file: &File) -> Iq3Room {
             .map(|t| t.bytes)
             .sum()
     };
-    let (s3, x3) = (of(21, kernels::IQ3_S_BLOCK) + dense(21), of(18, kernels::IQ3_XXS_BLOCK) + dense(18));
-    // IQ3_XXS copies only when asked for (repack::iq3xxs_nibbles), so the room is judged on what will be made
-    let x3_off = x3 > 0 && !crate::repack::iq3xxs_nibbles();
-    let x3 = if x3_off { 0 } else { x3 };
-    let lb = kernels::neon::IQ3S_LAY_BLOCK as u64;
-    let grow = |bytes: u64, sb: usize| bytes * (lb - sb as u64) / sb as u64;
-    let extra = grow(s3, kernels::IQ3_S_BLOCK) + grow(x3, kernels::IQ3_XXS_BLOCK);
+    // (the bytes of type ty's matrices, sb bytes a block, and how many more their copies take, lb a block)
+    let copies = |ty: u32, sb: usize, lb: usize| -> (u64, u64) {
+        let b = of(ty, sb) + dense(ty);
+        (b, b / sb as u64 * (lb - sb) as u64)
+    };
+    use kernels::neon::{IQ2_LAY_BLOCK, IQ3S_LAY_BLOCK};
+    let (s3, extra) = copies(21, kernels::IQ3_S_BLOCK, IQ3S_LAY_BLOCK);
     // against the room the model itself was judged by at its load (ROOM), so the answer is one for the whole process
     let most = ROOM.get().copied().or_else(|| total_phys().map(|t| t / 10 * 8));
-    let room = most.is_some_and(|m| touched + extra <= m);
-    Iq3Room { s3, x3, x3_off, extra, room, own }
+    let fits = |extra: u64| most.is_some_and(|m| touched + extra <= m);
+    let room = fits(extra);
+    // the others, but for the ones switched off
+    let (mut s2, mut extra2) = (0, 0);
+    for ty in [16u32, 17, 22, 29, 18] {
+        let (set, lb) = match ty {
+            18 => (crate::repack::iq3_set(), IQ3S_LAY_BLOCK),
+            _ => (crate::repack::iq2_set(), IQ2_LAY_BLOCK),
+        };
+        if set != Some(false) {
+            let (b, e) = copies(ty, kernels::iqg_block_bytes(ty), lb);
+            (s2, extra2) = (s2 + b, extra2 + e);
+        }
+    }
+    let room2 = fits(extra2 + if crate::repack::iq3_set().unwrap_or(room) { extra } else { 0 });
+    Iq3Room { s3, extra, room, s2, extra2, room2, own }
 }
 
 impl Weights {
@@ -548,8 +563,9 @@ impl Weights {
         let streamed = cache && crate::switches::num_or_say::<u64>("TORC_CACHE_MB").is_some_and(|mb| mb > 0);
         // The n-gram table is left out of the count (ngram_table): a token reads a few of its rows, so its pages come
         // and go with use and it never has to be in memory whole. `whole`: the table fits as well, and is then
-        // warmed with the rest.
+        // warmed with the rest, unless TORC_NGRAM_RAM=0 asks for it to be left on the disk all the same.
         let table = ngram_table(&file);
+        let on_disk = table.is_some() && crate::switches::is("TORC_NGRAM_RAM", "0");
         // The process's first file only: a later one is a draft block's, its own small file or the main model's a
         // second time, and by then the model has taken the free memory
         static FIRST: AtomicBool = AtomicBool::new(true);
@@ -566,7 +582,7 @@ impl Weights {
         // Where laid-out copies are made, a table is only held with 4 GB to spare: the copies, the attention cache and
         // the draft block come on top
         let spare = if table.is_some() && crate::repack::klay_on() { 4 << 30 } else { 0 };
-        let whole = !streamed && map.len() as u64 + spare <= room;
+        let whole = !streamed && !on_disk && map.len() as u64 + spare <= room;
         // A pipeline machine (pipe::own_layers) reads its own layers' part of the file and no more, so that part is
         // what has to fit: the ranges a shard of those layers would hold (format::shard::ranges), without the table.
         let nl = file.blocks.iter().map(|b| b.layer + 1).max().unwrap_or(1).max(1) as usize;
@@ -614,9 +630,8 @@ impl Weights {
             // the IQ3 room rule first (iq3_room), so each layer's bytes count the nibble copies klay_group will make: a
             // reserved block is taken only by a batch of exactly its size
             let r = iq3_room(&file);
-            if r.s3 + r.x3 > 0 {
-                crate::repack::set_iq3_room(r.room);
-            }
+            crate::repack::set_iq3_room(r.room);
+            crate::repack::set_iq2_room(r.room2);
             // each layer's bytes, as klay_group will ask for them; a pipeline machine lays out its own layers only
             let needs: Vec<usize> = file
                 .experts
@@ -645,6 +660,7 @@ impl Weights {
                 );
             }
         }
+        let economy = cache && crate::npu_hc::held().is_some();
         // mapless: the expert cache will stream the experts from this file (the same test as the budget below), so the
         // mapping is dropped once the resident tensors are copied out (Flash Next's n-gram table, tens of GB read a row
         // a token, is not copied: rows.rs reads its rows from the file). TORC_MAPLESS=0 keeps the mapping. The GPU's
@@ -655,7 +671,8 @@ impl Weights {
             && file.expert_region.bytes > 0
             && match crate::switches::num_or_say::<u64>("TORC_CACHE_MB") {
                 Some(mb) => mb > 0,
-                None => !fits,
+                // economy mode's NPU holds its layers' experts: no cache beside it unless asked for
+                None => !fits && !economy,
             };
         let shard_file = std::path::Path::new(&format!("{path}.layers")).exists();
         let mapless = will_cache
@@ -668,6 +685,8 @@ impl Weights {
             _ if mapless => false,
             Some("0") => false,
             Some("1") | Some("wait") => true,
+            // economy mode: the NPU's layers are read once to upload them, and leave memory again (drop_layer)
+            _ if economy => false,
             // a second mapping of the main model's file is not warmed: either the first one shares its pages, or the
             // experts are in the cache already and the whole file would be read into memory beside them
             _ => fits && !again,
@@ -725,6 +744,10 @@ impl Weights {
             path: path.to_string(),
             direct: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
+        // TORC_RECIPE: the main model's chosen matrices requantised (recipe.rs), before anything else looks at them
+        if cache {
+            w.requantise()?;
+        }
         // a region hash of zero is not checked. A shard (`<model>.layers`, written by torc check --layers once every
         // tensor and pack it holds has passed its CRC) has holes in the region, so its hash cannot match, and it is not
         // checked here
@@ -784,7 +807,7 @@ impl Weights {
             // never more than the experts take: a bigger cache holds nothing more, and on large pages it would lock
             // memory away from the system for nothing (issue #15: 98304 MB for 68 GB of experts starved a 112 GB box)
             Some(mb) => (mb << 20).min(w.file.expert_region.bytes.max(2 << 30)),
-            None if !fits && w.file.expert_region.bytes > 0 => {
+            None if !fits && !economy && w.file.expert_region.bytes > 0 => {
                 let ple =
                     w.file.tensors.iter().find(|t| t.name == "per_layer_token_embd.weight").map_or(0, |t| t.bytes);
                 let res = w.file.resident.bytes - ple;
@@ -899,45 +922,47 @@ impl Weights {
         if crate::repack::klay_on() && w.cache.is_none() {
             w.klay = (0..w.file.experts.len()).map(|_| std::sync::OnceLock::new()).collect();
             eprintln!("klay: on, each layer's experts laid out at its first use");
-            // IQ3_S and IQ3_XXS as nibbles: the room rule (iq3_room), decided here or already at the large-page
+            // the grid types as nibbles: the room rule (iq3_room), decided here or already at the large-page
             // reservation, with the same answer
             #[cfg(target_arch = "aarch64")]
             {
-                let Iq3Room { s3, x3, x3_off, extra, room, own } = iq3_room(&w.file);
-                if x3_off {
-                    eprintln!("klay: IQ3_XXS experts as nibbles off (TORC_KLAY_IQ3=1 turns it on)");
-                }
-                if s3 + x3 > 0 {
-                    crate::repack::set_iq3_room(room);
-                    let kinds = match (s3 > 0, x3 > 0) {
-                        (true, true) => "IQ3_S and IQ3_XXS",
-                        (true, false) => "IQ3_S",
-                        _ => "IQ3_XXS",
-                    };
+                let r = iq3_room(&w.file);
+                crate::repack::set_iq3_room(r.room);
+                crate::repack::set_iq2_room(r.room2);
+                let on2 = crate::repack::iq2_nibbles() || crate::repack::iq3xxs_nibbles();
+                let kinds = [
+                    ("IQ3_S", r.s3, r.extra, r.room, crate::repack::iq3_nibbles()),
+                    ("IQ2 and IQ3_XXS", r.s2, r.extra2, r.room2, on2),
+                ];
+                for (kind, bytes, extra, room, on) in kinds.into_iter().filter(|k| k.1 > 0) {
                     eprintln!(
-                        "klay: {kinds} as nibbles {} ({} MB more than the {} MB of {kinds}{}{})",
-                        if crate::repack::iq3_nibbles() { "on" } else { "off" },
+                        "klay: {kind} as nibbles {} ({} MB more than the {} MB of {kind}{}{})",
+                        if on { "on" } else { "off" },
                         extra >> 20,
-                        (s3 + x3) >> 20,
-                        own.map_or(String::new(), |(a, b)| format!(" in layers {a}-{b}")),
+                        bytes >> 20,
+                        r.own.map_or(String::new(), |(a, b)| format!(" in layers {a}-{b}")),
                         if room { "" } else { "; no room for it" }
                     );
                 }
             }
         }
-        // TORC_KLAY_HEAD=1: a Q6_K output head is laid out like the experts' Q6_K (repack.rs, q6_lay4; the same size
-        // again), so its products go through q6_lay_matmul for 1-3 vectors and gemm_q6_lay from 4 (moe.rs use_q6m),
-        // with the same bits
+        // a Q6_K output head is laid out like the experts' Q6_K (repack.rs, q6_lay4; the same size, and the mapped
+        // pages are handed back), so its products go through q6_lay_matmul for one vector and gemm_q6_lay from 2
+        // (moe.rs form_of), with the same bits: every token of a pass with drafts has its row of logits. Not for a
+        // draft file's own mapping (`cache` is false there). TORC_KLAY_HEAD=0 leaves it out
         #[cfg(target_arch = "aarch64")]
-        if crate::repack::klay_on()
+        if cache
+            && w.cache.is_none()
+            && crate::repack::klay_on()
             && crate::repack::klay_type_on(14)
-            && crate::switches::on("TORC_KLAY_HEAD")
+            && !crate::switches::is("TORC_KLAY_HEAD", "0")
             && let Ok(t) = w.head()
         {
             let (cols, rows) = t.shape();
             if t.t.ty == 14 && rows % 4 == 0 {
                 let t0 = std::time::Instant::now();
                 let b = crate::repack::register_many_klay(&[(t.data, rows, cols, 14)]);
+                drop_pages(t.data);
                 eprintln!("klay: the head laid out, {} MB in {:.1} s", b >> 20, t0.elapsed().as_secs_f64());
             }
         }
@@ -1006,8 +1031,57 @@ impl Weights {
         }
         if !mapless {
             check(&w)?;
+            // economy mode: what the hash has just read into the working set makes room for the NPU's copies; the CPU
+            // reads what it needs again
+            #[cfg(target_arch = "aarch64")]
+            if economy {
+                drop_pages(w.resident());
+            }
         }
         Ok(w)
+    }
+
+    /// TORC_RECIPE: puts the requantised copies of the matrices it names in the file's place (recipe.rs).
+    fn requantise(&mut self) -> Result<()> {
+        let t0 = std::time::Instant::now();
+        let mut done = Vec::new();
+        for (i, ty) in crate::recipe::plan(&self.file.tensors)? {
+            let name = self.file.tensors[i].name.clone();
+            let t = self.need(&name)?;
+            let ((cols, rows), from, was) = (t.shape(), t.t.ty, t.data.len() as u64);
+            let new = Owned::copy(&crate::recipe::requant(from, t.data, cols, rows, ty));
+            #[cfg(target_arch = "aarch64")]
+            if !self.own.contains_key(&i) {
+                drop_pages(t.data);
+            }
+            let bytes = new.len as u64;
+            self.own.insert(i, new);
+            (self.file.tensors[i].ty, self.file.tensors[i].bytes) = (ty, bytes);
+            done.push((name, from, ty, was, bytes));
+        }
+        if !done.is_empty() {
+            crate::recipe::report(&done, t0.elapsed().as_secs_f64());
+        }
+        Ok(())
+    }
+
+    /// Takes layer l's mapped pages (its tensors, and its routed experts in record g) out of the working set, once
+    /// economy mode's NPU has its copy of them. Read again they come back; nothing changes a byte.
+    pub fn drop_layer(&self, l: u32, g: u32) {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(m) = &self.map {
+            let pre = format!("blk.{l}.");
+            for t in self.file.tensors.iter().filter(|t| t.name.starts_with(&pre)) {
+                self.tensor(&t.name).iter().for_each(|r| drop_pages(r.data));
+            }
+            let (x, at) = (self.layer_experts(g), self.file.expert_region.offset);
+            for e in 0..x.n_expert {
+                let a = (at + x.pack_at(e)) as usize;
+                drop_pages(&m[a..a + x.pack.bytes as usize]);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = (l, g);
     }
 
     /// The mapping, for the paths that only run with it alive (no expert cache, so never mapless).
@@ -1209,7 +1283,15 @@ impl Weights {
         let mut mats = Vec::new();
         for t in &self.file.tensors {
             let kind = crate::repack::klay_type_on(t.ty) && (t.ty == 11 || *ALL);
-            if !kind || !(t.name.starts_with("blk.") || t.ty == 11 && t.name == "output.weight") {
+            // (and TORC_RECIPE's head, so that its time is what a K-quant head can do; a Q6_K one is laid out at the
+            // load already, and is not laid out a second time here)
+            let head = t.name == "output.weight" && (t.ty == 11 || (crate::recipe::on() && t.ty != 14));
+            if !kind || !(t.name.starts_with("blk.") || head) {
+                continue;
+            }
+            // economy mode's NPU has its own copy
+            let layer = t.name.strip_prefix("blk.").and_then(|r| r.split('.').next()?.parse().ok());
+            if layer.is_some_and(crate::npu_hc::holds) {
                 continue;
             }
             if let Some(r) = self.tensor(&t.name) {
@@ -1234,7 +1316,7 @@ impl Weights {
         let own = crate::pipe::own_layers(nl);
         for g in 0..self.klay.len() as u32 {
             let layer = self.file.experts[g as usize].layer as usize;
-            if own.is_none_or(|(a, b)| (a..b).contains(&layer)) {
+            if own.is_none_or(|(a, b)| (a..b).contains(&layer)) && !crate::npu_hc::holds(layer) {
                 self.klay_group(g)?;
             }
         }

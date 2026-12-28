@@ -1,5 +1,6 @@
-//! layer_tests.rs - the layer graphs (rec.rs with its mixes, and att.rs) on the fake NPU: what is left when one throws,
-//! is never answered, gets no memory or cannot be queued. The numbers a layer makes are the chip's to check.
+//! layer_tests.rs - the layer graphs (rec.rs with its mixes, att.rs and front.rs) on the fake NPU: what is left when
+//! one throws, is never answered, gets no memory or cannot be queued. The numbers a layer makes are the chip's to
+//! check.
 
 use super::super::fake::{self, Act, Dsp, MADE};
 use super::tests::some;
@@ -263,6 +264,20 @@ fn a_layer_with_a_wrong_tile_is_run_again() {
         assert_eq!(d.count("queue"), runs);
         assert!(l.r.conv.iter().chain(&l.r.res).all(|&v| v == MADE));
     }
+    // in the arena too, where both runs read the streams that went in and write to the other place
+    const ROOM: usize = 64;
+    let base = p.arena(5 * ROOM * 4).unwrap();
+    // SAFETY (both): five places of ROOM floats in the arena, which stays as long as p
+    let there = [0, 1, 2, 3, 4].map(|i| unsafe { base.add(i * ROOM) });
+    let place = |i: usize| unsafe { std::slice::from_raw_parts_mut(there[i], N * HC * DM) };
+    let went_in = some(N * HC * DM, 10);
+    place(0).copy_from_slice(&went_in);
+    l.there = Some(there);
+    l.cpu = Some(a_tile_off);
+    assert!(l.begin(&mut p) && p.rec_finish());
+    assert_eq!((d.count("queue"), &place(0)[..]), (runs + 2, &went_in[..]));
+    assert!(place(1).iter().all(|&v| v == MADE));
+    l.there = None;
     // a second run with no answer: nothing of the first is written
     let d = fake::dsp(&[Act::Done, Act::Silent]);
     let mut p = npu(d);
@@ -403,6 +418,114 @@ fn an_exception_on_the_way_to_or_from_a_layer_graph_is_caught() {
             drop(p);
             assert_eq!((d.count("close"), fake::contexts()), (1, 0), "{what}");
         });
+    }
+}
+
+/// An attention layer's front over the streams at `res`.
+struct Front {
+    norm: Vec<f32>,
+    inj: Vec<f32>,
+    y: [Vec<f32>; 5],
+    /// the CPU's product that q is checked with
+    cpu: Option<fn(&CpuMul, &[f32], &mut [f32])>,
+}
+
+impl Front {
+    /// The matrices of its products: the third is narrow, so it is on the NPU wide.
+    const W: [i32; 5] = [0, 1, 2, SHARED[0], ROUTER];
+
+    fn new() -> Front {
+        let y = Front::W.map(|w| vec![9.0; N * WEIGHTS[w as usize].0]);
+        Front { norm: some(HC * DM, 6), inj: some(N * HC, 12), y, cpu: None }
+    }
+
+    /// `there`: where the first product goes instead; without `last` the last one is not wanted.
+    fn begin(&mut self, p: &mut Npu, res: *const f32, there: Option<*mut f32>, last: bool) -> bool {
+        let m0 = MixSpec { down: 5, up: 6, inj: 7, norm: self.norm.as_ptr() };
+        let mut w = Front::W;
+        if !last {
+            w[4] = -1;
+        }
+        let cpu = self.cpu.map(|mul| CpuMul { ty: 0, w: std::ptr::null(), bytes: 0, rows: CHANNELS, cols: DM, mul });
+        let s = FrontSpec { m0, w, dm: DM, hc: HC, eps: 1e-6, cpu };
+        let mut y = self.y.each_mut().map(|y| y.as_mut_ptr());
+        y[0] = there.unwrap_or(y[0]);
+        // SAFETY: every buffer holds its rows and outlives the finish
+        unsafe { p.front_begin(&s, &FrontIo { n: N, res, inj0: self.inj.as_mut_ptr(), y }) }
+    }
+}
+
+#[test]
+fn a_front_gives_its_products_and_leaves_the_streams() {
+    let d = fake::dsp(&[]);
+    let mut p = npu(d);
+    let (mut f, res) = (Front::new(), some(N * HC * DM, 10));
+    let inj = f.inj.clone();
+    assert!(f.begin(&mut p, res.as_ptr(), None, false) && f.inj == inj);
+    // (its end is heard of some time after it was started)
+    while !p.ready() {
+        std::thread::yield_now();
+    }
+    assert!(p.rec_finish() && f.inj != inj);
+    assert_eq!(f.y[4], vec![9.0; N * EXPERTS], "not wanted");
+    // each product's own rows: the mixer's output is MADE throughout
+    let product = |w: usize| {
+        let rows: Vec<f32> =
+            some(WEIGHTS[w].0 * DM, w).chunks_exact(DM).map(|r| r.iter().map(|v| v * MADE).sum()).collect();
+        rows.repeat(N)
+    };
+    let all = |f: &Front, n: usize| (0..n).all(|i| f.y[i] == product(Front::W[i] as usize));
+    assert!(all(&f, 4));
+    // in the arena the streams are read, and a product is written, where they are
+    let base = p.arena((N * HC * DM + 32 + N * CHANNELS) * 4).unwrap();
+    // SAFETY: two places in the arena, which stays as long as p
+    let big = unsafe {
+        std::ptr::copy_nonoverlapping(res.as_ptr(), base, res.len());
+        base.add(res.len().next_multiple_of(32))
+    };
+    let (first, sets) = (f.y[0].clone(), d.count("set"));
+    f.y[0].fill(9.0);
+    assert!(f.begin(&mut p, base, Some(big), true) && p.rec_finish());
+    assert_eq!((d.count("set"), &f.y[0]), (sets, &vec![9.0; first.len()]));
+    // SAFETY: as above
+    assert_eq!(unsafe { std::slice::from_raw_parts(big, first.len()) }, first);
+    f.y[0] = first;
+    assert!(all(&f, 5) && p.broken().is_none());
+    // a q that the CPU's rows do not fit is made again, with the same outputs
+    let runs = d.count("queue");
+    f.cpu = Some(a_tile_off);
+    assert!(f.begin(&mut p, base, None, true) && p.rec_finish() && all(&f, 5));
+    assert_eq!(d.count("queue"), runs + 2);
+    drop(p);
+    assert_eq!((d.count("close"), fake::contexts()), (1, 0));
+}
+
+#[test]
+fn a_front_that_fails_leaves_the_streams_and_the_inject() {
+    let faults = vec![("silent", Act::Silent), ("abort", Act::Abort), ("refused", Act::Done), ("full", Act::Done)];
+    #[cfg(npu_guard)]
+    let faults = {
+        let throws = ["wait", "set", "reserve", "queue", "get"];
+        [faults, throws.map(|w| (w, if w == "wait" { Act::Throw } else { Act::Done })).to_vec()].concat()
+    };
+    for (what, act) in faults {
+        let d = fake::dsp(&[act]);
+        let mut p = npu(d);
+        let (mut f, res) = (Front::new(), some(N * HC * DM, 10));
+        // (its table is there, so that what throws is the graph's)
+        // SAFETY: the table lives as long as p
+        assert!(unsafe { p.konst(f.norm.as_ptr(), [DM as i64, HC as i64, 1, 1]) }.is_some());
+        let inj = f.inj.clone();
+        *d.refuse.lock().unwrap() = (what == "refused") as i32;
+        *d.full.lock().unwrap() = what == "full";
+        #[cfg(npu_guard)]
+        if matches!(what, "set" | "reserve" | "queue" | "get") {
+            fake::throws(what);
+        }
+        assert!(!(f.begin(&mut p, res.as_ptr(), None, true) && p.rec_finish()), "{what}");
+        assert!(f.inj == inj && !p.busy && p.rec_pend.is_none(), "{what}");
+        // a refusal is not a fault of the NPU's
+        assert_eq!(p.broken().is_none(), matches!(what, "refused" | "full"), "{what}");
     }
 }
 
