@@ -66,6 +66,473 @@ use format::{Result, err};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+#[cfg(torc_rdma)]
+mod pipe_rdma {
+    use core::ffi::{c_char, c_int};
+    use std::io::{self, ErrorKind, Read, Write};
+    use std::net::TcpStream;
+    use std::os::unix::io::AsRawFd;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, Weak};
+    use std::time::{Duration, Instant};
+
+    const MAX_RAILS: usize = 4;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RailInfo {
+        qpn: u32,
+        psn: u32,
+        lid: u16,
+        mtu: u16,
+        rkey: [u32; 2],
+        rx_addr: [u64; 2],
+        gid: [u8; 16],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Handshake {
+        magic: u32,
+        n_rails: u32,
+        rails: [RailInfo; MAX_RAILS],
+    }
+
+    #[repr(C)]
+    struct RdmaCtx {
+        _opaque: [u8; 0],
+    }
+
+    unsafe extern "C" {
+        fn torc_rdma_open(
+            dev_filter: *const c_char,
+            local_ipv4: *const c_char,
+            max_rails: c_int,
+            max_chunk: u32,
+            decode_dual: c_int,
+            local_hs: *mut Handshake,
+        ) -> *mut RdmaCtx;
+        fn torc_rdma_connect(ctx: *mut RdmaCtx, remote_hs: *const Handshake) -> c_int;
+        fn torc_rdma_tx_slot(ctx: *mut RdmaCtx, slot: u32) -> *mut u8;
+        fn torc_rdma_rx_slot(ctx: *mut RdmaCtx, slot: u32) -> *mut u8;
+        fn torc_rdma_slot_size() -> u32;
+        fn torc_rdma_rail_name(ctx: *const RdmaCtx, rail: c_int) -> *const c_char;
+        fn torc_rdma_post_write_imm_at(
+            ctx: *mut RdmaCtx,
+            slot: u32,
+            offset: u32,
+            bytes: u32,
+            imm_data: u32,
+            rail_sel: u32,
+        ) -> c_int;
+        fn torc_rdma_expected_mask(ctx: *const RdmaCtx, rail_sel: u32, bytes: u32) -> c_int;
+        fn torc_rdma_post_ack_imm(ctx: *mut RdmaCtx, imm_data: u32) -> c_int;
+        fn torc_rdma_poll_rcq_any(ctx: *mut RdmaCtx, out_rail: *mut c_int, out_imm: *mut u32) -> c_int;
+        fn torc_rdma_tcp_dead(tcp_fd: c_int) -> c_int;
+        fn torc_rdma_quiesce(ctx: *mut RdmaCtx);
+        fn torc_rdma_close(ctx: *mut RdmaCtx);
+    }
+
+    /// Partition the 2 x 16 MiB RDMA MR buffers into 8 x 4 MiB ring sub-slots (zero extra MRs)
+    /// so pipelined `control_later` (OP_COMMIT + OP_BEGIN) and verify replies never exhaust credits.
+    const SUBS_PER_SLOT: usize = 4;
+    const N_RING: usize = 2 * SUBS_PER_SLOT;
+    const ACK_BIT: u32 = 0x8000_0000;
+    const RING_SHIFT: u32 = 28;
+    const RING_MASK: u32 = 0x7;
+    const LEN_MASK: u32 = 0x003F_FFFF;
+
+    struct StreamState {
+        tx_credits: [bool; N_RING],
+        rx_partial: [u32; N_RING],
+        rx_len: [usize; N_RING],
+        rx_done: [Option<usize>; N_RING],
+        rx_next_ring: usize,
+        poller_active: bool,
+        eof: bool,
+        err: Option<String>,
+    }
+
+    struct RxBuf {
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    pub struct PipeRdma {
+        ctx: *mut RdmaCtx,
+        ring_bytes: usize,
+        tcp_fd: c_int,
+        closed: AtomicBool,
+        tx_lock: Mutex<usize>,
+        tx_seq: AtomicU32,
+        rx_ack_seq: AtomicU32,
+        qp_post_lock: Mutex<()>,
+        rx_buf: Mutex<RxBuf>,
+        state: Mutex<StreamState>,
+        cv: Condvar,
+    }
+
+    // SAFETY: ctx is synchronized via qp_post_lock (SQ/SCQ) and poller_active (RCQ/RQ).
+    unsafe impl Send for PipeRdma {}
+    unsafe impl Sync for PipeRdma {}
+
+    static OPEN_RDMA: Mutex<Vec<Weak<PipeRdma>>> = Mutex::new(Vec::new());
+
+    pub fn close_all() {
+        let mut g = OPEN_RDMA.lock().unwrap_or_else(|p| p.into_inner());
+        g.retain(|w| {
+            if let Some(r) = w.upgrade() {
+                r.close();
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    impl PipeRdma {
+        pub fn close(&self) {
+            if !self.closed.swap(true, Ordering::AcqRel) {
+                // SAFETY: transitioning QP to ERR is idempotent and stops in-flight DMA.
+                unsafe { torc_rdma_quiesce(self.ctx) };
+                let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                g.eof = true;
+                self.cv.notify_all();
+            }
+        }
+
+        fn poll_until<F, T>(&self, timeout: Option<Duration>, mut check: F) -> io::Result<T>
+        where
+            F: FnMut(&mut StreamState) -> Option<T>,
+        {
+            let deadline = timeout.map(|d| Instant::now() + d);
+            let mut idle_batches: u32 = 0;
+            loop {
+                let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(v) = check(&mut g) {
+                    return Ok(v);
+                }
+                if g.eof || self.closed.load(Ordering::Acquire) {
+                    return Err(io::Error::new(ErrorKind::UnexpectedEof, "pipe rdma peer closed"));
+                }
+                if let Some(ref e) = g.err {
+                    return Err(io::Error::other(e.clone()));
+                }
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(io::Error::new(ErrorKind::TimedOut, "pipe rdma timed out"));
+                }
+                if !g.poller_active {
+                    g.poller_active = true;
+                    drop(g);
+                    // Tight-spin poll RCQ in short batches (zero syscall during active decode)
+                    let mut got = [(0i32, 0u32); 8];
+                    let mut ngot = 0usize;
+                    let mut poll_err: i32 = 0;
+                    let spins: u32 = if idle_batches < 100 { 32_768 } else { 512 };
+                    for _ in 0..spins {
+                        if self.closed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut rail: c_int = 0;
+                        let mut imm: u32 = 0;
+                        // SAFETY: poller_active guarantees exclusive access to RCQs on ctx.
+                        let rc = unsafe { torc_rdma_poll_rcq_any(self.ctx, &mut rail, &mut imm) };
+                        if rc < 0 {
+                            poll_err = rc;
+                            break;
+                        }
+                        if rc == 1 {
+                            got[ngot] = (rail, imm);
+                            ngot += 1;
+                            // Drain any simultaneously ready completions on sibling rails
+                            while ngot < got.len() {
+                                let rc2 = unsafe { torc_rdma_poll_rcq_any(self.ctx, &mut rail, &mut imm) };
+                                if rc2 < 0 {
+                                    poll_err = rc2;
+                                    break;
+                                }
+                                if rc2 == 0 {
+                                    break;
+                                }
+                                got[ngot] = (rail, imm);
+                                ngot += 1;
+                            }
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    for &(rail, imm) in &got[..ngot] {
+                        let ring = ((imm >> RING_SHIFT) & RING_MASK) as usize;
+                        if (imm & ACK_BIT) != 0 {
+                            g.tx_credits[ring] = true;
+                        } else {
+                            let len = ((imm & LEN_MASK) as usize) + 1;
+                            // SAFETY: ctx is valid; returns expected rail bitmask for (ring, len).
+                            let expect = unsafe { torc_rdma_expected_mask(self.ctx, ring as u32, len as u32) };
+                            if expect <= 0 {
+                                g.err = Some(format!("pipe rdma bad chunk len {len}"));
+                            } else {
+                                g.rx_partial[ring] |= 1u32 << (rail as u32);
+                                g.rx_len[ring] = len;
+                                if g.rx_partial[ring] == (expect as u32) {
+                                    g.rx_partial[ring] = 0;
+                                    g.rx_done[ring] = Some(len);
+                                }
+                            }
+                        }
+                    }
+                    if poll_err < 0 && g.err.is_none() {
+                        if self.closed.load(Ordering::Acquire) {
+                            g.eof = true;
+                        } else {
+                            g.err = Some(format!("pipe rdma poll_rcq failed: {poll_err}"));
+                        }
+                    }
+                    g.poller_active = false;
+                    self.cv.notify_all();
+                    if ngot > 0 {
+                        idle_batches = 0;
+                        continue;
+                    }
+                    idle_batches = idle_batches.saturating_add(1);
+                    if idle_batches >= 100 {
+                        // SAFETY: tcp_fd is kept open for the lifetime of Conn.
+                        if unsafe { torc_rdma_tcp_dead(self.tcp_fd) } != 0 {
+                            g.eof = true;
+                            self.cv.notify_all();
+                            continue;
+                        }
+                        drop(g);
+                        let sleep_us = if idle_batches > 2000 { 500 } else { 50 };
+                        std::thread::sleep(Duration::from_micros(sleep_us));
+                    }
+                } else {
+                    let wait = match deadline {
+                        Some(dl) => dl.saturating_duration_since(Instant::now()).min(Duration::from_millis(5)),
+                        None => Duration::from_millis(5),
+                    };
+                    let _ = self.cv.wait_timeout(g, wait);
+                }
+            }
+        }
+
+        pub fn write_all(&self, mut data: &[u8], timeout: Option<Duration>) -> io::Result<()> {
+            let mut next_ring = self.tx_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let max_data = self.ring_bytes - 64;
+            while !data.is_empty() {
+                let take = data.len().min(max_data);
+                let ring = *next_ring;
+                let slot = (ring / SUBS_PER_SLOT) as u32;
+                let offset = ((ring % SUBS_PER_SLOT) * self.ring_bytes) as u32;
+                self.poll_until(timeout, |g| {
+                    if g.tx_credits[ring] {
+                        g.tx_credits[ring] = false;
+                        Some(())
+                    } else {
+                        None
+                    }
+                })?;
+                // SAFETY: tx_credits[ring] guarantees peer finished reading rx_buf[slot]+offset;
+                // tx_lock serializes local writers.
+                unsafe {
+                    let dst = torc_rdma_tx_slot(self.ctx, slot).add(offset as usize);
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), dst, take);
+                }
+                let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed) & 0x3F;
+                let imm = ((ring as u32) << RING_SHIFT) | (seq << 22) | ((take as u32) - 1);
+                {
+                    let _qp = self.qp_post_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    // SAFETY: valid ctx, slot, offset, and take <= max_data < ring_bytes.
+                    let mask =
+                        unsafe { torc_rdma_post_write_imm_at(self.ctx, slot, offset, take as u32, imm, ring as u32) };
+                    if mask <= 0 {
+                        return Err(io::Error::other(format!("pipe rdma post_write_imm_at failed: {mask}")));
+                    }
+                }
+                *next_ring = (ring + 1) % N_RING;
+                data = &data[take..];
+            }
+            Ok(())
+        }
+
+        pub fn read(&self, out: &mut [u8], timeout: Option<Duration>) -> io::Result<usize> {
+            if out.is_empty() {
+                return Ok(0);
+            }
+            let mut rx = self.rx_buf.lock().unwrap_or_else(|p| p.into_inner());
+            if rx.pos < rx.buf.len() {
+                let avail = rx.buf.len() - rx.pos;
+                let take = avail.min(out.len());
+                out[..take].copy_from_slice(&rx.buf[rx.pos..rx.pos + take]);
+                rx.pos += take;
+                if rx.pos == rx.buf.len() {
+                    rx.buf.clear();
+                    rx.pos = 0;
+                }
+                return Ok(take);
+            }
+            let (ring, len) = self.poll_until(timeout, |g| {
+                let r = g.rx_next_ring;
+                if let Some(l) = g.rx_done[r].take() {
+                    g.rx_next_ring = (r + 1) % N_RING;
+                    Some((r, l))
+                } else {
+                    None
+                }
+            })?;
+            let slot = (ring / SUBS_PER_SLOT) as u32;
+            let offset = (ring % SUBS_PER_SLOT) * self.ring_bytes;
+            // SAFETY: peer holds no credit for `ring` until we send ACK below.
+            let src = unsafe { core::slice::from_raw_parts(torc_rdma_rx_slot(self.ctx, slot).add(offset), len) };
+            let take = len.min(out.len());
+            out[..take].copy_from_slice(&src[..take]);
+            if len > take {
+                rx.buf.clear();
+                rx.buf.extend_from_slice(&src[take..len]);
+                rx.pos = 0;
+            }
+            let ack_seq = self.rx_ack_seq.fetch_add(1, Ordering::Relaxed) & 0x0FFF_FFFF;
+            let ack_imm = ACK_BIT | ((ring as u32) << RING_SHIFT) | ack_seq;
+            {
+                let _qp = self.qp_post_lock.lock().unwrap_or_else(|p| p.into_inner());
+                // SAFETY: valid ctx; writes 4 bytes to reserved slot-0 tail [SLOT_SIZE-64..SLOT_SIZE-60).
+                let rc = unsafe { torc_rdma_post_ack_imm(self.ctx, ack_imm) };
+                if rc < 0 {
+                    return Err(io::Error::other(format!("pipe rdma post_ack_imm failed: {rc}")));
+                }
+            }
+            Ok(take)
+        }
+    }
+
+    impl Drop for PipeRdma {
+        fn drop(&mut self) {
+            if !self.ctx.is_null() {
+                // SAFETY: ctx was returned by torc_rdma_open and is dropped once when the final Arc drops.
+                unsafe { torc_rdma_close(self.ctx) };
+                self.ctx = core::ptr::null_mut();
+            }
+        }
+    }
+
+    pub fn negotiate(tcp: &mut TcpStream, is_client: bool) -> std::result::Result<Arc<PipeRdma>, String> {
+        let dev = crate::switches::get("TORC_RDMA_DEV").unwrap_or_default();
+        let ip = crate::switches::get("TORC_RDMA_IP").unwrap_or_default();
+        let chunk = crate::switches::num::<u32>("TORC_RDMA_CHUNK").unwrap_or(256 * 1024);
+        let rails = crate::switches::num::<c_int>("TORC_RDMA_RAILS").unwrap_or(4);
+        let decode_dual = crate::switches::get("TORC_RDMA_DECODE_DUAL").is_none_or(|v| v != "0");
+
+        let dev_c = std::ffi::CString::new(dev.as_str()).unwrap();
+        let ip_c = std::ffi::CString::new(ip.as_str()).unwrap();
+        let mut local_hs = Handshake::default();
+        // SAFETY: valid C strings and handshake output pointer.
+        let ctx = unsafe {
+            torc_rdma_open(dev_c.as_ptr(), ip_c.as_ptr(), rails, chunk, c_int::from(decode_dual), &mut local_hs)
+        };
+
+        let hs_size = core::mem::size_of::<Handshake>();
+        let mut local_bytes = vec![0u8; hs_size];
+        // SAFETY: Handshake is repr(C) POD.
+        unsafe {
+            core::ptr::copy_nonoverlapping((&raw const local_hs).cast::<u8>(), local_bytes.as_mut_ptr(), hs_size);
+        }
+        let mut remote_bytes = vec![0u8; hs_size];
+        let io_err = |what: &str, e: io::Error| {
+            if !ctx.is_null() {
+                unsafe { torc_rdma_close(ctx) };
+            }
+            format!("pipe rdma {what}: {e}")
+        };
+        if is_client {
+            tcp.write_all(&local_bytes).map_err(|e| io_err("hs write", e))?;
+            tcp.read_exact(&mut remote_bytes).map_err(|e| io_err("hs read", e))?;
+        } else {
+            tcp.read_exact(&mut remote_bytes).map_err(|e| io_err("hs read", e))?;
+            tcp.write_all(&local_bytes).map_err(|e| io_err("hs write", e))?;
+        }
+        let mut remote_hs = Handshake::default();
+        // SAFETY: Handshake is repr(C) POD.
+        unsafe {
+            core::ptr::copy_nonoverlapping(remote_bytes.as_ptr(), (&raw mut remote_hs).cast::<u8>(), hs_size);
+        }
+        if ctx.is_null() || remote_hs.n_rails == 0 {
+            if !ctx.is_null() {
+                unsafe { torc_rdma_close(ctx) };
+            }
+            return Err("RDMA device missing on local or remote host (check ulimit -l and usb4_rdma*)".into());
+        }
+        // SAFETY: ctx valid and remote_hs populated.
+        let active = unsafe { torc_rdma_connect(ctx, &remote_hs) };
+        if active <= 0 {
+            unsafe { torc_rdma_close(ctx) };
+            return Err(format!("torc_rdma_connect failed with code {active}"));
+        }
+        // TCP RTS barrier before first RDMA write
+        let sync = [0xA5u8; 4];
+        let mut ack = [0u8; 4];
+        if is_client {
+            tcp.write_all(&sync).map_err(|e| io_err("rts sync write", e))?;
+            tcp.read_exact(&mut ack).map_err(|e| io_err("rts sync read", e))?;
+        } else {
+            tcp.read_exact(&mut ack).map_err(|e| io_err("rts sync read", e))?;
+            tcp.write_all(&sync).map_err(|e| io_err("rts sync write", e))?;
+        }
+        let mut names = Vec::new();
+        for ri in 0..active {
+            // SAFETY: valid rail index.
+            let p = unsafe { torc_rdma_rail_name(ctx, ri) };
+            names.push(unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned());
+        }
+        let slot_bytes = unsafe { torc_rdma_slot_size() } as usize;
+        let ring_bytes = slot_bytes / SUBS_PER_SLOT;
+        eprintln!(
+            "two boxes (pipeline): RDMA active ({active} rail(s): {}, chunk {chunk} B, ring {}x{} MiB, decode_dual={})",
+            names.join(","),
+            N_RING,
+            ring_bytes / (1024 * 1024),
+            decode_dual as u8
+        );
+        let rdma = Arc::new(PipeRdma {
+            ctx,
+            ring_bytes,
+            tcp_fd: tcp.as_raw_fd(),
+            closed: AtomicBool::new(false),
+            tx_lock: Mutex::new(0),
+            tx_seq: AtomicU32::new(1),
+            rx_ack_seq: AtomicU32::new(1),
+            qp_post_lock: Mutex::new(()),
+            rx_buf: Mutex::new(RxBuf { buf: Vec::new(), pos: 0 }),
+            state: Mutex::new(StreamState {
+                tx_credits: [true; N_RING],
+                rx_partial: [0; N_RING],
+                rx_len: [0; N_RING],
+                rx_done: [None; N_RING],
+                rx_next_ring: 0,
+                poller_active: false,
+                eof: false,
+                err: None,
+            }),
+            cv: Condvar::new(),
+        });
+        OPEN_RDMA.lock().unwrap_or_else(|p| p.into_inner()).push(Arc::downgrade(&rdma));
+        Ok(rdma)
+    }
+}
+
+/// Returns `(want_rdma, force_rdma)` from `TORC_PIPE_RDMA` (default off).
+fn pipe_rdma_mode() -> (bool, bool) {
+    match crate::switches::get("TORC_PIPE_RDMA").as_deref() {
+        Some("1" | "on" | "true") => (true, true),
+        Some("auto") => (true, false),
+        _ => (false, false),
+    }
+}
+
+/// In the hello's version word: the main machine requests a post-hello RDMA stream upgrade (TORC_PIPE_RDMA).
+const RDMA_BIT: u32 = 1 << 30;
 
 const MAGIC: u32 = 0x3150_5054;
 /// A request whose rows come with their rope planes ("TPV1", protocol 16): four u32s a row, between its tokens and its
@@ -236,8 +703,19 @@ fn connect(a: &str, resume: bool, lane: usize) -> std::result::Result<Conn, (boo
     let _ = s.set_nodelay(true);
     keepalive(&s);
     let Some(&(id, ctx, _)) = IDENT.get() else { return Ok(Conn::new(s)) };
+    let (want_rdma, force_rdma) = pipe_rdma_mode();
+    #[cfg(not(torc_rdma))]
+    if force_rdma {
+        return Err((false, "TORC_PIPE_RDMA=1 requested, but this binary was built without libibverbs".into()));
+    }
+    #[cfg(torc_rdma)]
+    let offer_rdma = want_rdma;
+    #[cfg(not(torc_rdma))]
+    let offer_rdma = false;
+    let _ = (want_rdma, force_rdma);
     let mut b = Vec::with_capacity(20);
-    let word = VERSION | (lane as u32) << LANE_SHIFT | if resume { RESUME } else { 0 };
+    let word =
+        VERSION | (lane as u32) << LANE_SHIFT | if resume { RESUME } else { 0 } | if offer_rdma { RDMA_BIT } else { 0 };
     for v in [HELLO, word, id as u32, (id >> 32) as u32, ctx] {
         b.extend(v.to_le_bytes());
     }
@@ -272,12 +750,32 @@ fn connect(a: &str, resume: bool, lane: usize) -> std::result::Result<Conn, (boo
     for v in &mut hw {
         *v = read_u32(&mut s).map_err(|e| (false, format!("no answer from the worker at {a}: {e}")))?;
     }
-    *WORKER_HW.lock().unwrap_or_else(|p| p.into_inner()) = Some((hw[0] as u64 | (hw[1] as u64) << 32, hw[2] != 0));
+    *WORKER_HW.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some((hw[0] as u64 | (hw[1] as u64) << 32, (hw[2] & 1) != 0));
     if wctx < ctx {
         eprintln!("two boxes (pipeline): the worker's context is {wctx}, ours {ctx}: longer chats will fail there");
     }
     // the frames are counted from here (Conn): the hello and its answer are not
     let mut s = Conn::new(s);
+    #[cfg(torc_rdma)]
+    if offer_rdma {
+        let worker_rdma = (hw[2] & 2) != 0;
+        if worker_rdma {
+            match pipe_rdma::negotiate(&mut s.s, true) {
+                Ok(r) => s.rdma = Some(r),
+                Err(e) if force_rdma => return Err((false, format!("RDMA setup with {a} failed: {e}"))),
+                Err(e) => eprintln!("two boxes (pipeline): RDMA setup failed ({e}); continuing over TCP"),
+            }
+        } else if force_rdma {
+            return Err((
+                false,
+                format!(
+                    "TORC_PIPE_RDMA=1 requested, but the worker at {a} did not enable RDMA \
+                     (set TORC_PIPE_RDMA=1 on both hosts)"
+                ),
+            ));
+        }
+    }
     if crate::switches::on("TORC_PIPE_TUNED") {
         let v = pair_values();
         if v != [NONE; 3] {
@@ -961,6 +1459,10 @@ fn damaged(what: &str, bytes: usize) -> format::Error {
 /// is not sent: both ends count. The hello and its answer are not counted.
 pub struct Conn {
     s: TcpStream,
+    #[cfg(torc_rdma)]
+    rdma: Option<std::sync::Arc<pipe_rdma::PipeRdma>>,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
     sent: u64,
     read: u64,
     _open: Listed,
@@ -992,6 +1494,8 @@ impl Drop for Listed {
 
 /// Shuts every connection to the other machine, which sees it end (stop.rs: the program is ending).
 pub(crate) fn close_all() {
+    #[cfg(torc_rdma)]
+    pipe_rdma::close_all();
     for (_, s) in OPEN.lock().unwrap_or_else(|p| p.into_inner()).iter() {
         let _ = s.shutdown(std::net::Shutdown::Both);
     }
@@ -1000,7 +1504,47 @@ pub(crate) fn close_all() {
 impl Conn {
     pub fn new(s: TcpStream) -> Self {
         let _open = Listed::new(&s);
-        Conn { s, sent: 0, read: 0, _open }
+        let read_timeout = s.read_timeout().ok().flatten();
+        let write_timeout = s.write_timeout().ok().flatten();
+        Conn {
+            s,
+            #[cfg(torc_rdma)]
+            rdma: None,
+            read_timeout,
+            write_timeout,
+            sent: 0,
+            read: 0,
+            _open,
+        }
+    }
+
+    pub fn set_read_timeout(&mut self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.read_timeout = dur;
+        self.s.set_read_timeout(dur)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_write_timeout(&mut self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.write_timeout = dur;
+        self.s.set_write_timeout(dur)
+    }
+
+    #[allow(dead_code)]
+    pub fn read_timeout(&self) -> std::io::Result<Option<Duration>> {
+        self.s.read_timeout()
+    }
+
+    #[allow(dead_code)]
+    pub fn write_timeout(&self) -> std::io::Result<Option<Duration>> {
+        self.s.write_timeout()
+    }
+
+    pub fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        #[cfg(torc_rdma)]
+        if let Some(ref r) = self.rdma {
+            r.close();
+        }
+        self.s.shutdown(how)
     }
 
     /// The check of the next frame this end sends, over its parts (for a frame written in pieces).
@@ -1028,14 +1572,14 @@ impl Conn {
     /// Seals a frame and writes it.
     pub fn send(&mut self, f: Frame) -> std::io::Result<()> {
         let b = self.seal(f);
-        self.s.write_all(&b)
+        self.write_all(&b)
     }
 
     /// Reads the check that ends a frame and compares it with the frame's parts as they were read, under the number
     /// this frame should have.
     pub fn read_check(&mut self, what: &str, parts: &[&[u8]]) -> Result<()> {
         let mut c = [0u8; 8];
-        self.s.read_exact(&mut c).map_err(io)?;
+        self.read_exact(&mut c).map_err(io)?;
         let n = self.read.to_le_bytes();
         self.read += 1;
         let mut all = Vec::with_capacity(parts.len() + 1);
@@ -1048,16 +1592,40 @@ impl Conn {
     }
 }
 
-impl std::ops::Deref for Conn {
-    type Target = TcpStream;
-    fn deref(&self) -> &TcpStream {
-        &self.s
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(torc_rdma)]
+        if let Some(ref r) = self.rdma {
+            return r.read(buf, self.read_timeout);
+        }
+        self.s.read(buf)
     }
 }
 
-impl std::ops::DerefMut for Conn {
-    fn deref_mut(&mut self) -> &mut TcpStream {
-        &mut self.s
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        #[cfg(torc_rdma)]
+        if let Some(ref r) = self.rdma {
+            r.write_all(buf, self.write_timeout)?;
+            return Ok(buf.len());
+        }
+        self.s.write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        #[cfg(torc_rdma)]
+        if let Some(ref r) = self.rdma {
+            return r.write_all(buf, self.write_timeout);
+        }
+        self.s.write_all(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        #[cfg(torc_rdma)]
+        if self.rdma.is_some() {
+            return Ok(());
+        }
+        self.s.flush()
     }
 }
 
@@ -1080,6 +1648,8 @@ impl Frame {
 /// then, and every caller makes a new one) and the thread is left to end by itself.
 pub struct Writer {
     s: TcpStream,
+    #[cfg(torc_rdma)]
+    rdma: Option<std::sync::Arc<pipe_rdma::PipeRdma>>,
     tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
     t: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
@@ -1097,7 +1667,30 @@ impl Writer {
             }
             ws.flush()
         });
-        Ok(Writer { s: own, tx: Some(tx), t: Some(t) })
+        Ok(Writer {
+            s: own,
+            #[cfg(torc_rdma)]
+            rdma: None,
+            tx: Some(tx),
+            t: Some(t),
+        })
+    }
+
+    pub fn from_conn(c: &Conn) -> std::io::Result<Writer> {
+        #[cfg(torc_rdma)]
+        if let Some(ref r) = c.rdma {
+            let own = c.s.try_clone()?;
+            let wr_rdma = r.clone();
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let t = std::thread::spawn(move || -> std::io::Result<()> {
+                for b in rx {
+                    wr_rdma.write_all(&b, None)?;
+                }
+                Ok(())
+            });
+            return Ok(Writer { s: own, rdma: Some(r.clone()), tx: Some(tx), t: Some(t) });
+        }
+        Self::new(&c.s)
     }
 
     /// Hands a frame over. False once a write has failed.
@@ -1117,6 +1710,10 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         if self.t.is_some() {
+            #[cfg(torc_rdma)]
+            if let Some(ref r) = self.rdma {
+                r.close();
+            }
             let _ = self.s.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -1124,7 +1721,7 @@ impl Drop for Writer {
 
 /// Reads exactly `n` bytes into a new buffer, growing it as the bytes arrive (64 MB at a time), so a length word the
 /// link changed cannot make this machine allocate more than it has been sent.
-pub fn read_grown(s: &mut TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
+pub fn read_grown(s: &mut impl Read, n: usize) -> std::io::Result<Vec<u8>> {
     const STEP: usize = 64 << 20;
     let mut b = Vec::with_capacity(n.min(STEP));
     while b.len() < n {
@@ -1136,7 +1733,7 @@ pub fn read_grown(s: &mut TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
 }
 
 /// read_grown for `n` f32s.
-fn read_grown_f32(s: &mut TcpStream, n: usize) -> std::io::Result<Vec<f32>> {
+fn read_grown_f32(s: &mut impl Read, n: usize) -> std::io::Result<Vec<f32>> {
     const STEP: usize = 16 << 20;
     let mut v = Vec::with_capacity(n.min(STEP));
     while v.len() < n {
@@ -1200,7 +1797,7 @@ fn io(e: std::io::Error) -> format::Error {
     format::Error(format!("two boxes (pipeline): {e}"))
 }
 
-fn read_u32(s: &mut TcpStream) -> std::io::Result<u32> {
+fn read_u32(s: &mut impl Read) -> std::io::Result<u32> {
     let mut b = [0u8; 4];
     s.read_exact(&mut b)?;
     Ok(u32::from_le_bytes(b))
@@ -1664,24 +2261,41 @@ fn serve_conn<M: Worker>(
                 let ok = g(1) & VERSION_MASK == VERSION
                     && (lanes.is_some() || lane == 0)
                     && IDENT.get().is_none_or(|&(me, _, _)| me == id);
+                let (want_rdma, force_rdma) = pipe_rdma_mode();
+                #[cfg(torc_rdma)]
+                let use_rdma = ok && want_rdma && (g(1) & RDMA_BIT) != 0;
+                #[cfg(not(torc_rdma))]
+                let use_rdma = false;
+                let _ = (want_rdma, force_rdma);
                 let mut b = Vec::with_capacity(20);
                 let nctx = m.n_ctx();
                 b.extend((!ok as u32).to_le_bytes());
                 b.extend((nctx as u32).to_le_bytes());
                 if ok {
                     // protocol 11: this machine and its NPU state, so the main machine only sends the values a tune
-                    // measured with this worker
-                    for v in [machine as u32, (machine >> 32) as u32, npu as u32] {
+                    // measured with this worker; bit 1 signals post-hello RDMA upgrade (TORC_PIPE_RDMA)
+                    let flags = (npu as u32) | if use_rdma { 2 } else { 0 };
+                    for v in [machine as u32, (machine >> 32) as u32, flags] {
                         b.extend(v.to_le_bytes());
                     }
                 }
-                let _ = s.write_all(&b).and_then(|_| s.flush());
+                let _ = s.s.write_all(&b).and_then(|_| s.s.flush());
                 if !ok {
                     eprintln!(
                         "two boxes (pipeline): the main box runs another model or protocol ({}, ours {VERSION}): refused",
                         g(1) & VERSION_MASK
                     );
                     break;
+                }
+                #[cfg(torc_rdma)]
+                if use_rdma {
+                    match pipe_rdma::negotiate(&mut s.s, false) {
+                        Ok(r) => s.rdma = Some(r),
+                        Err(e) => {
+                            eprintln!("two boxes (pipeline): RDMA setup failed: {e}");
+                            break;
+                        }
+                    }
                 }
                 eprintln!("two boxes (pipeline): main box runs this model (context {ctx}, ours {nctx})");
                 continue;
@@ -1868,7 +2482,9 @@ fn serve_conn<M: Worker>(
             let r = if n > 0 && want & WANT_STATES != 0 {
                 // the layers' state frames go out through a thread of their own, so the next layer computes while the
                 // last one's state is on the wire; the reply follows once they are all written
-                let ws = match s.try_clone() {
+                #[cfg(torc_rdma)]
+                let wr_rdma = s.rdma.clone();
+                let ws = match s.s.try_clone() {
                     Ok(w) => w,
                     Err(e) => {
                         eprintln!("two boxes (pipeline): {e}");
@@ -1878,6 +2494,13 @@ fn serve_conn<M: Worker>(
                 std::thread::scope(|sc| {
                     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
                     let wr = sc.spawn(move || -> std::io::Result<()> {
+                        #[cfg(torc_rdma)]
+                        if let Some(r) = wr_rdma {
+                            for f in rx {
+                                r.write_all(&f, None)?;
+                            }
+                            return Ok(());
+                        }
                         let mut ws = ws;
                         for f in rx {
                             ws.write_all(&f)?;
@@ -1903,10 +2526,12 @@ fn serve_conn<M: Worker>(
                 // the head split's early frame goes out from inside hc_back, before the worker's share of the head
                 let mut early = |b: &[u8]| -> std::io::Result<()> {
                     let len = (b.len() as u32).to_le_bytes();
-                    s.write_all(&len)?;
-                    s.write_all(b)?;
                     let c = s.check_next(&[&len, b]);
-                    s.write_all(&c.to_le_bytes())?;
+                    let mut frame = Vec::with_capacity(12 + b.len());
+                    frame.extend_from_slice(&len);
+                    frame.extend_from_slice(b);
+                    frame.extend_from_slice(&c.to_le_bytes());
+                    s.write_all(&frame)?;
                     s.flush()
                 };
                 m.hc_back(&tokens, pos0, l0, res, want, &mut early)
