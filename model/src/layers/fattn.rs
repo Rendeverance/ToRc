@@ -1976,8 +1976,12 @@ impl Fattn {
             x86::page_f32(kv, base, len, hd, &mut kf, &mut vf);
         }
         let mut s0 = 0;
+        #[cfg(target_arch = "aarch64")]
+        let sm_here = sm;
+        #[cfg(not(target_arch = "aarch64"))]
+        let sm_here = false;
         while s0 < slot_count {
-            let step = batch(slot_count - s0);
+            let step = if !sm_here && slot_count - s0 == 3 { 3 } else { batch(slot_count - s0) };
             #[cfg(target_arch = "aarch64")]
             let mut scored = false;
             #[cfg(not(target_arch = "aarch64"))]
@@ -2043,6 +2047,17 @@ impl Fattn {
                             std::array::from_fn(|k| qrow(s0 + k)),
                             &mut sc,
                         ),
+                        3 => scores_c::<3>(
+                            f32c,
+                            &kf,
+                            kv,
+                            base,
+                            len,
+                            hd,
+                            self.scale,
+                            std::array::from_fn(|k| qrow(s0 + k)),
+                            &mut sc,
+                        ),
                         2 => scores_c::<2>(
                             f32c,
                             &kf,
@@ -2077,6 +2092,19 @@ impl Fattn {
                     }),
                 ),
                 4 => values_c::<4>(
+                    f32c,
+                    &vf,
+                    kv,
+                    base,
+                    len,
+                    hd,
+                    &sc,
+                    std::array::from_fn(|k| {
+                        let (j, g) = slot(s0 + k);
+                        acc(j, g)
+                    }),
+                ),
+                3 => values_c::<3>(
                     f32c,
                     &vf,
                     kv,
@@ -4384,6 +4412,28 @@ mod tests {
                 f.run_block(&kv, &q[t * qd..(t + 1) * qd], qd, 1, (pos0 + t) as u32, &mut one, None);
                 let same = one.iter().zip(&blk[t * qd..(t + 1) * qd]).all(|(a, b)| a.to_bits() == b.to_bits());
                 assert!(same, "nh {nh} nkv {nkv} hd {hd} win {win} n {n}: token {t} differs alone");
+            }
+        }
+    }
+
+    /// A group-of-3 KV shape (24 Q / 8 KV heads) takes the 3-slot batch on single-token decode and stays bit-exact.
+    #[test]
+    fn group3_single_token_matches_block() {
+        let _one = one_caller();
+        let mut s = 0x3333_cafe_1234_5678u64;
+        let (nh, nkv, hd, n, pos0) = (24usize, 8usize, 128usize, 4usize, 300usize);
+        let qd = nh * hd;
+        for kv_f16 in [false, true] {
+            let kv = cache(&mut s, nkv, hd, pos0 + n + 3, kv_f16);
+            let q: Vec<f32> = (0..n * qd).map(|_| rnd(&mut s)).collect();
+            let f = Fattn::new(nh, nkv, hd, Some(0.08838835), 0);
+            let mut blk = vec![0.0f32; n * qd];
+            f.run_block(&kv, &q, qd, n, pos0 as u32, &mut blk, None);
+            for t in 0..n {
+                let mut one = vec![0.0f32; qd];
+                f.run_block(&kv, &q[t * qd..(t + 1) * qd], qd, 1, (pos0 + t) as u32, &mut one, None);
+                let same = one.iter().zip(&blk[t * qd..(t + 1) * qd]).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "kv_f16={kv_f16}: token {t} differs between 3-slot decode and block");
             }
         }
     }
