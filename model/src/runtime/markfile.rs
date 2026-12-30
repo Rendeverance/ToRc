@@ -14,7 +14,7 @@ const MAGIC: &[u8; 8] = b"TORCMRK1";
 
 /// The switches that change the numbers a state holds, so that the same tokens read with another value of one leave
 /// another state. A new switch of that kind (SWITCHES.md: "not bit-identical", "changes the bits") belongs here.
-const NUMERICS: [&str; 34] = [
+const NUMERICS: [&str; 39] = [
     // the fast modes and what each of them turns on, which can also be set alone (lib.rs set_modes)
     "TORC_CPU_FAST",
     "TORC_QSA_IX",
@@ -24,6 +24,11 @@ const NUMERICS: [&str; 34] = [
     "TORC_REC_SIGMA",
     "TORC_ATTN_FAST",
     "TORC_TAIL_SKIP",
+    "TORC_LM_HEAD_RABITQ",
+    "TORC_LM_HEAD_RABITQ_Z",
+    "TORC_LM_HEAD_RABITQ_EXACT",
+    "TORC_LM_HEAD_RABITQ_RANK",
+    "TORC_LM_HEAD_RABITQ_BASIS",
     // the rounding tests, the reference paths and the cache's format
     "TORC_ATTN_EXACT",
     "TORC_ROUTER_F32",

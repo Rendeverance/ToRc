@@ -22,7 +22,7 @@ pub mod vision;
 pub(crate) use chat::uniflags;
 pub use chat::{api, serve, status, tok};
 pub use kernels::switches;
-pub use layers::{act, attn, fattn, mla, moe, ops, rec};
+pub use layers::{act, attn, fattn, mla, moe, ops, rabitq_head, rec};
 #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
 pub use models::gemma::npu_gemma;
 pub use models::gemma::{gemma, gemma_mtp};

@@ -224,9 +224,11 @@ impl Serve for Engine {
         let mut reader = Reader::new();
         let mut pos = ids.len();
         let mut sp = crate::chat::serve::sampling(c);
+        let fast_greedy = self.pipe.is_none() && self.m.has_rabitq_head() && sp.temp <= 0.0 && !sp.penalised();
+        let mut next_tok: Option<u32> = None;
         // no token asked for (max_tokens 0): the prompt is read and nothing is written, as on the Qwen engine
         while n_out < max {
-            let t = sp.pick(&last);
+            let t = next_tok.take().unwrap_or_else(|| sp.pick(&last));
             n_out += 1;
             if self.stops.contains(&t) {
                 finish = "stop";
@@ -249,7 +251,9 @@ impl Serve for Engine {
             if n_out == max || pos + 1 >= self.ctx {
                 break;
             }
-            if let Err(e) = self.fwd(&[t], pos as u32, Some(&mut last)) {
+            if fast_greedy {
+                next_tok = Some(self.m.forward_argmax(t, pos as u32)?);
+            } else if let Err(e) = self.fwd(&[t], pos as u32, Some(&mut last)) {
                 // the reply so far and t read again from a new connection; the reply goes on from there
                 let mut toks = self.seen.clone();
                 toks.push(t);
@@ -257,6 +261,9 @@ impl Serve for Engine {
             }
             self.seen.push(t);
             pos += 1;
+        }
+        if let Some(s) = self.m.rabitq_summary_and_reset() {
+            eprintln!("torc-server: reply {}: {s}", self.replies + 1);
         }
         self.kept = keep;
         self.timed = (read, prompt_s, prompt_s, n_out, tg.elapsed().as_secs_f64());

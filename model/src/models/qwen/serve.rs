@@ -1119,6 +1119,15 @@ impl Engine {
                     }
                     Err(e) => Err(e),
                 },
+                (None, None) if self.m.has_rabitq_head() && sp.temp <= 0.0 && !sp.penalised() => {
+                    match self.m.decode_argmax(t, self.seen.len() as u32) {
+                        Ok(nt) => {
+                            self.seen.push(t);
+                            Ok(nt)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
                 (None, None) => match self.m.decode(t, self.seen.len() as u32, &mut one) {
                     Ok(()) => {
                         self.seen.push(t);

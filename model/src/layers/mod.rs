@@ -8,4 +8,5 @@ pub mod fattn;
 pub mod mla;
 pub mod moe;
 pub mod ops;
+pub mod rabitq_head;
 pub mod rec;
