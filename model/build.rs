@@ -6,13 +6,17 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(torc_rdma)");
     println!("cargo:rerun-if-changed=src/runtime/rdma_shim.c");
 
+    // The RDMA transport is built only when asked for (--features torc-model/rdma), and only for Linux: a build must
+    // not pick it up because the machine it runs on happens to have the header, or its program would need libibverbs
+    // to start on every machine it is copied to.
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os != "linux" {
+    if env::var_os("CARGO_FEATURE_RDMA").is_none() || target_os != "linux" {
         return;
     }
-    if !Path::new("/usr/include/infiniband/verbs.h").exists() {
-        return;
-    }
+    assert!(
+        Path::new("/usr/include/infiniband/verbs.h").exists(),
+        "the rdma feature needs libibverbs' headers: /usr/include/infiniband/verbs.h (package libibverbs-dev)"
+    );
 
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR");
     let obj = Path::new(&out_dir).join("rdma_shim.o");
