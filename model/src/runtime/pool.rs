@@ -123,12 +123,197 @@ fn fast_cores() -> Option<Vec<Vec<i32>>> {
         };
         let mut cores: Vec<Vec<i32>> = cores.into_iter().filter(|c| all || c.0 == top).map(|c| c.1).collect();
         cores.sort_unstable();
-        return Some(cores);
+        Some(cores)
     }
-    // Roadmap: Linux, from /sys/devices/cpu_core/cpus on a hybrid Intel part (WSL2 hides it, so it waits for a real
-    // machine to test on). Until then auto takes every CPU there.
-    #[allow(unreachable_code)]
-    None
+    #[cfg(target_os = "linux")]
+    {
+        fast_cores_linux()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        fast_cores_macos()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Parses a Linux kernel CPU list (e.g. "0-3,6,8-9") into sorted, unique logical CPU ids.
+#[cfg(any(target_os = "linux", test))]
+fn parse_cpu_list(s: &str) -> Vec<i32> {
+    let mut out = Vec::new();
+    for part in s.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<i32>(), b.trim().parse::<i32>())
+                && lo >= 0
+                && hi >= lo
+            {
+                out.extend(lo..=hi);
+            }
+        } else if let Ok(v) = part.parse::<i32>()
+            && v >= 0
+        {
+            out.push(v);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Splits physical cores by their max clock and keeps only the top class when it beats the rest (top_is_faster).
+#[cfg(any(target_os = "linux", test))]
+fn select_fast_cores_by_freq(cores: Vec<(Vec<i32>, u32)>) -> Vec<Vec<i32>> {
+    let max_f = cores.iter().map(|(_, f)| *f).max().unwrap_or(0);
+    if max_f > 0 {
+        let is_top = |f: u32| f as u64 * 100 >= max_f as u64 * 95;
+        let top_f: Vec<u32> = cores.iter().filter(|(_, f)| is_top(*f)).map(|(_, f)| *f).collect();
+        let rest_f: Vec<u32> = cores.iter().filter(|(_, f)| !is_top(*f)).map(|(_, f)| *f).collect();
+        if top_is_faster(&top_f, &rest_f) {
+            let mut out: Vec<Vec<i32>> = cores.into_iter().filter(|(_, f)| is_top(*f)).map(|(c, _)| c).collect();
+            out.sort_unstable();
+            return out;
+        }
+    }
+    let mut out: Vec<Vec<i32>> = cores.into_iter().map(|(c, _)| c).collect();
+    out.sort_unstable();
+    out
+}
+
+/// The online CPUs that are also allowed ones. All of them where that leaves none, or where the allowed ones are not
+/// known (an empty list).
+#[cfg(any(target_os = "linux", test))]
+fn only_allowed(online: Vec<i32>, allowed: &[i32]) -> Vec<i32> {
+    let left: Vec<i32> = online.iter().copied().filter(|c| allowed.contains(c)).collect();
+    if left.is_empty() { online } else { left }
+}
+
+/// The first of these cores that have at most `most` logical CPUs between them. Cores are kept or dropped whole, but
+/// there is always one: a first core with more CPUs than that keeps `most` of them.
+#[cfg(any(target_os = "linux", test))]
+fn cap_cores(mut cores: Vec<Vec<i32>>, most: usize) -> Vec<Vec<i32>> {
+    let mut cpus = 0;
+    let whole = cores
+        .iter()
+        .take_while(|c| {
+            cpus += c.len();
+            cpus <= most
+        })
+        .count();
+    cores.truncate(whole.max(1));
+    if whole == 0
+        && let Some(c) = cores.first_mut()
+    {
+        c.truncate(most.max(1));
+    }
+    cores
+}
+
+/// What this process was started with on Linux: the CPUs it may run on (taskset, a container's cpuset; empty where the
+/// kernel does not say) and how many it may keep busy, which a container's CPU quota lowers too. Read once, before the
+/// pool pins any thread (init asks for the cores first): afterwards both would give a pinned thread's one CPU.
+#[cfg(target_os = "linux")]
+fn start_limits() -> &'static (Vec<i32>, usize) {
+    static L: OnceLock<(Vec<i32>, usize)> = OnceLock::new();
+    L.get_or_init(|| {
+        let allowed = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).map(parse_cpu_list))
+            .unwrap_or_default();
+        (allowed, std::thread::available_parallelism().map_or(usize::MAX, |n| n.get()))
+    })
+}
+
+/// Physical cores of the fastest class on Linux, from sysfs: Intel hybrid P-cores (/sys/devices/cpu_core/cpus) where
+/// exposed, else physical core grouping (topology/core_cpus_list) filtered by cpufreq/cpuinfo_max_freq. Only CPUs this
+/// process may run on, and no more of them than it may keep busy (start_limits). The CPUs it may not use go before the
+/// class is chosen, so a process held to the slow cores gets those.
+#[cfg(target_os = "linux")]
+fn fast_cores_linux() -> Option<Vec<Vec<i32>>> {
+    let (allowed, most) = start_limits();
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
+        .ok()
+        .map(|s| only_allowed(parse_cpu_list(&s), allowed))
+        .filter(|v| !v.is_empty())?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cores: Vec<Vec<i32>> = Vec::new();
+    for &c in &online {
+        if !seen.insert(c) {
+            continue;
+        }
+        let base = format!("/sys/devices/system/cpu/cpu{c}/topology");
+        let sibs = std::fs::read_to_string(format!("{base}/core_cpus_list"))
+            .or_else(|_| std::fs::read_to_string(format!("{base}/thread_siblings_list")))
+            .ok()
+            .map(|s| parse_cpu_list(&s))
+            .map(|v| v.into_iter().filter(|id| online.contains(id)).collect::<Vec<_>>())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![c]);
+        for &id in &sibs {
+            seen.insert(id);
+        }
+        cores.push(sibs);
+    }
+    if cores.is_empty() {
+        return None;
+    }
+    // Hybrid Intel parts expose their P-cores here on bare-metal Linux.
+    if let Ok(s) = std::fs::read_to_string("/sys/devices/cpu_core/cpus") {
+        let p_cpus = parse_cpu_list(&s);
+        let p_cores: Vec<Vec<i32>> =
+            cores.iter().filter(|c| c.first().is_some_and(|id| p_cpus.contains(id))).cloned().collect();
+        if !p_cores.is_empty() {
+            let mut out = p_cores;
+            out.sort_unstable();
+            return Some(cap_cores(out, *most));
+        }
+    }
+    let with_freq: Vec<(Vec<i32>, u32)> = cores
+        .into_iter()
+        .map(|c| {
+            let f = c
+                .first()
+                .and_then(|id| {
+                    std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{id}/cpufreq/cpuinfo_max_freq")).ok()
+                })
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            (c, f)
+        })
+        .collect();
+    Some(cap_cores(select_fast_cores_by_freq(with_freq), *most))
+}
+
+/// Physical cores of the fastest class on macOS: performance cores on Apple Silicon (hw.perflevel0.physicalcpu),
+/// falling back to total physical cores (hw.physicalcpu) where perflevels are not reported.
+#[cfg(target_os = "macos")]
+fn fast_cores_macos() -> Option<Vec<Vec<i32>>> {
+    fn sysctl_u32(name: &std::ffi::CStr) -> Option<u32> {
+        use std::ffi::{c_char, c_void};
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const c_char,
+                oldp: *mut c_void,
+                oldlenp: *mut usize,
+                newp: *mut c_void,
+                newlen: usize,
+            ) -> i32;
+        }
+        let mut val = 0u32;
+        let mut len = std::mem::size_of::<u32>();
+        // SAFETY: val holds len bytes and sysctlbyname writes at most len bytes into it.
+        let r = unsafe {
+            sysctlbyname(name.as_ptr(), std::ptr::from_mut(&mut val).cast(), &mut len, std::ptr::null_mut(), 0)
+        };
+        (r == 0 && len == std::mem::size_of::<u32>() && val > 0).then_some(val)
+    }
+    let n = sysctl_u32(c"hw.perflevel0.physicalcpu").or_else(|| sysctl_u32(c"hw.physicalcpu"))? as i32;
+    Some((0..n).map(|c| vec![c]).collect())
 }
 
 /// What GetLogicalProcessorInformationEx says of one relationship, as its bytes.
@@ -173,10 +358,40 @@ fn l2_masks() -> Vec<u64> {
     out
 }
 
+/// The CPUs that share each second level cache, as masks on Linux ARM64 (the L2 clusters of an ARM part).
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn l2_masks() -> Vec<u64> {
+    let mut out = Vec::new();
+    let online =
+        std::fs::read_to_string("/sys/devices/system/cpu/online").ok().map(|s| parse_cpu_list(&s)).unwrap_or_default();
+    for c in online {
+        let dir = format!("/sys/devices/system/cpu/cpu{c}/cache");
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            let lvl = std::fs::read_to_string(p.join("level")).ok().and_then(|s| s.trim().parse::<u8>().ok());
+            if lvl != Some(2) {
+                continue;
+            }
+            if let Ok(s) = std::fs::read_to_string(p.join("shared_cpu_list")) {
+                let m = parse_cpu_list(&s).into_iter().filter(|&id| id < 64).fold(0u64, |acc, id| acc | (1u64 << id));
+                if m != 0 && !out.contains(&m) {
+                    out.push(m);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// n of these CPUs, as many from each cluster as from the next, in order: 8 on a Snapdragon X2 Elite are four and four,
 /// so each cluster's cache and its way to memory serve four and not six. The first n where the clusters do not cover
 /// them.
-#[cfg_attr(not(all(windows, target_arch = "aarch64")), allow(dead_code))]
+#[cfg_attr(
+    not(any(all(windows, target_arch = "aarch64"), all(target_os = "linux", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 fn over_clusters(cpus: &[i32], clusters: &[u64], n: usize) -> Vec<i32> {
     let sets: Vec<Vec<i32>> =
         clusters.iter().map(|m| cpus.iter().copied().filter(|&c| c < 64 && m >> c & 1 == 1).collect()).collect();
@@ -192,7 +407,7 @@ fn over_clusters(cpus: &[i32], clusters: &[u64], n: usize) -> Vec<i32> {
 /// Whether the cores of the top class are the faster ones: at least half of all the cores, and the slowest of them more
 /// than 5% above the fastest of the rest, by the highest clock Windows gives for each. A clock it does not give is 0.
 /// (Some Snapdragon X Elite parts let two cores alone go higher: those are not a class to run on by themselves.)
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn top_is_faster(top: &[u32], rest: &[u32]) -> bool {
     let (Some(&slowest), Some(&fastest)) = (top.iter().min(), rest.iter().max()) else { return false };
     top.len() >= rest.len() && fastest > 0 && slowest as u64 * 100 > fastest as u64 * 105
@@ -245,7 +460,7 @@ fn spread_cpus(n: usize) -> Option<Vec<i32>> {
     let cores = fast_cores()?;
     let deepest = cores.iter().map(|c| c.len()).max()?;
     let cpus: Vec<i32> = (0..deepest).flat_map(|t| cores.iter().filter_map(move |c| c.get(t).copied())).collect();
-    #[cfg(all(windows, target_arch = "aarch64"))]
+    #[cfg(any(all(windows, target_arch = "aarch64"), all(target_os = "linux", target_arch = "aarch64")))]
     if n < cpus.len() {
         return Some(over_clusters(&cpus, &l2_masks(), n));
     }
@@ -1121,7 +1336,7 @@ mod tests {
         }
         let _g = super::one_caller();
         // on a thread of its own: the caller is the pool's thread 0, and set_pin changes its CPUs too
-        let (start, pinned, freed) = std::thread::scope(|s| {
+        let (start, pinned, freed, cpus) = std::thread::scope(|s| {
             s.spawn(|| {
                 // this thread runs the pool for the test, which holds one_caller
                 super::HOLDS_ONE.with(|c| c.set(true));
@@ -1137,25 +1352,82 @@ mod tests {
                 assert!(super::set_pin(true) && super::pinned());
                 let pinned = each();
                 assert!(super::set_pin(false) && !super::pinned());
-                (start, pinned, each())
+                (start, pinned, each(), p.cpus.clone())
             })
             .join()
             .unwrap()
         });
-        // the pool is the process's one (another test may have made it first, with its own count): CPUs 0..n here
         assert!(pinned.len() >= 2);
         for (t, c) in pinned.iter().enumerate() {
-            assert_eq!(*c, t.to_string());
+            assert_eq!(*c, cpus[t].to_string());
         }
         // freed, a worker has the CPUs the process started with again
         assert_eq!(freed[1], start[1]);
-        assert_ne!(freed[1], "1");
+        assert_ne!(freed[1], cpus[1].to_string());
     }
 }
 
 #[cfg(test)]
 mod width_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn parses_linux_cpu_lists_and_selects_fast_cores_by_frequency() {
+        assert_eq!(super::parse_cpu_list("0-3,6,8-9\n"), [0, 1, 2, 3, 6, 8, 9]);
+        assert_eq!(super::parse_cpu_list("2,0-1,1"), [0, 1, 2]);
+        assert!(super::parse_cpu_list("").is_empty());
+
+        // Hybrid 4 fast + 4 slow cores (e.g. Zen 5 + Zen 5c): keeps only the fast class.
+        let hybrid = vec![
+            (vec![0, 1], 5100000),
+            (vec![2, 3], 5100000),
+            (vec![4, 5], 5100000),
+            (vec![6, 7], 5100000),
+            (vec![8, 9], 3300000),
+            (vec![10, 11], 3300000),
+            (vec![12, 13], 3300000),
+            (vec![14, 15], 3300000),
+        ];
+        assert_eq!(super::select_fast_cores_by_freq(hybrid), vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7]]);
+
+        // Uniform 10-core ARM part (e.g. 4+3+3 clusters all at 3.42 GHz): keeps all 10 cores.
+        let uniform: Vec<_> = (0..10).map(|c| (vec![c], 3417600)).collect();
+        assert_eq!(super::select_fast_cores_by_freq(uniform).len(), 10);
+    }
+
+    #[test]
+    fn linux_cores_keep_to_the_cpus_and_the_count_the_process_may_use() {
+        let online: Vec<i32> = (0..8).collect();
+        // taskset -c 0-3, and CPUs that are allowed but not online
+        assert_eq!(super::only_allowed(online.clone(), &[0, 1, 2, 3]), [0, 1, 2, 3]);
+        assert_eq!(super::only_allowed(online.clone(), &[2, 5, 64]), [2, 5]);
+        // allowed CPUs not known, or none of them online: no restriction
+        assert_eq!(super::only_allowed(online.clone(), &[]), online);
+        assert_eq!(super::only_allowed(online.clone(), &[64, 65]), online);
+
+        // 4 fast cores (0 to 3) and 4 slow ones: a process held to the slow ones gets those, not an empty list
+        let of = |allowed: &[i32]| {
+            let left = super::only_allowed(online.clone(), allowed);
+            super::select_fast_cores_by_freq(
+                left.into_iter().map(|c| (vec![c], if c < 4 { 5100000 } else { 3300000 })).collect(),
+            )
+        };
+        assert_eq!(of(&[]), [[0], [1], [2], [3]]);
+        assert_eq!(of(&[4, 5, 6, 7]), [[4], [5], [6], [7]]);
+
+        // a quota below the core count drops cores from the end; one at or above it drops none
+        let single: Vec<Vec<i32>> = (0..8).map(|c| vec![c]).collect();
+        assert_eq!(super::cap_cores(single.clone(), 3), [[0], [1], [2]]);
+        assert_eq!(super::cap_cores(single.clone(), 8), single);
+        assert_eq!(super::cap_cores(single.clone(), usize::MAX), single);
+
+        // SMT pairs go whole, so an odd quota leaves one CPU unused; only a first core that is over it alone is split
+        let pairs = vec![vec![0, 8], vec![1, 9], vec![2, 10]];
+        assert_eq!(super::cap_cores(pairs.clone(), 4), [[0, 8], [1, 9]]);
+        assert_eq!(super::cap_cores(pairs.clone(), 5), [[0, 8], [1, 9]]);
+        assert_eq!(super::cap_cores(pairs, 1), [[0]]);
+        assert!(super::cap_cores(Vec::new(), 4).is_empty());
+    }
 
     #[test]
     fn every_thread_count_gets_its_own_cpus_on_this_machine() {
