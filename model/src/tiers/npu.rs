@@ -605,6 +605,12 @@ mod imp {
         let t = loop {
             match build(w, n_layer, groups, &pick) {
                 Err(e) if pick.iter().any(|p| !p.is_empty()) && !e.is_empty() && !kernels::npu::stopped() => {
+                    // On Linux FastRPC, SMMU IOVA release after a failed session is asynchronous; wait briefly
+                    // before opening the smaller retry session so it does not fault on still-releasing pages.
+                    if cfg!(target_os = "linux") && (e.contains("fastrpc") || e.contains("map") || e.contains("IOVA")) {
+                        eprintln!("npu: FastRPC mapping busy ({e}); waiting 1500 ms for async unmap before retry...");
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                    }
                     let before: usize = pick.iter().map(|p| p.len()).sum();
                     for p in &mut pick {
                         p.truncate(p.len() / 2);

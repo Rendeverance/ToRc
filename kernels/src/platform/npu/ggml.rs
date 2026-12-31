@@ -237,7 +237,18 @@ pub fn set_options() {
     if !crate::switches::on("TORC_NPU") && !crate::switches::on("TORC_ECONOMY") {
         return;
     }
-    for (name, value) in [("GGML_HEXAGON_MM_SELECT", "2"), ("GGML_HEXAGON_OPPOLL", "0")] {
+    #[cfg(target_os = "linux")]
+    let defaults: &[(&str, &str)] = &[
+        ("GGML_HEXAGON_MM_SELECT", "2"),
+        ("GGML_HEXAGON_OPPOLL", "0"),
+        // burst keeps peak HTP clocks and avoids CDSP sleep-stats SSR faults on session close
+        ("GGML_HEXAGON_POWER_MODE", "burst"),
+        // 256 MiB mbufs prevent 1024-token warmup graphs from failing on Linux FastRPC
+        ("GGML_HEXAGON_MBUF", "256,256"),
+    ];
+    #[cfg(not(target_os = "linux"))]
+    let defaults: &[(&str, &str)] = &[("GGML_HEXAGON_MM_SELECT", "2"), ("GGML_HEXAGON_OPPOLL", "0")];
+    for &(name, value) in defaults {
         if std::env::var_os(name).is_some() {
             continue;
         }
@@ -264,11 +275,12 @@ pub fn set_dsp_path() {
     let Ok(dir) = crate::switches::get("TORC_NPU_DIR").map_or_else(default_dir, Ok) else {
         return;
     };
+    let adsp = if cfg!(target_os = "linux") { format!("{dir};/usr/lib/dsp/cdsp") } else { dir };
     // SAFETY: called before the program starts a thread (open_dev's call finds it set and does nothing)
-    unsafe { std::env::set_var("ADSP_LIBRARY_PATH", &dir) };
+    unsafe { std::env::set_var("ADSP_LIBRARY_PATH", &adsp) };
     // Windows: the C runtime keeps its own copy of the environment, which getenv reads
     #[cfg(windows)]
-    if let Ok(v) = CString::new(dir) {
+    if let Ok(v) = CString::new(adsp) {
         let n = CString::new("ADSP_LIBRARY_PATH").unwrap();
         // SAFETY: two valid C strings, which the C runtime copies
         unsafe { _putenv_s(n.as_ptr(), v.as_ptr()) };
@@ -561,10 +573,27 @@ impl Ggml {
             let Some(dev) = dev else {
                 return Err(format!("no {name} device in the ggml at {dir}"));
             };
-            let be = load_call("the NPU was opening", || (f.ggml_backend_dev_init)(dev, std::ptr::null()))
-                .map_err(|e| format!("{name} session failed to open: {e}"))?;
+            let max_attempts = if cfg!(target_os = "linux") { 8u32 } else { 1u32 };
+            let mut be: Backend = std::ptr::null_mut();
+            let mut open_err = String::new();
+            for attempt in 1..=max_attempts {
+                match load_call("the NPU was opening", || (f.ggml_backend_dev_init)(dev, std::ptr::null())) {
+                    Ok(p) if !p.is_null() => {
+                        be = p;
+                        break;
+                    }
+                    Ok(_) => open_err = "null backend".to_string(),
+                    Err(e) => open_err = e,
+                }
+                if attempt < max_attempts {
+                    eprintln!(
+                        "npu: {name} session open attempt {attempt}/{max_attempts} failed ({open_err}); retrying in 1 s..."
+                    );
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
             if be.is_null() {
-                return Err(format!("{name} session failed to open"));
+                return Err(format!("{name} session failed to open: {open_err}"));
             }
             let buft = (f.ggml_backend_dev_buffer_type)(dev);
             let n = CString::new("ggml_get_data").unwrap();
