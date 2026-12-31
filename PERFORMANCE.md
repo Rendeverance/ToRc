@@ -1,5 +1,8 @@
 # Performance
 
+**Results from other machines, sent in by users, are in [RESULTS.md](RESULTS.md).** This page covers my own
+machines only.
+
 How fast ToRc runs on the machines it was built and tested on: one section per model, one table per machine. Each
 cell is **read / write** in tokens per second: read is the prompt (prefill), write is the reply (decode). The columns
 are the prompt length, from a short question to 128k tokens of text.
