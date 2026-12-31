@@ -418,7 +418,11 @@ mod pipe_rdma {
         }
     }
 
-    pub fn negotiate(tcp: &mut TcpStream, is_client: bool) -> std::result::Result<Arc<PipeRdma>, String> {
+    pub fn negotiate(
+        tcp: &mut TcpStream,
+        is_client: bool,
+        force_rdma: bool,
+    ) -> std::result::Result<Option<Arc<PipeRdma>>, String> {
         let dev = crate::switches::get("TORC_RDMA_DEV").unwrap_or_default();
         let ip = crate::switches::get("TORC_RDMA_IP").unwrap_or_default();
         let chunk = crate::switches::num::<u32>("TORC_RDMA_CHUNK").unwrap_or(256 * 1024);
@@ -440,10 +444,14 @@ mod pipe_rdma {
             core::ptr::copy_nonoverlapping((&raw const local_hs).cast::<u8>(), local_bytes.as_mut_ptr(), hs_size);
         }
         let mut remote_bytes = vec![0u8; hs_size];
-        let io_err = |what: &str, e: io::Error| {
-            if !ctx.is_null() {
-                unsafe { torc_rdma_close(ctx) };
+        let close_ctx = |c: *mut RdmaCtx| {
+            if !c.is_null() {
+                // SAFETY: c was returned by torc_rdma_open and has not been closed yet.
+                unsafe { torc_rdma_close(c) };
             }
+        };
+        let io_err = |what: &str, e: io::Error| {
+            close_ctx(ctx);
             format!("pipe rdma {what}: {e}")
         };
         if is_client {
@@ -458,27 +466,48 @@ mod pipe_rdma {
         unsafe {
             core::ptr::copy_nonoverlapping(remote_bytes.as_ptr(), (&raw mut remote_hs).cast::<u8>(), hs_size);
         }
-        if ctx.is_null() || remote_hs.n_rails == 0 {
-            if !ctx.is_null() {
-                unsafe { torc_rdma_close(ctx) };
-            }
-            return Err("RDMA device missing on local or remote host (check ulimit -l and usb4_rdma*)".into());
-        }
-        // SAFETY: ctx valid and remote_hs populated.
-        let active = unsafe { torc_rdma_connect(ctx, &remote_hs) };
-        if active <= 0 {
-            unsafe { torc_rdma_close(ctx) };
-            return Err(format!("torc_rdma_connect failed with code {active}"));
-        }
-        // TCP RTS barrier before first RDMA write
-        let sync = [0xA5u8; 4];
-        let mut ack = [0u8; 4];
-        if is_client {
-            tcp.write_all(&sync).map_err(|e| io_err("rts sync write", e))?;
-            tcp.read_exact(&mut ack).map_err(|e| io_err("rts sync read", e))?;
+        let (active, local_err) = if ctx.is_null() || remote_hs.n_rails == 0 {
+            (0, Some("RDMA device missing on local or remote host (check ulimit -l and usb4_rdma*)".to_string()))
         } else {
-            tcp.read_exact(&mut ack).map_err(|e| io_err("rts sync read", e))?;
-            tcp.write_all(&sync).map_err(|e| io_err("rts sync write", e))?;
+            // SAFETY: ctx valid and remote_hs populated.
+            let n = unsafe { torc_rdma_connect(ctx, &remote_hs) };
+            if n <= 0 { (n, Some(format!("torc_rdma_connect failed with code {n}"))) } else { (n, None) }
+        };
+        // Mutual commit/abort barrier over TCP so both sides agree on RDMA vs TCP (never desync on one-sided failure).
+        const SYNC_OK: u32 = 0xA5A5_A5A5;
+        const SYNC_FAIL_AUTO: u32 = 0xDEAD_0000;
+        const SYNC_FAIL_FORCE: u32 = 0xDEAD_0001;
+        let my_sync = if local_err.is_none() {
+            SYNC_OK
+        } else if force_rdma {
+            SYNC_FAIL_FORCE
+        } else {
+            SYNC_FAIL_AUTO
+        };
+        let my_bytes = my_sync.to_le_bytes();
+        let mut peer_bytes = [0u8; 4];
+        if is_client {
+            tcp.write_all(&my_bytes).map_err(|e| io_err("rts sync write", e))?;
+            tcp.read_exact(&mut peer_bytes).map_err(|e| io_err("rts sync read", e))?;
+        } else {
+            tcp.read_exact(&mut peer_bytes).map_err(|e| io_err("rts sync read", e))?;
+            tcp.write_all(&my_bytes).map_err(|e| io_err("rts sync write", e))?;
+        }
+        let peer_sync = u32::from_le_bytes(peer_bytes);
+        if my_sync != SYNC_OK || peer_sync != SYNC_OK {
+            close_ctx(ctx);
+            let reason = local_err.unwrap_or_else(|| {
+                if peer_sync == SYNC_FAIL_FORCE {
+                    "peer failed RDMA setup (required)".into()
+                } else {
+                    "peer failed RDMA setup".into()
+                }
+            });
+            if force_rdma || peer_sync == SYNC_FAIL_FORCE {
+                return Err(reason);
+            }
+            eprintln!("two boxes (pipeline): RDMA setup failed ({reason}); continuing over TCP");
+            return Ok(None);
         }
         let mut names = Vec::new();
         for ri in 0..active {
@@ -518,7 +547,7 @@ mod pipe_rdma {
             cv: Condvar::new(),
         });
         OPEN_RDMA.lock().unwrap_or_else(|p| p.into_inner()).push(Arc::downgrade(&rdma));
-        Ok(rdma)
+        Ok(Some(rdma))
     }
 }
 
@@ -761,10 +790,9 @@ fn connect(a: &str, resume: bool, lane: usize) -> std::result::Result<Conn, (boo
     if offer_rdma {
         let worker_rdma = (hw[2] & 2) != 0;
         if worker_rdma {
-            match pipe_rdma::negotiate(&mut s.s, true) {
-                Ok(r) => s.rdma = Some(r),
-                Err(e) if force_rdma => return Err((false, format!("RDMA setup with {a} failed: {e}"))),
-                Err(e) => eprintln!("two boxes (pipeline): RDMA setup failed ({e}); continuing over TCP"),
+            match pipe_rdma::negotiate(&mut s.s, true, force_rdma) {
+                Ok(r) => s.rdma = r,
+                Err(e) => return Err((false, format!("RDMA setup with {a} failed: {e}"))),
             }
         } else if force_rdma {
             return Err((
@@ -2289,8 +2317,9 @@ fn serve_conn<M: Worker>(
                 }
                 #[cfg(torc_rdma)]
                 if use_rdma {
-                    match pipe_rdma::negotiate(&mut s.s, false) {
-                        Ok(r) => s.rdma = Some(r),
+                    let (_, force_rdma) = pipe_rdma_mode();
+                    match pipe_rdma::negotiate(&mut s.s, false, force_rdma) {
+                        Ok(r) => s.rdma = r,
                         Err(e) => {
                             eprintln!("two boxes (pipeline): RDMA setup failed: {e}");
                             break;

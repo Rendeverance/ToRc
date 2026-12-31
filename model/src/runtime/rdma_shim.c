@@ -369,11 +369,46 @@ TorcRdmaCtx *torc_rdma_open(const char *dev_filter, const char *local_ipv4,
     return c;
 }
 
+static void close_rail(TorcRdmaRail *r) {
+    if (!r) return;
+    if (r->tx_thr_started) {
+        pthread_mutex_lock(&r->tx_mu);
+        r->tx_stop = 1;
+        pthread_cond_signal(&r->tx_cv);
+        pthread_mutex_unlock(&r->tx_mu);
+        pthread_join(r->tx_thr, NULL);
+        pthread_cond_destroy(&r->tx_cv);
+        pthread_mutex_destroy(&r->tx_mu);
+        r->tx_thr_started = 0;
+    }
+    if (r->qp) {
+        struct ibv_qp_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.qp_state = IBV_QPS_ERR;
+        (void)ibv_modify_qp(r->qp, &attr, IBV_QP_STATE);
+        ibv_destroy_qp(r->qp);
+    }
+    for (int s = 0; s < TORC_RDMA_SLOTS; s++) {
+        if (r->rx_mr[s]) ibv_dereg_mr(r->rx_mr[s]);
+        if (r->tx_mr[s]) ibv_dereg_mr(r->tx_mr[s]);
+    }
+    if (r->rcq) ibv_destroy_cq(r->rcq);
+    if (r->scq) ibv_destroy_cq(r->scq);
+    if (r->pd) ibv_dealloc_pd(r->pd);
+    if (r->ctx) ibv_close_device(r->ctx);
+    memset(r, 0, sizeof(*r));
+}
+
 int torc_rdma_connect(TorcRdmaCtx *c, const TorcRdmaHandshake *remote_hs) {
     if (!c || !remote_hs || remote_hs->magic != 0x54524432u) return -1;
-    int active = c->n_rails;
+    int opened = c->n_rails;
+    int active = opened;
     if ((int)remote_hs->n_rails < active) active = (int)remote_hs->n_rails;
     if (active <= 0) return -2;
+    /* Release any locally opened rails beyond the negotiated count while tx_buf/rx_buf are still alive. */
+    for (int i = active; i < opened; i++) {
+        close_rail(&c->rails[i]);
+    }
     c->n_rails = active;
 
     for (int i = 0; i < active; i++) {
@@ -777,26 +812,7 @@ void torc_rdma_close(TorcRdmaCtx *c) {
     if (!c) return;
     torc_rdma_quiesce(c);
     for (int i = 0; i < c->n_rails; i++) {
-        TorcRdmaRail *r = &c->rails[i];
-        if (r->tx_thr_started) {
-            pthread_mutex_lock(&r->tx_mu);
-            r->tx_stop = 1;
-            pthread_cond_signal(&r->tx_cv);
-            pthread_mutex_unlock(&r->tx_mu);
-            pthread_join(r->tx_thr, NULL);
-            pthread_cond_destroy(&r->tx_cv);
-            pthread_mutex_destroy(&r->tx_mu);
-            r->tx_thr_started = 0;
-        }
-        if (r->qp) ibv_destroy_qp(r->qp);
-        for (int s = 0; s < TORC_RDMA_SLOTS; s++) {
-            if (r->rx_mr[s]) ibv_dereg_mr(r->rx_mr[s]);
-            if (r->tx_mr[s]) ibv_dereg_mr(r->tx_mr[s]);
-        }
-        if (r->rcq) ibv_destroy_cq(r->rcq);
-        if (r->scq) ibv_destroy_cq(r->scq);
-        if (r->pd) ibv_dealloc_pd(r->pd);
-        if (r->ctx) ibv_close_device(r->ctx);
+        close_rail(&c->rails[i]);
     }
     free(c->tx_buf);
     free(c->rx_buf);
