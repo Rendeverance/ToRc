@@ -55,6 +55,9 @@ pub struct RabitqHeadIndex {
     pub sigma2: Vec<f32>,
     /// Per-row exact orthogonal residual norm `||w_perp_i||_2`.
     pub norm_perp: Vec<f32>,
+    /// Per-row Stage-1 and Stage-2 cosines `cos(w_perp_i, q1_i)` and `cos(w_perp_i, q2_i)` for exact-mode bounds.
+    pub c1: Vec<f32>,
+    pub c2: Vec<f32>,
     /// Per-row exact full weight norm `||w_i||_2`.
     pub w_norm: Vec<f32>,
     /// Whether `u` came from an activation-PCA basis file (`true`) or weight-SVD (`false`).
@@ -371,6 +374,8 @@ pub struct QueryBitPlanes {
     pub y_step: f32,
     pub sum_yq: f32,
     pub sum_y: f32,
+    /// Exact `||y - y_hat||_1` quantization error for deterministic `exact_mode` upper bounds.
+    pub l1_err: f32,
     pub n_bytes: usize,
 }
 
@@ -395,6 +400,7 @@ impl QueryBitPlanes {
         let mut p2 = vec![0u8; nb];
         let mut p3 = vec![0u8; nb];
         let mut sum_yq = 0u32;
+        let mut l1_err = 0.0f64;
         for byte_i in 0..nb {
             let mut b0 = 0u8;
             let mut b1 = 0u8;
@@ -402,7 +408,10 @@ impl QueryBitPlanes {
             let mut b3 = 0u8;
             let base = byte_i * 8;
             for bit in 0..8 {
-                let q = ((y[base + bit] - ymin) * inv).round().clamp(0.0, 15.0) as u8;
+                let v = y[base + bit];
+                let q = ((v - ymin) * inv).round().clamp(0.0, 15.0) as u8;
+                let y_hat = ymin + step * (q as f32);
+                l1_err += (v - y_hat).abs() as f64;
                 sum_yq += q as u32;
                 b0 |= (q & 1) << bit;
                 b1 |= ((q >> 1) & 1) << bit;
@@ -420,6 +429,7 @@ impl QueryBitPlanes {
             y_step: step,
             sum_yq: sum_yq as f32,
             sum_y,
+            l1_err: l1_err as f32,
             n_bytes: nb,
         }
     }
@@ -732,6 +742,7 @@ impl RabitqHead {
         let exact_mode = self.exact_mode;
         let use_neon = self.use_neon;
         let err_act = 0.006 * (nx2.sqrt() as f32) + 0.006 * nx_par;
+        let inv_sqrt_d = 1.0f32 / (dm as f32).sqrt();
 
         thread_local! {
             static RQ_SPAR: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -798,14 +809,22 @@ impl RabitqHead {
                             }
                             let sp = dot_q8_0_q8_0(&idx.p_q8[i * p_rb..(i + 1) * p_rb], xpar_q8_ro, xpar_scales_ro, p_nb);
                             let c1_sl = &idx.code1[i * nb..(i + 1) * nb];
-                            let d1 = if use_neon {
-                                dot_b1_bitplanes(c1_sl, idx.popcnt1[i], qp_ref, dm)
+                            let (d1, qp_err1) = if use_neon {
+                                (dot_b1_bitplanes(c1_sl, idx.popcnt1[i], qp_ref, dm), qp_ref.l1_err)
                             } else {
-                                dot_b1_scalar(c1_sl, yrot_ro)
+                                (dot_b1_scalar(c1_sl, yrot_ro), 0.0)
                             };
                             let est = sp + d1 * idx.scale1[i];
                             let bound = if exact_mode {
-                                sp + idx.norm_perp[i] * nx_perp + idx.e_pq[i] * nx_par + idx.w_norm[i] * err_act + 1e-3
+                                // Exact Cauchy-Schwarz on `w_perp - proj1 * q1`, plus 4-bit query-plane L1 error.
+                                let c1 = idx.c1[i];
+                                let proj1 = idx.norm_perp[i] * inv_sqrt_d * c1;
+                                let res1 = idx.norm_perp[i] * (1.0f32 - c1 * c1).max(0.0).sqrt();
+                                sp + (d1 + qp_err1) * proj1
+                                    + res1 * nx_perp
+                                    + idx.e_pq[i] * nx_par
+                                    + idx.w_norm[i] * err_act
+                                    + 1e-3
                             } else {
                                 est + z * idx.sigma1[i] * nx_perp + idx.e_pq[i] * nx_par + idx.w_norm[i] * err_act
                             };
@@ -954,20 +973,33 @@ impl RabitqHead {
                     }
 
                     // Stage 2 (Split-RaBitQ 2-bit refinement on Stage 1 survivors only).
-                    let s2_surv: Vec<usize> = if exact_mode || s1_surv.is_empty() || s1_surv.len() > self.max_check * 8 {
+                    let s2_surv: Vec<usize> = if s1_surv.is_empty() || s1_surv.len() > self.max_check * 8 {
                         s1_surv.clone()
                     } else {
                         let mut out = Vec::with_capacity(s1_surv.len() / 4 + 16);
                         for &i in &s1_surv {
                             let c1_sl = &idx.code1[i * nb..(i + 1) * nb];
                             let c2_sl = &idx.code2_mag[i * nb..(i + 1) * nb];
-                            let d2 = if use_neon {
-                                dot1_buf[i] + 2.0 * dot_b2_delta_bitplanes(c1_sl, c2_sl, &qp)
+                            let (d2, qp_err2) = if use_neon {
+                                (dot1_buf[i] + 2.0 * dot_b2_delta_bitplanes(c1_sl, c2_sl, &qp), 3.0 * qp.l1_err)
                             } else {
-                                dot_b2_scalar(c1_sl, c2_sl, &y_rot)
+                                (dot_b2_scalar(c1_sl, c2_sl, &y_rot), 0.0)
                             };
-                            let est2 = s_par[i] + d2 * idx.scale2[i];
-                            let ub2 = est2 + z * idx.sigma2[i] * nx_perp + idx.e_pq[i] * nx_par + idx.w_norm[i] * err_act;
+                            let ub2 = if exact_mode {
+                                // Exact Cauchy-Schwarz on `w_perp - proj2 * q2`, plus 4-bit query-plane L1 error.
+                                let c2 = idx.c2[i];
+                                let proj2 = idx.scale2[i] * c2 * c2;
+                                let res2 = idx.norm_perp[i] * (1.0f32 - c2 * c2).max(0.0).sqrt();
+                                s_par[i]
+                                    + (d2 + qp_err2) * proj2
+                                    + res2 * nx_perp
+                                    + idx.e_pq[i] * nx_par
+                                    + idx.w_norm[i] * err_act
+                                    + 1e-3
+                            } else {
+                                let est2 = s_par[i] + d2 * idx.scale2[i];
+                                est2 + z * idx.sigma2[i] * nx_perp + idx.e_pq[i] * nx_par + idx.w_norm[i] * err_act
+                            };
                             if ub2 > best_val {
                                 out.push(i);
                             }
@@ -1171,6 +1203,8 @@ impl RabitqHeadIndex {
         let mut scale2 = vec![0.0f32; rows];
         let mut sigma2 = vec![0.0f32; rows];
         let mut norm_perp = vec![0.0f32; rows];
+        let mut c1_vec = vec![0.0f32; rows];
+        let mut c2_vec = vec![0.0f32; rows];
         let mut w_norm = vec![0.0f32; rows];
 
         let pqp = SyncPtr::new(&mut p_q8);
@@ -1183,6 +1217,8 @@ impl RabitqHeadIndex {
         let s2p = SyncPtr::new(&mut scale2);
         let sg2p = SyncPtr::new(&mut sigma2);
         let npp = SyncPtr::new(&mut norm_perp);
+        let c1vp = SyncPtr::new(&mut c1_vec);
+        let c2vp = SyncPtr::new(&mut c2_vec);
         let wnp = SyncPtr::new(&mut w_norm);
 
         let u_ro: &[f32] = &u;
@@ -1263,6 +1299,8 @@ impl RabitqHeadIndex {
                         *sg1p.at(r) = np * (e1 / c1) * inv_sqrt_dm1;
                         *s2p.at(r) = np / ((q2_norm as f32) * c2);
                         *sg2p.at(r) = np * (e2 / c2) * inv_sqrt_dm1;
+                        *c1vp.at(r) = c1;
+                        *c2vp.at(r) = c2;
                     }
                 }
                 unsafe {
@@ -1307,6 +1345,8 @@ impl RabitqHeadIndex {
             scale2,
             sigma2,
             norm_perp,
+            c1: c1_vec,
+            c2: c2_vec,
             w_norm,
             loaded_basis,
         })
@@ -1383,5 +1423,29 @@ mod tests {
         }
         assert_eq!(rq.audit_miss, 0, "Split-RaBitQ had audit misses!");
         assert_eq!(rq.audit_ok, 16);
+
+        // Verify exact Cauchy-Schwarz mode (both bit-plane L1-bounded and scalar) matches full argmax with 0 misses.
+        for use_neon in [true, false] {
+            rq.exact_mode = true;
+            rq.use_neon = use_neon;
+            rq.calls = 0;
+            rq.audit_ok = 0;
+            rq.audit_miss = 0;
+            for q in 0..8usize {
+                let mut x = vec![0.0f32; dm];
+                for c in 0..dm {
+                    x[c] = ((q as f32 * 0.67 + (c % 32) as f32 * 0.11).sin()) * 1.2
+                        + ((((q * 19 + c * 7) % 53) as f32 / 53.0) - 0.5) * 0.4;
+                }
+                kops::q8k_quantize(&x, xq.view_mut());
+                let mut full_lg = vec![0.0f32; rows];
+                head.apply(xq.view(), &mut full_lg);
+                let want = crate::ops::argmax(&full_lg) as u32;
+                let (got, _) = rq.eval_argmax(&x, Some(xq.view()), head, rows);
+                assert_eq!(got, want, "exact use_neon={use_neon} q={q}: got={got} vs want={want}");
+            }
+            assert_eq!(rq.audit_miss, 0, "exact mode (use_neon={use_neon}) had audit misses!");
+            assert_eq!(rq.audit_ok, 8);
+        }
     }
 }

@@ -870,8 +870,8 @@ impl Ink {
 
     /// forward over layer passes from..to (of n_calls): from 0 it starts with the embedding, otherwise from `carry`
     /// (what a run up to `from` returned); at n_calls it ends with the head into `out`. Returns the carry when it stops
-    /// short of the end. Two machines split a token's passes this way (pipe.rs) with the same steps in the same order
-    /// as one machine, so the same bits.
+    /// short of the end or at the end without an `out`. Two machines split a token's passes this way (pipe.rs) with
+    /// the same steps in the same order as one machine, so the same bits.
     pub fn forward_range(
         &mut self,
         tokens: &[u32],
@@ -944,7 +944,8 @@ impl Ink {
         if to < total {
             return Ok(Some(c));
         }
-        let Some((logits, all)) = out else { return Ok(None) };
+        // no buffer for the logits: the caller makes the output itself (forward_argmax), from the carry
+        let Some((logits, all)) = out else { return Ok(Some(c)) };
         // the output: the mix, the norm, the head, the soft cap
         let mut lap = crate::Laps::start(&PROF);
         let first = if all { 0 } else { n - 1 };
