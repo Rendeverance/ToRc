@@ -1346,6 +1346,10 @@ pub trait Worker {
     }
     /// Writes the experts this run used into the machine's usage file.
     fn usage_flush(&self) {}
+    /// Optional summary line from an opt-in output-head accelerator (printed once when the main box disconnects).
+    fn head_summary(&mut self) -> Option<String> {
+        None
+    }
     /// Protocol 12 (lanes): the live sequence state (the qwen engine's Seq), boxed, so the worker can keep one per
     /// lane. None (the default) for a model without one, which then serves one connection at a time.
     fn seq_dup_any(&self) -> Option<Box<dyn std::any::Any + Send>> {
@@ -1969,6 +1973,9 @@ fn serve_conn<M: Worker>(
         }
         // the experts this run used go into the machine's usage file (a worker is stopped rather than exiting)
         m.usage_flush();
+        if let Some(summary) = m.head_summary() {
+            eprintln!("two boxes (pipeline): {summary}");
+        }
         if prof && ndec == 0 && nrows > 0 {
             // a prompt-only run (torc-run nologits, prefill tests): where this machine's share of the prompt went
             let k = 1e3 / nrows as f64;

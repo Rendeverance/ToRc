@@ -170,6 +170,8 @@ pub struct Model {
     econ_pend: (u32, Vec<u32>),
     /// the open draft block's tokens (between verify and commit)
     econ_open: Option<Vec<u32>>,
+    /// optional Split-RaBitQ output head (TORC_LM_HEAD_RABITQ=1) for single-token greedy decode
+    rabitq_head: Option<crate::rabitq_head::RabitqHead>,
 }
 
 /// A sequence's state at one point, to resume from there (try_save_mark / try_load_mark): the split, this machine's
@@ -426,6 +428,7 @@ impl Model {
             // deepseek2's next-token block is not run (yet): its layer is MLA, which mtp.rs does not build
             (if h.mla.is_some() { None } else { crate::mtp::MtpBlock::load(&w, &h, n_ctx as usize)? }, None)
         };
+        let rabitq_head = w.head().ok().and_then(|t| crate::rabitq_head::RabitqHead::from_env_mat(Mat::of(&t)));
         say("mtp");
         Ok(Model {
             prof: Prof::default(),
@@ -469,7 +472,18 @@ impl Model {
             econ,
             econ_pend: (0, Vec::new()),
             econ_open: None,
+            rabitq_head,
         })
+    }
+
+    /// Whether opt-in Split-RaBitQ greedy head screening is active for this model.
+    pub fn has_rabitq_head(&self) -> bool {
+        self.rabitq_head.is_some()
+    }
+
+    /// Returns a per-reply Split-RaBitQ telemetry summary and resets its counters.
+    pub fn rabitq_summary_and_reset(&mut self) -> Option<String> {
+        self.rabitq_head.as_mut().and_then(crate::rabitq_head::RabitqHead::summary_and_reset)
     }
 
     /// Whether economy mode checks draft blocks: the NPU holds every layer and the head, on one machine
@@ -1144,6 +1158,97 @@ impl Model {
         lap(&mut p.out, &mut t);
         self.prof = p;
         Ok(())
+    }
+
+    /// Single-token decode returning the greedy argmax token id via Split-RaBitQ when active.
+    pub fn decode_argmax(&mut self, token: u32, pos: u32) -> Result<u32> {
+        if self.rabitq_head.is_some() && self.hcm.is_some() && self.econ.is_none() && self.pipe().is_none() {
+            let _w = crate::pool::Width::decode();
+            return self.forward_hc_argmax(token, pos);
+        }
+        if self.rabitq_head.is_none() || self.hcm.is_some() || self.pipe().is_some() {
+            let mut lg = vec![0.0f32; self.n_vocab()?];
+            self.decode(token, pos, &mut lg)?;
+            return Ok(crate::ops::argmax(&lg) as u32);
+        }
+        let _w = crate::pool::Width::decode();
+        if pos >= self.n_ctx {
+            return err("pos past context");
+        }
+        let h = self.h.clone();
+        let dm = h.d_model as usize;
+        let emb = self.w.need("token_embd.weight")?;
+        let (rows, rb) = (emb.shape().1, emb.data.len() / emb.shape().1);
+        if token as usize >= rows {
+            return err("token out of range");
+        }
+        let mut x = vec![0.0f32; dm];
+        kops::dequantize(emb.t.ty, &emb.data[token as usize * rb..(token as usize + 1) * rb], &mut x);
+        let half = (h.n_rot / 2) as usize;
+        let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
+        let plane = self.pos4.as_deref().map(|p| Planes::new(p, self.pos_shift).at(pos as usize));
+        crate::attn::rope_table(&h, &mut cs, &mut sn, pos, plane);
+        let mut xn = vec![0.0f32; dm];
+        let mut xq = Q8::new(dm / QK);
+        let trace = crate::switches::get("TORC_TRACE").is_some_and(|v| v != "0");
+        use std::time::Instant;
+        let mut t = Instant::now();
+        let lap = |acc: &mut f64, t: &mut Instant| {
+            let n = Instant::now();
+            *acc += (n - *t).as_secs_f64();
+            *t = n;
+        };
+        let mut p = self.prof;
+        let (ahead_rank, ahead_reads) = read_ahead();
+        let mut xp = vec![0.0f32; dm];
+        let nl = self.layers.len();
+        for l in 0..nl {
+            let (head, tail) = self.layers.split_at_mut(l + 1);
+            let ly = &mut head[l];
+            let next = tail.first();
+            rms_norm(&mut xn, &x, &ly.attn_norm, h.eps);
+            kops::q8k_quantize(&xn, xq.view_mut());
+            lap(&mut p.norm, &mut t);
+            match &mut ly.mixer {
+                Mixer::Rec(r, st) => {
+                    rec_token(&self.w, &h, r, st, &xn, xq.view(), &mut x)?;
+                    lap(&mut p.rec, &mut t);
+                }
+                Mixer::Attn(a, kv) => {
+                    attn_token(&self.w, &h, a, &self.eng, kv, pos, &cs, &sn, xq.view(), &mut x)?;
+                    lap(&mut p.attn, &mut t);
+                }
+            }
+            if trace && crate::switches::is("TORC_TRACE", "2") {
+                crate::ops::trace_state(1000 + l, &x);
+            }
+            if ahead_reads > 0
+                && let (Some(nx), Some(cache)) = (next, self.w.cache.as_ref())
+            {
+                rms_norm(&mut xp, &x, &nx.ffn_norm, h.eps);
+                let ids = crate::moe::predict_experts(&nx.moe, &xp, ahead_rank);
+                if !ids.is_empty() {
+                    cache.read_ahead(nx.moe.layer, &ids, ahead_reads);
+                }
+            }
+            rms_norm(&mut xn, &x, &ly.ffn_norm, h.eps);
+            kops::q8k_quantize(&xn, xq.view_mut());
+            lap(&mut p.norm, &mut t);
+            moe_token(&self.w, &ly.moe, &xn, xq.view(), &mut x, &mut self.scratch)?;
+            lap(&mut p.moe, &mut t);
+            if trace {
+                crate::ops::trace_state(l, &x);
+            }
+        }
+        rms_norm(&mut xn, &x, &self.out_norm, h.eps);
+        kops::q8k_quantize(&xn, xq.view_mut());
+        let out = self.w.head()?;
+        let m = Mat::of(&out);
+        let rq = self.rabitq_head.as_mut().unwrap();
+        let (best_tok, _) = rq.eval_argmax(&xn, Some(xq.view()), m, m.rows);
+        lap(&mut p.out, &mut t);
+        self.prof = p;
+        Ok(best_tok)
     }
 
     /// The output head's rows r0..r1 over one quantised vector (a pipeline worker's answer to a head request).
@@ -2786,20 +2891,26 @@ impl Model {
         self.hcm.as_mut().unwrap().res = res;
         self.blind_pass(want & (3 | crate::pipe::WANT_HIDDEN) == 0);
         let mode = want & 3;
-        let mut lg = vec![
-            0.0f32;
-            match mode {
-                0 => 0,
-                1 => nv,
-                _ => n * nv,
-            }
-        ];
         let k = (want >> crate::pipe::TOPK_SHIFT) as usize;
         let v = (want >> crate::pipe::HEAD_SPLIT_SHIFT) & crate::pipe::HEAD_SPLIT_MASK;
         if v > 0 && !(mode == 1 && k > 0) {
             return err(format!("bad pipeline request: a head split on mode {mode}, top {k}"));
         }
-        let head_done = self.econ_layers(tokens, pos0, (l0, nl), if v > 0 { &mut [] } else { &mut lg }, mode == 2)?;
+        let use_rq = v == 0 && k == 1 && (mode == 1 || mode == 2) && self.rabitq_head.is_some() && self.econ.is_none();
+        let mut lg = if use_rq {
+            Vec::new()
+        } else {
+            vec![
+                0.0f32;
+                match mode {
+                    0 => 0,
+                    1 => nv,
+                    _ => n * nv,
+                }
+            ]
+        };
+        let head_done =
+            self.econ_layers(tokens, pos0, (l0, nl), if v > 0 || use_rq { &mut [] } else { &mut lg }, mode == 2)?;
         // WANT_HIDDEN: every row's streams before the head's mixer (the main machine's MTP block drafts from them)
         let hid = (want & crate::pipe::WANT_HIDDEN != 0)
             .then(|| self.hcm.as_ref().unwrap().res[..n * self.hc_width()].to_vec());
@@ -2827,18 +2938,27 @@ impl Model {
             }
             return Ok(lg);
         }
-        if !head_done {
-            self.hc_head(n, &mut lg, mode == 2)?;
-        }
-        if mode == 1 && k > 0 {
-            lg = crate::pipe::topk(&lg, k);
-        } else if mode == 2 && k > 0 {
-            // a draft check: each row's top K (values, then ids), row after row
-            let mut out = Vec::with_capacity(n * 2 * k.min(nv));
-            for row in lg.chunks_exact(nv) {
-                out.extend(crate::pipe::topk(row, k.min(nv)));
+        if use_rq {
+            lg = if mode == 1 {
+                let (best_id, best_val) = self.hc_head_argmax_last(n)?;
+                vec![best_val, f32::from_bits(best_id)]
+            } else {
+                self.hc_head_argmax_all(n)?
+            };
+        } else {
+            if !head_done {
+                self.hc_head(n, &mut lg, mode == 2)?;
             }
-            lg = out;
+            if mode == 1 && k > 0 {
+                lg = crate::pipe::topk(&lg, k);
+            } else if mode == 2 && k > 0 {
+                // a draft check: each row's top K (values, then ids), row after row
+                let mut out = Vec::with_capacity(n * 2 * k.min(nv));
+                for row in lg.chunks_exact(nv) {
+                    out.extend(crate::pipe::topk(row, k.min(nv)));
+                }
+                lg = out;
+            }
         }
         if let Some(h) = hid {
             lg.extend_from_slice(&h);
@@ -3854,6 +3974,89 @@ impl Model {
         Ok(xq)
     }
 
+    /// Single-box Qwen4 (`qwen4exp`) greedy decode returning the argmax token id via Split-RaBitQ.
+    fn forward_hc_argmax(&mut self, token: u32, pos: u32) -> Result<u32> {
+        if pos >= self.n_ctx {
+            return err("position past the context");
+        }
+        let nl = self.layers.len();
+        self.hc_embed(&[token], pos)?;
+        self.blind_pass(false);
+        self.hc_layers(&[token], pos, 0, nl)?;
+        if self.mtp_hc.is_some() {
+            let d = self.hc_width();
+            self.hidden.clear();
+            self.hidden.extend_from_slice(&self.hcm.as_ref().unwrap().res[..d]);
+        }
+        let (best_id, _) = self.hc_head_argmax_last(1)?;
+        Ok(best_id)
+    }
+
+    /// Split-RaBitQ argmax of the last row's `hc_head` (matches `hc_head` quantization and tie-breaking).
+    fn hc_head_argmax_last(&mut self, n: usize) -> Result<(u32, f32)> {
+        let h = self.h.clone();
+        let dm = h.d_model as usize;
+        let nb = dm / QK;
+        let Model { w, hcm, prof, rabitq_head, .. } = self;
+        let hm = hcm.as_mut().unwrap();
+        let rq = rabitq_head.as_mut().expect("rabitq_head active");
+        let mut xn = vec![0.0f32; n * dm];
+        let mut xq = Q8::new(n * nb);
+        let tm = std::time::Instant::now();
+        let first = n - 1;
+        if first == 0 && crate::hc::sweep_on(n) {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let res = &mut hm.res[..n * h.hc as usize * dm];
+                crate::hc::mix_pass(w, &h, &hm.head, res, None, &mut xn, xq.view_mut(), &mut hm.bufs, n);
+            }
+        } else {
+            crate::hc::hc_mix(w, &h, &hm.head, &hm.res, first, n, &mut xn, &mut hm.bufs);
+            kops::q8k_quantize_gg(&xn[first * dm..n * dm], xq.sub_mut(first * nb..n * nb));
+        }
+        let out = w.head()?;
+        let nv = out.shape().1;
+        let best = rq.eval_argmax(&xn[first * dm..n * dm], Some(xq.sub(first * nb..n * nb)), Mat::of(&out), nv);
+        prof.out += tm.elapsed().as_secs_f64();
+        Ok(best)
+    }
+
+    /// Split-RaBitQ top-1 `(value, id)` per row for `mode == 2, k == 1` greedy draft verification on a worker.
+    fn hc_head_argmax_all(&mut self, n: usize) -> Result<Vec<f32>> {
+        let h = self.h.clone();
+        let dm = h.d_model as usize;
+        let nb = dm / QK;
+        let Model { w, hcm, prof, rabitq_head, .. } = self;
+        let hm = hcm.as_mut().unwrap();
+        let rq = rabitq_head.as_mut().expect("rabitq_head active");
+        let mut xn = vec![0.0f32; n * dm];
+        let mut xq = Q8::new(n * nb);
+        let tm = std::time::Instant::now();
+        if crate::hc::sweep_on(n) {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let res = &mut hm.res[..n * h.hc as usize * dm];
+                crate::hc::mix_pass(w, &h, &hm.head, res, None, &mut xn, xq.view_mut(), &mut hm.bufs, n);
+            }
+        } else {
+            crate::hc::hc_mix(w, &h, &hm.head, &hm.res, 0, n, &mut xn, &mut hm.bufs);
+            for j in 0..n {
+                kops::q8k_quantize_gg(&xn[j * dm..(j + 1) * dm], xq.sub_mut(j * nb..(j + 1) * nb));
+            }
+        }
+        let out = w.head()?;
+        let nv = out.shape().1;
+        let head = Mat::of(&out);
+        let mut res = Vec::with_capacity(n * 2);
+        for j in 0..n {
+            let (id, val) = rq.eval_argmax(&xn[j * dm..(j + 1) * dm], Some(xq.sub(j * nb..(j + 1) * nb)), head, nv);
+            res.push(val);
+            res.push(f32::from_bits(id));
+        }
+        prof.out += tm.elapsed().as_secs_f64();
+        Ok(res)
+    }
+
     /// The head of n tokens' streams: the last row's logits (all = false) or every row's, or none (if logits is empty).
     fn hc_head(&mut self, n: usize, logits: &mut [f32], all: bool) -> Result<()> {
         if logits.is_empty() {
@@ -3970,6 +4173,9 @@ impl crate::pipe::Worker for Model {
             Some(c) => c.usage_flush(),
             None => crate::npu::usage_flush(&self.w, self.h.n_layer, self.h.n_expert),
         }
+    }
+    fn head_summary(&mut self) -> Option<String> {
+        self.rabitq_summary_and_reset()
     }
 }
 

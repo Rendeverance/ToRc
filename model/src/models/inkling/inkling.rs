@@ -246,6 +246,8 @@ pub struct Ink {
     /// the sliding-window passes' cache length when they keep a ring of their last positions (None: every pass
     /// keeps the whole context)
     ring: Option<usize>,
+    /// optional Split-RaBitQ output head (TORC_LM_HEAD_RABITQ=1) for single-token greedy decode
+    rabitq_head: Option<crate::rabitq_head::RabitqHead>,
 }
 
 /// What a token block's passes carry from one layer pass to the next (forward_range): the stream, the earlier
@@ -652,7 +654,19 @@ impl Ink {
             SITU_NPU.store(ok, std::sync::atomic::Ordering::Relaxed);
             eprintln!("npu: SITU feed-forwards {}", if ok { "on" } else { "not available: no experts there" });
         }
-        Ok(Ink { h, w, layers, pass, tok_norm, out_norm, out_query, n_ctx, ring })
+        let rabitq_head =
+            w.need("output.weight").ok().and_then(|t| crate::rabitq_head::RabitqHead::from_env_mat(Mat::of(&t)));
+        Ok(Ink { h, w, layers, pass, tok_norm, out_norm, out_query, n_ctx, ring, rabitq_head })
+    }
+
+    /// Whether opt-in Split-RaBitQ greedy head screening is active for this model.
+    pub fn has_rabitq_head(&self) -> bool {
+        self.rabitq_head.is_some()
+    }
+
+    /// Returns a per-reply Split-RaBitQ telemetry summary and resets its counters.
+    pub fn rabitq_summary_and_reset(&mut self) -> Option<String> {
+        self.rabitq_head.as_mut().and_then(crate::rabitq_head::RabitqHead::summary_and_reset)
     }
 
     /// Whether positions written up to `upto` have overwritten what going back to a mark after `p` tokens would read:
@@ -768,6 +782,30 @@ impl Ink {
         }
     }
 
+    /// Single-token forward returning the greedy argmax token id via Split-RaBitQ when active.
+    pub fn forward_argmax(&mut self, token: u32, pos0: u32) -> Result<u32> {
+        let total = self.n_calls();
+        if self.rabitq_head.is_none() {
+            let mut lg = vec![0.0f32; self.h.n_vocab];
+            self.forward(&[token], pos0, &mut lg, false)?;
+            return Ok(crate::ops::argmax(&lg) as u32);
+        }
+        let carry = self.forward_range(&[token], pos0, None, 0, total, None)?.unwrap();
+        let mut lap = crate::Laps::start(&PROF);
+        let h = &self.h;
+        let (dm, nv) = (h.d_model, h.n_vocab);
+        let mixed = mix(&carry.blocks, &carry.x, &self.out_query, 1, dm);
+        let mut xo = vec![0.0f32; dm];
+        rms_norm(&mut xo, &mixed[..dm], &self.out_norm, h.eps);
+        let head = self.w.need("output.weight")?;
+        let xq = quant(&xo, 1, dm);
+        // softcap tanh(v / s) * s is strictly monotonic, so argmax(softcap(v)) == argmax(v)
+        let rq = self.rabitq_head.as_mut().unwrap();
+        let (best_tok, _) = rq.eval_argmax(&xo, Some(xq.view()), Mat::of(&head), nv);
+        lap.lap(0);
+        Ok(best_tok)
+    }
+
     /// n tokens at positions pos0.. (1 to BLOCK_MAX of them; the convolution state must be the one after position
     /// pos0 - 1, as it is when the sequence is read in order, or put back by set_conv_state): writes the
     /// logits of the last one (or of all n when `all` is set, n x n_vocab) into logits.
@@ -832,8 +870,8 @@ impl Ink {
 
     /// forward over layer passes from..to (of n_calls): from 0 it starts with the embedding, otherwise from `carry`
     /// (what a run up to `from` returned); at n_calls it ends with the head into `out`. Returns the carry when it stops
-    /// short of the end. Two machines split a token's passes this way (pipe.rs) with the same steps in the same order
-    /// as one machine, so the same bits.
+    /// short of the end or at the end without an `out`. Two machines split a token's passes this way (pipe.rs) with
+    /// the same steps in the same order as one machine, so the same bits.
     pub fn forward_range(
         &mut self,
         tokens: &[u32],
@@ -906,7 +944,8 @@ impl Ink {
         if to < total {
             return Ok(Some(c));
         }
-        let Some((logits, all)) = out else { return Ok(None) };
+        // no buffer for the logits: the caller makes the output itself (forward_argmax), from the carry
+        let Some((logits, all)) = out else { return Ok(Some(c)) };
         // the output: the mix, the norm, the head, the soft cap
         let mut lap = crate::Laps::start(&PROF);
         let first = if all { 0 } else { n - 1 };
