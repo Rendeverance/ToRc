@@ -50,8 +50,13 @@ The same script works against llama.cpp's server, so you can measure both on you
 | Snapdragon X mini PC (32 GB) | Qwen3.6-35B-A3B Q4_0 | CPU only | 169 / 54 | 173 / 63 | 156 / 53 | 134 / 56 | 117 / 38 | 96 / 29 | Rendeverance |
 | Desktop, i5-12600K, 64 GB, RTX 3060 | Qwen3.6-35B-A3B Q4_0 | CPU + GPU attention on the 3060 | 192 / 39 | 197 / 41 | 183 / 43 | 170 / 51 | 161 / 27 | 147 / 22 | Rendeverance |
 | Desktop, i5-12600K, 64 GB | Qwen3.6-35B-A3B Q4_0 | CPU only | 190 / 40 | 195 / 40 | 182 / 41 | 164 / 51 | 140 / 28 | 107 / 22 | Rendeverance |
+| Apple M4 Mac mini (4P + 6E), 16 GB, macOS | Qwen3.5-2B Q4_0 | CPU, auto threads, drafts on, ToRc 0.1.19 | 378 / 95 | 349 / 119 | 274 / 82 | 136 / 27 | 119 / 22 | - | abliter8-ai |
+| Apple M1 Max (8P + 2E), 64 GB, macOS | Qwen3.5-2B Q4_0 | CPU, auto threads, drafts on, ToRc 0.1.19 | 99 / 13 | 203 / 49 | 201 / 54 | 168 / 25 | 170 / 57 | - | abliter8-ai |
 
 Read / write, tokens a second.
+
+The two Apple rows are from [#23](https://github.com/Rendeverance/ToRc/issues/23), the average of two runs each.
+The M1 Max's writes moved a lot between its two runs (7 and 19 at alice, 11 and 38 at 8k), so read them as a range.
 
 Write depends on how predictable the reply is, because drafts are kept or thrown away, so treat it as a range: the
 same machine and prompt can move by several tokens a second from one reply to the next. The desktop rows were run
