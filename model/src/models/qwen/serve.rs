@@ -133,6 +133,8 @@ struct PipeSpec {
     sent: bool,
     hit: usize,
     tried: usize,
+    one: Vec<f32>,
+    dl: Vec<f32>,
 }
 
 impl Engine {
@@ -216,11 +218,17 @@ impl Engine {
         let Some((s0, log)) = self.m.take_hidden_log() else { return Ok(None) };
         let rows = log.len() / dm;
         // two machines: the log ends a row short, since the prompt's last token went through alone (decode) and its
-        // row is the model's hidden row now (as ps_start takes it)
-        if self.m.piped() && rows > 0 && s0 as usize == start && start + rows == last && self.m.hidden.len() >= dm {
+        // row is the model's hidden row now (as ps_start takes it). With TORC_MTP_TAIL, early blocks may be omitted.
+        if self.m.piped() && rows > 0 && s0 as usize >= start && s0 as usize + rows == last && self.m.hidden.len() >= dm
+        {
             self.m.mtp_note(ids)?;
-            if from < last {
-                self.m.mtp_fill(&ids[from + 1..=last], &log[(from - start) * dm..rows * dm], from as u32)?;
+            let s0u = s0 as usize;
+            if s0u > from {
+                self.m.mtp_forget(from, s0u);
+            }
+            let f0 = from.max(s0u);
+            if f0 < last {
+                self.m.mtp_fill(&ids[f0 + 1..=last], &log[(f0 - s0u) * dm..rows * dm], f0 as u32)?;
             }
             return Ok(Some(self.m.hidden[..dm].to_vec()));
         }
@@ -300,7 +308,9 @@ impl Engine {
         let mut input = vec![t];
         input.extend_from_slice(&drafts);
         let nv = self.nv;
-        let mut vl = vec![0.0f32; input.len() * nv];
+        let fast_argmax = self.m.half_topk == 1 && sp.temp <= 0.0 && !sp.penalised() && self.m.can_verify_argmax();
+        let mut vl = if fast_argmax { Vec::new() } else { vec![0.0f32; input.len() * nv] };
+        let mut picks = Vec::new();
         let tvv = std::time::Instant::now();
         d.parts[0] += t_block.elapsed().as_secs_f64();
         let mut own = None;
@@ -316,7 +326,11 @@ impl Engine {
             Self::pause_at(&self.slot, &mut self.saved);
             d.parts[1] += t_turn.elapsed().as_secs_f64();
             let t_wait = std::time::Instant::now();
-            self.m.verify_recv(input.len(), &mut vl)?;
+            if fast_argmax {
+                picks = self.m.verify_recv_argmax(input.len())?;
+            } else {
+                self.m.verify_recv(input.len(), &mut vl)?;
+            }
             d.parts[2] += t_wait.elapsed().as_secs_f64();
             d.ctl += crate::pipe::later_us() as f64 / 1e6;
             d.first += crate::pipe::first_us() as f64 / 1e6;
@@ -324,6 +338,8 @@ impl Engine {
             d.here += mine;
             d.there += theirs;
             own = Some(mine + theirs);
+        } else if fast_argmax {
+            picks = self.m.verify_argmax(&input, p as u32)?;
         } else {
             self.m.verify(&input, p as u32, &mut vl)?;
         }
@@ -331,7 +347,7 @@ impl Engine {
         let t_block = std::time::Instant::now();
         let mut acc = 0;
         let bonus = loop {
-            let pick = sp.pick(&vl[acc * nv..(acc + 1) * nv]);
+            let pick = if fast_argmax { picks[acc] } else { sp.pick(&vl[acc * nv..(acc + 1) * nv]) };
             if acc == nd || pick != drafts[acc] {
                 break pick;
             }
@@ -368,11 +384,15 @@ impl Engine {
         self.m.mtp_note(&[t])?;
         if let Some((s0, log)) = self.m.take_hidden_log() {
             let rows = log.len() / dm;
-            if rows > 0 && s0 as usize == start && start + rows == last {
+            let s0u = s0 as usize;
+            if rows > 0 && s0u >= start && s0u + rows == last {
+                if s0u > start {
+                    self.m.mtp_forget(start, s0u);
+                }
                 // rows before the last: token q + 1 with q's streams. Their keys and values only, and a long
                 // prompt's tail only, as on one machine (Model::mtp_fill); before 0.1.16 this ran the block's
                 // whole layer over every prompt row
-                self.m.mtp_fill(&ids[start + 1..start + rows + 1], &log[..rows * dm], start as u32)?;
+                self.m.mtp_fill(&ids[s0u + 1..s0u + rows + 1], &log[..rows * dm], s0u as u32)?;
             }
         }
         let hl = self.m.hidden[..dm].to_vec();
@@ -381,7 +401,7 @@ impl Engine {
         let p = self.seen.len();
         let st = self.m.half(t, p as u32)?;
         self.m.half_send(t, p as u32, &st)?;
-        Ok(PipeSpec { dft: self.m.draft_id(argmax(&dl) as usize), sent: true, hit: 0, tried: 0 })
+        Ok(PipeSpec { dft: self.m.draft_id(argmax(&dl) as usize), sent: true, hit: 0, tried: 0, one: Vec::new(), dl })
     }
 
     /// The token after t, while t is in flight on the worker. The draft's half runs in the meantime (revertibly); then
@@ -396,11 +416,20 @@ impl Engine {
         } else {
             None
         };
-        let mut one = vec![0.0f32; self.nv];
-        self.m.half_recv(&mut one)?;
-        ps.sent = false;
-        self.seen.push(t);
-        let nt = sp.pick(&one);
+        let nt = if self.m.half_topk == 1 && !self.m.half_head_split() && sp.temp <= 0.0 && !sp.penalised() {
+            let pick = self.m.half_recv_argmax()?;
+            ps.sent = false;
+            self.seen.push(t);
+            pick
+        } else {
+            if ps.one.len() != self.nv {
+                ps.one.resize(self.nv, 0.0);
+            }
+            self.m.half_recv(&mut ps.one)?;
+            ps.sent = false;
+            self.seen.push(t);
+            sp.pick(&ps.one)
+        };
         let Some(sd) = sd else { return Ok(nt) };
         let hp = self.m.hidden.clone();
         ps.tried += 1;
@@ -415,9 +444,12 @@ impl Engine {
         self.m.half_send(nt, (p + 1) as u32, &st)?;
         ps.sent = true;
         self.m.mtp_note(&[nt])?;
-        let mut dl = vec![0.0f32; self.m.draft_width()];
-        self.m.mtp(&[nt], &hp, p as u32, &mut dl)?;
-        ps.dft = self.m.draft_id(argmax(&dl) as usize);
+        let dw = self.m.draft_width();
+        if ps.dl.len() != dw {
+            ps.dl.resize(dw, 0.0);
+        }
+        self.m.mtp(&[nt], &hp, p as u32, &mut ps.dl)?;
+        ps.dft = self.m.draft_id(argmax(&ps.dl) as usize);
         Ok(nt)
     }
 
@@ -425,8 +457,14 @@ impl Engine {
     /// since both machines ran it.
     fn ps_close(&mut self, t: u32, ps: &mut PipeSpec) -> format::Result<()> {
         if ps.sent {
-            let mut one = vec![0.0f32; self.nv];
-            self.m.half_recv(&mut one)?;
+            if self.m.half_topk == 1 && !self.m.half_head_split() {
+                let _ = self.m.half_recv_argmax()?;
+            } else {
+                if ps.one.len() != self.nv {
+                    ps.one.resize(self.nv, 0.0);
+                }
+                self.m.half_recv(&mut ps.one)?;
+            }
             self.seen.push(t);
             ps.sent = false;
         }
@@ -993,6 +1031,17 @@ impl Engine {
                 self.mark = Some((kt.clone(), self.m.try_save_mark(0)?));
             }
         }
+        // the worker sends back only what the sampler can pick: the top 1 (greedy) or the top_k (top-k sampling)
+        // with a penalty, the whole row: a penalised token can drop out of the top_k and let the next one in
+        self.m.half_topk = if sp.penalised() {
+            0
+        } else if sp.temp <= 0.0 {
+            1
+        } else if (1..=4096).contains(&sp.top_k) {
+            sp.top_k
+        } else {
+            0
+        };
         let mut one = vec![0.0f32; self.nv];
         if drafting {
             // a block of one: the same bits as decode, with its hidden row logged
@@ -1015,17 +1064,6 @@ impl Engine {
         // the MTP block's first draft (the prompt's last row with the first token) waits until the first token has
         // gone out, so the client does not wait for it
         let (mut dr, mut dr_due, t1) = (None, drafting, t);
-        // the worker sends back only what the sampler can pick: the top 1 (greedy) or the top_k (top-k sampling)
-        // with a penalty, the whole row: a penalised token can drop out of the top_k and let the next one in
-        self.m.half_topk = if sp.penalised() {
-            0
-        } else if sp.temp <= 0.0 {
-            1
-        } else if (1..=4096).contains(&sp.top_k) {
-            sp.top_k
-        } else {
-            0
-        };
         let mut ps = if pipespec && max > 0 { Some(self.ps_start(&ids, start, t)?) } else { None };
         let (mut n, mut pending, mut reason, mut resumes) = (0usize, Vec::<u8>::new(), "length", 0);
         let (mut inside, mut nthink, mut trim) = (think, 0usize, false);

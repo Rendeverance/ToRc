@@ -670,6 +670,43 @@ impl Model {
         r
     }
 
+    /// Receives greedy top-1 token IDs from `verify_send` without allocating or scanning `n * n_vocab` floats.
+    /// Caller must ensure `self.half_topk == 1`.
+    pub fn verify_recv_argmax(&mut self, n: usize) -> Result<Vec<u32>> {
+        let cl = self.pipe().ok_or_else(|| format::Error("verify_recv_argmax: no pipeline worker".into()))?;
+        let mut kv = vec![0.0f32; n * 2];
+        let r = {
+            let mut st = cl.lock().unwrap_or_else(|p| p.into_inner());
+            if self.mtp_hc.is_some() {
+                self.hidden.resize(n * self.hc_width(), 0.0);
+                crate::pipe::recv_with_hidden(&mut st, &mut kv, &mut self.hidden)
+            } else {
+                crate::pipe::recv(&mut st, &mut kv)
+            }
+        };
+        if r.is_err() {
+            self.commit(0);
+        }
+        r?;
+        let mut picks = Vec::with_capacity(n);
+        for pair in kv.chunks_exact(2) {
+            picks.push(pair[1].to_bits());
+        }
+        Ok(picks)
+    }
+
+    /// Whether greedy `verify_argmax` is supported for this model (piped HC without economy mode).
+    pub fn can_verify_argmax(&self) -> bool {
+        self.hcm.is_some() && self.pipe().is_some() && self.econ.is_none()
+    }
+
+    /// Greedy revertible verify returning only each row's argmax token ID (no `n * n_vocab` logit allocation).
+    pub fn verify_argmax(&mut self, tokens: &[u32], pos0: u32) -> Result<Vec<u32>> {
+        let n = tokens.len();
+        self.verify_send(tokens, pos0)?;
+        self.verify_recv_argmax(n)
+    }
+
     /// Keeps the first `kept` tokens of the last verify block, leaving the recurrent state as if only they had been
     /// read (bit for bit: the rolled-back layers replay them from the log).
     pub fn commit(&mut self, kept: usize) {
@@ -801,6 +838,31 @@ impl Model {
         r
     }
 
+    /// Whether a pipeline reply splits the output head between both machines (`TORC_PIPE_HEAD_SPLIT`).
+    pub fn half_head_split(&self) -> bool {
+        self.half_rows > 0
+    }
+
+    /// Receives a single greedy top-1 token from `half_send` without allocating or scanning the full vocabulary.
+    /// Caller must ensure `self.half_topk == 1` and `!self.half_head_split()`.
+    pub fn half_recv_argmax(&mut self) -> Result<u32> {
+        crate::pipe::settle()?;
+        let cl = self.pipe().ok_or_else(|| format::Error("half_recv_argmax: no pipeline worker".into()))?;
+        let mut st = cl.lock().unwrap_or_else(|p| p.into_inner());
+        let mut kv = [0.0f32; 2];
+        let r = if self.mtp_hc.is_some() {
+            self.hidden.resize(self.hc_width(), 0.0);
+            crate::pipe::recv_with_hidden(&mut st, &mut kv, &mut self.hidden)
+        } else {
+            crate::pipe::recv(&mut st, &mut kv)
+        };
+        if let Some(t0) = self.half_t0.take() {
+            crate::pipe::trip_add(t0.elapsed().as_micros() as u64);
+        }
+        r?;
+        Ok(kv[1].to_bits())
+    }
+
     /// A revertible step on this machine's layers only (layers 0..split; the worker never sees a draft).
     pub fn spec_begin(&mut self) {
         let s = self.split();
@@ -876,6 +938,13 @@ impl Model {
     /// Whether the MTP block is the other architectures' kind (mtp.rs) rather than qwen4exp's.
     pub fn mtp_std(&self) -> bool {
         self.mtp.is_some()
+    }
+
+    /// Forgets MTP indexer entries for `[from, to)` when tail-only hidden logging skipped early prompt blocks.
+    pub fn mtp_forget(&mut self, from: usize, to: usize) {
+        if let Some(b) = self.mtp_hc.as_mut() {
+            b.forget_range(from, to);
+        }
     }
 
     /// Runs only the MTP block's keys and values for the rows tokens[j] / hid[j] at pos0 + j (mtp::MtpBlock::fill).
@@ -1546,15 +1615,23 @@ impl Model {
         let d = self.stream_width();
         // log_hidden: the worker's rows come back too (a server's prompt, for the MTP block's rows over it) - with
         // qwen4exp's MTP block, every row's streams before the head's mixer, else the out-normed rows (the MTP block
-        // drafts here once the worker's layers are pulled back, TORC_PIPE_PULL)
+        // drafts here once the worker's layers are pulled back, TORC_PIPE_PULL). When TORC_MTP_TAIL is set on
+        // qwen4exp, skip requesting WANT_HIDDEN on early blocks whose rows tail_skip would discard.
         let hlog = self.hidden_log.is_some() && (self.hcm.is_none() || self.mtp_hc.is_some());
+        let hlog_from = if hlog {
+            self.mtp_hc.as_ref().map_or(pos0 as usize, |m| m.tail_keep_from(pos0, tokens.len()))
+        } else {
+            usize::MAX
+        };
         if let Some((start, log)) = self.hidden_log.as_mut()
-            && (log.is_empty() || *start as usize + log.len() / d != pos0 as usize)
+            && !log.is_empty()
+            && (*start as usize + log.len() / d != pos0 as usize || hlog_from > pos0 as usize)
         {
             *start = pos0;
             log.clear();
         }
-        let want = if rows { 2 } else { 0 } | if hlog { crate::pipe::WANT_HIDDEN } else { 0 };
+        let want_base = if rows { 2 } else { 0 };
+        let mut want_h: Vec<bool> = Vec::with_capacity(chunks.len());
         // the prompt's last stretch before a pull (stream_pull): its last block asks for the worker's layer states,
         // which come back while the worker computes, in place of pull_states' copy afterwards
         let stream = std::mem::take(&mut self.stream_pull)
@@ -1608,7 +1685,12 @@ impl Model {
                     &self.px
                 };
                 ours += t.elapsed().as_secs_f64();
-                let w = if stream && b == last_b { want | crate::pipe::WANT_STATES } else { want };
+                let need_h = hlog && (pos as usize + ch.len() > hlog_from);
+                want_h.push(need_h);
+                let mut w = want_base | if need_h { crate::pipe::WANT_HIDDEN } else { 0 };
+                if stream && b == last_b {
+                    w |= crate::pipe::WANT_STATES;
+                }
                 let planes = self.worker_planes(s, pos, ch.len())?;
                 let rq = crate::pipe::request_at(s, pos, ch, w, planes.as_deref(), &st[..ch.len() * d]);
                 if !out.send(rs.seal(rq)) {
@@ -1627,10 +1709,14 @@ impl Model {
                 }
                 if b > 0 {
                     lg.resize(if rows { chunks[b - 1].len() * nv } else { 0 }, 0.0);
-                    if hlog {
+                    if want_h[b - 1] {
                         hrow.resize(chunks[b - 1].len() * d, 0.0);
                         crate::pipe::recv_with_hidden(&mut rs, &mut lg, &mut hrow)?;
-                        self.hidden_log.as_mut().unwrap().1.extend_from_slice(&hrow);
+                        let (hs, hbuf) = self.hidden_log.as_mut().unwrap();
+                        if hbuf.is_empty() {
+                            *hs = pos0 + ((b - 1) * block) as u32;
+                        }
+                        hbuf.extend_from_slice(&hrow);
                     } else {
                         crate::pipe::recv(&mut rs, &mut lg)?;
                     }
@@ -1662,10 +1748,14 @@ impl Model {
                     }
                 }
                 lg.resize(if rows { last.len() * nv } else { 0 }, 0.0);
-                if hlog {
+                if want_h[sent - 1] {
                     hrow.resize(last.len() * d, 0.0);
                     crate::pipe::recv_with_hidden(&mut rs, &mut lg, &mut hrow)?;
-                    self.hidden_log.as_mut().unwrap().1.extend_from_slice(&hrow);
+                    let (hs, hbuf) = self.hidden_log.as_mut().unwrap();
+                    if hbuf.is_empty() {
+                        *hs = pos0 + ((sent - 1) * block) as u32;
+                    }
+                    hbuf.extend_from_slice(&hrow);
                 } else {
                     crate::pipe::recv(&mut rs, &mut lg)?;
                 }
@@ -1725,31 +1815,54 @@ impl Model {
             } else {
                 1
             };
+            let nv = self.n_vocab()?;
+            let rows = if want == 2 {
+                n
+            } else if want == 1 {
+                1
+            } else {
+                0
+            };
+            let k = if rows > 0 && self.half_topk > 0 && logits.len() >= rows * nv {
+                self.half_topk.min(0xffff).min(nv)
+            } else {
+                0
+            };
             // with an MTP block here, the streams before the head's mixer come back with the logits
             let hid = want != 0 && self.mtp_hc.is_some();
             let rq = crate::pipe::request(
                 s,
                 pos0,
                 tokens,
-                want | if hid { crate::pipe::WANT_HIDDEN } else { 0 },
+                want | if hid { crate::pipe::WANT_HIDDEN } else { 0 } | (k as u32) << crate::pipe::TOPK_SHIFT,
                 &self.hcm.as_ref().unwrap().res[..n * self.hc_width()],
             );
             let mut st = cl.lock().unwrap_or_else(|p| p.into_inner());
             let t0 = std::time::Instant::now();
             st.send(rq).map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))?;
-            let k = if want == 2 {
+            let mut kv = vec![0.0f32; rows * 2 * k];
+            let full_len = if want == 2 {
                 logits.len()
             } else if want == 1 {
-                logits.len().min(self.n_vocab()?)
+                logits.len().min(nv)
             } else {
                 0
             };
+            let out: &mut [f32] = if k > 0 { &mut kv } else { &mut logits[..full_len] };
             let r = if hid {
                 self.hidden.resize(n * self.hc_width(), 0.0);
-                crate::pipe::recv_with_hidden(&mut st, &mut logits[..k], &mut self.hidden)
+                crate::pipe::recv_with_hidden(&mut st, out, &mut self.hidden)
             } else {
-                crate::pipe::recv(&mut st, &mut logits[..k])
+                crate::pipe::recv(&mut st, out)
             };
+            if k > 0 && r.is_ok() {
+                logits[..rows * nv].fill(f32::NEG_INFINITY);
+                for (row, top) in logits[..rows * nv].chunks_exact_mut(nv).zip(kv.chunks_exact(2 * k)) {
+                    for i in 0..k {
+                        row[top[k + i].to_bits() as usize] = top[i];
+                    }
+                }
+            }
             crate::pipe::trip_add(t0.elapsed().as_micros() as u64);
             return r;
         }

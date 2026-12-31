@@ -1768,7 +1768,7 @@ fn serve_conn<M: Worker>(
                 break;
             }
             let (l0, pos0, n, want) = (g(1) as usize, g(2), g(3) as usize, g(4));
-            if let Some((a, _)) = shard().filter(|&(a, _)| a != l0) {
+            if let Some((a, _)) = shard().filter(|&(a, _)| l0 < a) {
                 eprintln!(
                     "two boxes (pipeline): the main box splits at {l0}, but this shard starts at layer {a}: refused"
                 );

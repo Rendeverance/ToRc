@@ -192,6 +192,31 @@ impl MtpHc {
         self.run(w, h, eng, tokens, hid, pos0, pic, logits, false)
     }
 
+    /// Preview of the first position kept when `TORC_MTP_TAIL` is active (no cache mutation).
+    pub fn tail_keep_from(&self, pos0: u32, n: usize) -> usize {
+        let Some((kp, top)) = self.attn.ix_geometry() else { return pos0 as usize };
+        let floor = (top + 1) * kp;
+        let want = match crate::switches::num::<usize>("TORC_MTP_TAIL") {
+            None | Some(0) => return pos0 as usize,
+            Some(t) => t.max(floor),
+        };
+        let p0 = pos0 as usize;
+        if n <= want + kp {
+            return p0;
+        }
+        let lo = (p0 + n - want) / kp * kp;
+        if lo <= p0 { p0 } else { lo }
+    }
+
+    /// Forgets indexer entries for `[from, to)` when early prompt blocks skipped hidden-row transfer.
+    pub fn forget_range(&mut self, from: usize, to: usize) {
+        if let Some((kp, _)) = self.attn.ix_geometry()
+            && to > from
+        {
+            self.kv.ix_forget(from, to, kp);
+        }
+    }
+
     /// For a long prompt's fill of n rows from pos0: how many of its first rows to leave unwritten, having told the
     /// cache to forget them (KvCache::ix_forget). Drafts are checked by the whole model, so what the block has read
     /// changes how many are kept and never the reply. The default is 0, the whole prompt: a block that has read only
