@@ -185,13 +185,60 @@ fn select_fast_cores_by_freq(cores: Vec<(Vec<i32>, u32)>) -> Vec<Vec<i32>> {
     out
 }
 
+/// The online CPUs that are also allowed ones. All of them where that leaves none, or where the allowed ones are not
+/// known (an empty list).
+#[cfg(any(target_os = "linux", test))]
+fn only_allowed(online: Vec<i32>, allowed: &[i32]) -> Vec<i32> {
+    let left: Vec<i32> = online.iter().copied().filter(|c| allowed.contains(c)).collect();
+    if left.is_empty() { online } else { left }
+}
+
+/// The first of these cores that have at most `most` logical CPUs between them. Cores are kept or dropped whole, but
+/// there is always one: a first core with more CPUs than that keeps `most` of them.
+#[cfg(any(target_os = "linux", test))]
+fn cap_cores(mut cores: Vec<Vec<i32>>, most: usize) -> Vec<Vec<i32>> {
+    let mut cpus = 0;
+    let whole = cores
+        .iter()
+        .take_while(|c| {
+            cpus += c.len();
+            cpus <= most
+        })
+        .count();
+    cores.truncate(whole.max(1));
+    if whole == 0
+        && let Some(c) = cores.first_mut()
+    {
+        c.truncate(most.max(1));
+    }
+    cores
+}
+
+/// What this process was started with on Linux: the CPUs it may run on (taskset, a container's cpuset; empty where the
+/// kernel does not say) and how many it may keep busy, which a container's CPU quota lowers too. Read once, before the
+/// pool pins any thread (init asks for the cores first): afterwards both would give a pinned thread's one CPU.
+#[cfg(target_os = "linux")]
+fn start_limits() -> &'static (Vec<i32>, usize) {
+    static L: OnceLock<(Vec<i32>, usize)> = OnceLock::new();
+    L.get_or_init(|| {
+        let allowed = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).map(parse_cpu_list))
+            .unwrap_or_default();
+        (allowed, std::thread::available_parallelism().map_or(usize::MAX, |n| n.get()))
+    })
+}
+
 /// Physical cores of the fastest class on Linux, from sysfs: Intel hybrid P-cores (/sys/devices/cpu_core/cpus) where
-/// exposed, else physical core grouping (topology/core_cpus_list) filtered by cpufreq/cpuinfo_max_freq.
+/// exposed, else physical core grouping (topology/core_cpus_list) filtered by cpufreq/cpuinfo_max_freq. Only CPUs this
+/// process may run on, and no more of them than it may keep busy (start_limits). The CPUs it may not use go before the
+/// class is chosen, so a process held to the slow cores gets those.
 #[cfg(target_os = "linux")]
 fn fast_cores_linux() -> Option<Vec<Vec<i32>>> {
+    let (allowed, most) = start_limits();
     let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
         .ok()
-        .map(|s| parse_cpu_list(&s))
+        .map(|s| only_allowed(parse_cpu_list(&s), allowed))
         .filter(|v| !v.is_empty())?;
     let mut seen = std::collections::BTreeSet::new();
     let mut cores: Vec<Vec<i32>> = Vec::new();
@@ -223,7 +270,7 @@ fn fast_cores_linux() -> Option<Vec<Vec<i32>>> {
         if !p_cores.is_empty() {
             let mut out = p_cores;
             out.sort_unstable();
-            return Some(out);
+            return Some(cap_cores(out, *most));
         }
     }
     let with_freq: Vec<(Vec<i32>, u32)> = cores
@@ -239,7 +286,7 @@ fn fast_cores_linux() -> Option<Vec<Vec<i32>>> {
             (c, f)
         })
         .collect();
-    Some(select_fast_cores_by_freq(with_freq))
+    Some(cap_cores(select_fast_cores_by_freq(with_freq), *most))
 }
 
 /// Physical cores of the fastest class on macOS: performance cores on Apple Silicon (hw.perflevel0.physicalcpu),
@@ -1346,6 +1393,40 @@ mod width_tests {
         // Uniform 10-core ARM part (e.g. 4+3+3 clusters all at 3.42 GHz): keeps all 10 cores.
         let uniform: Vec<_> = (0..10).map(|c| (vec![c], 3417600)).collect();
         assert_eq!(super::select_fast_cores_by_freq(uniform).len(), 10);
+    }
+
+    #[test]
+    fn linux_cores_keep_to_the_cpus_and_the_count_the_process_may_use() {
+        let online: Vec<i32> = (0..8).collect();
+        // taskset -c 0-3, and CPUs that are allowed but not online
+        assert_eq!(super::only_allowed(online.clone(), &[0, 1, 2, 3]), [0, 1, 2, 3]);
+        assert_eq!(super::only_allowed(online.clone(), &[2, 5, 64]), [2, 5]);
+        // allowed CPUs not known, or none of them online: no restriction
+        assert_eq!(super::only_allowed(online.clone(), &[]), online);
+        assert_eq!(super::only_allowed(online.clone(), &[64, 65]), online);
+
+        // 4 fast cores (0 to 3) and 4 slow ones: a process held to the slow ones gets those, not an empty list
+        let of = |allowed: &[i32]| {
+            let left = super::only_allowed(online.clone(), allowed);
+            super::select_fast_cores_by_freq(
+                left.into_iter().map(|c| (vec![c], if c < 4 { 5100000 } else { 3300000 })).collect(),
+            )
+        };
+        assert_eq!(of(&[]), [[0], [1], [2], [3]]);
+        assert_eq!(of(&[4, 5, 6, 7]), [[4], [5], [6], [7]]);
+
+        // a quota below the core count drops cores from the end; one at or above it drops none
+        let single: Vec<Vec<i32>> = (0..8).map(|c| vec![c]).collect();
+        assert_eq!(super::cap_cores(single.clone(), 3), [[0], [1], [2]]);
+        assert_eq!(super::cap_cores(single.clone(), 8), single);
+        assert_eq!(super::cap_cores(single.clone(), usize::MAX), single);
+
+        // SMT pairs go whole, so an odd quota leaves one CPU unused; only a first core that is over it alone is split
+        let pairs = vec![vec![0, 8], vec![1, 9], vec![2, 10]];
+        assert_eq!(super::cap_cores(pairs.clone(), 4), [[0, 8], [1, 9]]);
+        assert_eq!(super::cap_cores(pairs.clone(), 5), [[0, 8], [1, 9]]);
+        assert_eq!(super::cap_cores(pairs, 1), [[0]]);
+        assert!(super::cap_cores(Vec::new(), 4).is_empty());
     }
 
     #[test]
