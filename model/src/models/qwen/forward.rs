@@ -1661,7 +1661,7 @@ impl Model {
         let mut sent = 0usize;
         let mut read = || -> Result<()> {
             // dropped by an error below, it shuts the connection rather than wait for a write that may never end
-            let out = crate::pipe::Writer::new(&rs).map_err(io)?;
+            let out = crate::pipe::Writer::from_conn(&rs).map_err(io)?;
             let mut lg = Vec::new();
             let mut ours = 0.0f64;
             for (b, ch) in chunks.iter().enumerate() {
@@ -1742,7 +1742,7 @@ impl Model {
                             ));
                         }
                         // read as it arrives, so a length the link changed is not allocated ahead of the bytes
-                        let part = crate::pipe::read_grown(&mut rs, k).map_err(io)?;
+                        let part = crate::pipe::read_grown(&mut *rs, k).map_err(io)?;
                         rs.read_check("a layer's state", &[&lb, &part])?;
                         sb.extend_from_slice(&part);
                     }

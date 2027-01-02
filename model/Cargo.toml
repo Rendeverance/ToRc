@@ -29,6 +29,8 @@ bytemuck = { version = "1", optional = true }
 
 [features]
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+# The two-machine pipeline over RDMA (TORC_PIPE_RDMA). Linux only; needs libibverbs to build and to run.
+rdma = []
 
 # The developer tools: checks, benchmarks and probes used while working on ToRc (src/bin/dev). The programs for
 # using it are the rest of src/bin.
